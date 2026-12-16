@@ -3,9 +3,9 @@
     $ grep "$(openssl x509 -inform der -in idp_cert.der | grep -v -- '-----' | tr -d '\n')" *
     idp_metadata.xml:                    <ds:X509Certificate>....
 
-TODO it is unknown what has signed `response_signed.xml`, it's not the certificate in `idp_metadata.xml`, see `idp::tests::test_accept_signed_with_correct_key_idp`
+TODO: it is unknown which key signed `response_signed.xml` (it is not the certificate in `idp_metadata.xml`). It is used only for parsing tests; signature verification is covered by `idp::tests::test_accept_signed_with_correct_key_idp_2` and `test_accept_signed_with_correct_key_idp_3`.
 
-`response_encrypted.xml` is an encrypted response, it is encrypted with the private key in `sp_private.pem`. `sp_private.pem` is the private key of `sp_cert.pem`.
+`response_encrypted.xml` is an encrypted response; it is encrypted with the public key in `sp_cert.pem`. `sp_private.pem` is the private key of `sp_cert.pem`. Note that `sp_cert.pem` (`CN=example.com`) and `sp_cert.der` (`CN=sp.example.com`) are distinct certificates, not different encodings of the same cert.
 
 # Generating signed responses for tests
 
@@ -29,7 +29,7 @@ To generate `response_signed_by_idp_ecdsa.xml`:
 xmlsec1 --sign --privkey-der ec_private.der,ec_cert.der --output response_signed_by_idp_ecdsa.xml --id-attr:ID Response response_signed__ecdsa-template.xml
 ```
 
-How the EC stuff was generated:
+How the EC key and certificate were generated (the intermediate `ec_csr.pem` and `ec_cert.pem` files are not checked in):
 
 ```bash
 # Step 1: Generate ECDSA Private Key
@@ -46,5 +46,23 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in ec_private.pem -out ec_private
 openssl x509 -in ec_cert.pem -outform DER -out ec_cert.der
 
 # Step 5: Use the Private Key and Certificate with xmlsec1
-xmlsec1 --sign --privkey-der ec_private.der,ec_cert.der --output response_signed_by_idp_ecdsa.xml --id-attr:ID Response response_signed_template.xml
+xmlsec1 --sign --privkey-der ec_private.der,ec_cert.der --output response_signed_by_idp_ecdsa.xml --id-attr:ID Response response_signed__ecdsa-template.xml
 ```
+
+# Multi-signature responses (`multi_saml_response.sh`)
+
+`multi_saml_response.sh` generates `cert.pem` (a 10-year self-signed cert) from `private.der`, then signs `multi_saml_response_template.xml` in two passes using `xmlsec1` (writing the intermediate PEM key and first-pass XML to a temporary directory that is removed on exit):
+
+1. Signs the nested `Assertion` (temporary intermediate XML).
+2. Signs the enclosing `Response` (`multi_saml_response_signed_2.xml`).
+
+Run it from any directory with `bash test_vectors/multi_saml_response.sh`.
+
+# Security / attack fixtures
+
+These fixtures exercise signature verification defenses (`XmlSec::verify_and_extract_signed`) in `src/idp/tests.rs` (and `src/crypto/xmlsec/mod.rs` for `xpath_transform.xml` and `xpointer_attack_signed.xml`):
+
+- `ancestor_attack_signed.xml`: wraps a signed `Response`/`Assertion` inside a malicious outer `Response` `<Issuer>` to verify unsigned ancestor wrapping is rejected.
+- `object_attack_response_template.xml` / `object_attack_response.xml`: places an unsigned `<saml:Assertion>` inside `<ds:Object>` under `<ds:Signature>` to verify `<ds:Object>`-wrapping attacks are rejected.
+- `xpath_transform_template.xml` / `xpath_transform.xml`: uses an XPath transform excluding a `malicious_assertion` element to verify disallowed XPath transforms are rejected.
+- `xpointer_attack_template.xml` / `xpointer_attack_signed.xml`: uses an XPointer `<ds:Reference URI="#element(/1/3)">` instead of a bare-name ID reference to verify XPointer references are rejected.
