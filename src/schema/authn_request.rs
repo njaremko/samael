@@ -1,18 +1,17 @@
-use crate::crypto::CertificateDer;
-#[cfg(feature = "xmlsec")]
-use crate::crypto::{Crypto, CryptoProvider};
+use crate::crypto::{CertificateDer, Crypto, CryptoError, CryptoProvider, SAML_PROTOCOL_NS};
 use crate::schema::{Conditions, Issuer, NameIdPolicy, RequestedAuthnContext, Subject};
 use crate::signature::Signature;
-use chrono::prelude::*;
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use crate::traits::{deserialize_xml, format_timestamp, ToXml, XmlWriteError};
+use jiff::Timestamp;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Writer;
 use serde::Deserialize;
-use std::io::Cursor;
+use std::io::Write;
 use std::str::FromStr;
 use thiserror::Error;
 
 const NAME: &str = "saml2p:AuthnRequest";
-const SCHEMA: (&str, &str) = ("xmlns:saml2p", "urn:oasis:names:tc:SAML:2.0:protocol");
+const SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnRequest {
@@ -21,7 +20,7 @@ pub struct AuthnRequest {
     #[serde(rename = "@Version")]
     pub version: String,
     #[serde(rename = "@IssueInstant")]
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     #[serde(rename = "@Destination")]
     pub destination: Option<String>,
     #[serde(rename = "@Consent")]
@@ -57,9 +56,9 @@ pub struct AuthnRequest {
 impl Default for AuthnRequest {
     fn default() -> Self {
         AuthnRequest {
-            id: "".to_string(),
-            version: "".to_string(),
-            issue_instant: Utc::now(),
+            id: String::new(),
+            version: "2.0".to_string(),
+            issue_instant: Timestamp::UNIX_EPOCH,
             destination: None,
             consent: None,
             issuer: None,
@@ -80,41 +79,43 @@ impl Default for AuthnRequest {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
-    #[error("Failed to deserialize AuthnRequest: {:?}", source)]
+    #[error("Failed to deserialize AuthnRequest: {source:?}")]
     ParseError {
         #[from]
         source: quick_xml::DeError,
     },
 
-    #[error("No subject name ID")]
-    NoSubjectNameID,
+    #[error("Failed to serialize AuthnRequest: {0}")]
+    XmlWrite(#[from] XmlWriteError),
+
+    #[error("Crypto error: {0}")]
+    Crypto(#[from] CryptoError),
 }
 
 impl FromStr for AuthnRequest {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(quick_xml::de::from_str(s)?)
+        Ok(deserialize_xml(s)?)
     }
 }
 
 impl AuthnRequest {
-    pub fn subject_name_id(&self) -> Result<String, Error> {
-        Ok(self
-            .subject
-            .clone()
-            .and_then(|s| s.name_id)
-            .ok_or(Error::NoSubjectNameID)?
-            .value)
+    pub fn subject_name_id(&self) -> Option<&str> {
+        self.subject
+            .as_ref()
+            .and_then(|s| s.name_id.as_ref())
+            .map(|n| n.value.as_str())
     }
 
-    pub fn issuer_at(&self) -> &DateTime<Utc> {
+    pub fn issued_at(&self) -> &Timestamp {
         &self.issue_instant
     }
 
-    pub fn issuer_value(&self) -> Option<String> {
-        self.issuer.clone().and_then(|iss| iss.value)
+    pub fn issuer_value(&self) -> Option<&str> {
+        self.issuer.as_ref().and_then(|iss| iss.value.as_deref())
     }
 
     pub fn add_key_info(&mut self, public_cert_der: &CertificateDer) -> &mut Self {
@@ -124,131 +125,202 @@ impl AuthnRequest {
         self
     }
 
-    #[cfg(feature = "xmlsec")]
-    pub fn to_signed_xml(
-        &self,
-        private_key_der: &[u8],
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        use crate::traits::ToXml;
-
-        Crypto::sign_xml(self.to_string()?, private_key_der)
-            .map_err(|crypto_error| Box::new(crypto_error) as Box<dyn std::error::Error>)
+    pub fn to_signed_xml(&self, private_key_der: &[u8]) -> Result<String, Error> {
+        let xml = self.to_xml()?;
+        Ok(Crypto::sign_xml(xml, private_key_der)?)
     }
 }
 
-impl TryFrom<AuthnRequest> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: AuthnRequest) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&AuthnRequest> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &AuthnRequest) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
-        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-
+impl ToXml for AuthnRequest {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
-        root.push_attribute(("ID", value.id.as_ref()));
-        root.push_attribute(("Version", value.version.as_ref()));
+        root.push_attribute(("ID", self.id.as_str()));
+        root.push_attribute(("Version", self.version.as_str()));
         root.push_attribute((
             "IssueInstant",
-            value
-                .issue_instant
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-                .as_ref(),
+            format_timestamp(self.issue_instant).as_str(),
         ));
 
-        if let Some(destination) = &value.destination {
-            root.push_attribute(("Destination", destination.as_ref()));
+        if let Some(destination) = &self.destination {
+            root.push_attribute(("Destination", destination.as_str()));
         }
-        if let Some(consent) = &value.consent {
-            root.push_attribute(("Consent", consent.as_ref()));
+        if let Some(consent) = &self.consent {
+            root.push_attribute(("Consent", consent.as_str()));
         }
-        if let Some(force_authn) = &value.force_authn {
-            root.push_attribute(("ForceAuthn", force_authn.to_string().as_ref()));
+        if let Some(force_authn) = self.force_authn {
+            root.push_attribute(("ForceAuthn", if force_authn { "true" } else { "false" }));
         }
-        if let Some(is_passive) = &value.is_passive {
-            root.push_attribute(("IsPassive", is_passive.to_string().as_ref()));
+        if let Some(is_passive) = self.is_passive {
+            root.push_attribute(("IsPassive", if is_passive { "true" } else { "false" }));
         }
-        if let Some(protocol_binding) = &value.protocol_binding {
-            root.push_attribute(("ProtocolBinding", protocol_binding.as_ref()));
+        if let Some(protocol_binding) = &self.protocol_binding {
+            root.push_attribute(("ProtocolBinding", protocol_binding.as_str()));
         }
-        if let Some(assertion_consumer_service_index) = &value.assertion_consumer_service_index {
+        if let Some(assertion_consumer_service_index) = self.assertion_consumer_service_index {
             root.push_attribute((
                 "AssertionConsumerServiceIndex",
-                assertion_consumer_service_index.to_string().as_ref(),
+                assertion_consumer_service_index.to_string().as_str(),
             ));
         }
-        if let Some(assertion_consumer_service_url) = &value.assertion_consumer_service_url {
+        if let Some(assertion_consumer_service_url) = &self.assertion_consumer_service_url {
             root.push_attribute((
                 "AssertionConsumerServiceURL",
-                assertion_consumer_service_url.as_ref(),
+                assertion_consumer_service_url.as_str(),
             ));
         }
-        if let Some(attribute_consuming_service_index) = &value.attribute_consuming_service_index {
+        if let Some(attribute_consuming_service_index) = self.attribute_consuming_service_index {
             root.push_attribute((
                 "AttributeConsumingServiceIndex",
-                attribute_consuming_service_index.to_string().as_ref(),
+                attribute_consuming_service_index.to_string().as_str(),
             ));
         }
-        if let Some(provider_name) = &value.provider_name {
-            root.push_attribute(("ProviderName", provider_name.as_ref()));
+        if let Some(provider_name) = &self.provider_name {
+            root.push_attribute(("ProviderName", provider_name.as_str()));
         }
         writer.write_event(Event::Start(root))?;
 
-        if let Some(issuer) = &value.issuer {
-            let event: Event<'_> = issuer.try_into()?;
-            writer.write_event(event)?;
+        if let Some(issuer) = &self.issuer {
+            issuer.write_xml(writer)?;
         }
-        if let Some(signature) = &value.signature {
-            let event: Event<'_> = signature.try_into()?;
-            writer.write_event(event)?;
+        if let Some(signature) = &self.signature {
+            signature.write_xml(writer)?;
         }
-        if let Some(subject) = &value.subject {
-            let event: Event<'_> = subject.try_into()?;
-            writer.write_event(event)?;
+        if let Some(subject) = &self.subject {
+            subject.write_xml(writer)?;
         }
-        if let Some(name_id_policy) = &value.name_id_policy {
-            let event: Event<'_> = name_id_policy.try_into()?;
-            writer.write_event(event)?;
+        if let Some(name_id_policy) = &self.name_id_policy {
+            name_id_policy.write_xml(writer)?;
         }
-        if let Some(conditions) = &value.conditions {
-            let event: Event<'_> = conditions.try_into()?;
-            writer.write_event(event)?;
+        if let Some(conditions) = &self.conditions {
+            conditions.write_xml(writer)?;
         }
-        if let Some(requested_authn_context) = &value.requested_authn_context {
-            let event: Event<'_> = requested_authn_context.try_into()?;
-            writer.write_event(event)?;
+        if let Some(requested_authn_context) = &self.requested_authn_context {
+            requested_authn_context.write_xml(writer)?;
         }
 
         writer.write_event(Event::End(BytesEnd::new(NAME)))?;
-
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
-#[cfg(all(test, feature = "xmlsec"))]
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::schema::SubjectNameID;
+
+    #[test]
+    fn test_default_is_deterministic_and_v2() {
+        let req = AuthnRequest::default();
+        assert_eq!(req.version, "2.0");
+        assert_eq!(*req.issued_at(), Timestamp::UNIX_EPOCH);
+        assert_eq!(req.subject_name_id(), None);
+        assert_eq!(req.issuer_value(), None);
+
+        let xml = req.to_xml().expect("failed to serialize AuthnRequest");
+        assert!(!xml.starts_with("<?xml"));
+        assert!(xml.contains(r#"Version="2.0""#));
+        assert!(xml.contains(r#"IssueInstant="1970-01-01T00:00:00Z""#));
+    }
+
+    #[test]
+    fn test_borrowing_accessors() {
+        let req = AuthnRequest {
+            issuer: Some(Issuer {
+                value: Some("https://sp.example.com".to_string()),
+                ..Default::default()
+            }),
+            subject: Some(Subject {
+                name_id: Some(SubjectNameID {
+                    format: None,
+                    value: "alice@example.com".to_string(),
+                }),
+                subject_confirmations: None,
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(req.issuer_value(), Some("https://sp.example.com"));
+        assert_eq!(req.subject_name_id(), Some("alice@example.com"));
+    }
+
+    #[test]
+    fn test_authn_request_with_conditions_has_bound_namespaces() {
+        use crate::schema::{
+            AudienceRestriction, AuthnContextClassRef, AuthnContextComparison, OneTimeUse,
+        };
+
+        let req = AuthnRequest {
+            id: "_req1".to_string(),
+            issuer: Some(Issuer {
+                value: Some("https://sp.example.com".to_string()),
+                ..Default::default()
+            }),
+            subject: Some(Subject {
+                name_id: Some(SubjectNameID {
+                    format: None,
+                    value: "alice@example.com".to_string(),
+                }),
+                subject_confirmations: None,
+            }),
+            name_id_policy: Some(NameIdPolicy {
+                allow_create: Some(true),
+                ..Default::default()
+            }),
+            conditions: Some(Conditions {
+                audience_restrictions: Some(vec![AudienceRestriction {
+                    audience: vec!["https://idp.example.com".to_string()],
+                }]),
+                one_time_use: Some(OneTimeUse {}),
+                ..Default::default()
+            }),
+            requested_authn_context: Some(RequestedAuthnContext {
+                authn_context_class_refs: Some(vec![AuthnContextClassRef {
+                    value: Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_string()),
+                }]),
+                authn_context_decl_refs: None,
+                comparison: Some(AuthnContextComparison::Exact),
+            }),
+            ..Default::default()
+        };
+
+        let xml = req.to_xml().expect("failed to serialize AuthnRequest");
+        crate::traits::assert_strict_namespaces(&xml);
+        let reparsed: AuthnRequest = xml.parse().expect("failed to re-parse AuthnRequest");
+        assert_eq!(reparsed, req);
+
+        assert!("<!DOCTYPE x><saml2p:AuthnRequest/>"
+            .parse::<AuthnRequest>()
+            .is_err());
+    }
+
+    #[cfg(not(feature = "xmlsec"))]
+    #[test]
+    fn test_to_signed_xml_returns_crypto_disabled() {
+        let req = AuthnRequest::default();
+        let err = req
+            .to_signed_xml(&[])
+            .expect_err("expected CryptoDisabled when xmlsec is disabled");
+        assert!(matches!(err, Error::Crypto(CryptoError::CryptoDisabled)));
+    }
+}
+
+#[cfg(test)]
 mod test {
     use super::*;
     use crate::crypto::UrlVerifier;
-
-    #[test]
     #[cfg(feature = "xmlsec")]
+    use crate::crypto::{AllowedDigestAlgorithm, SignaturePolicy};
+
+    #[cfg(feature = "xmlsec")]
+    #[test]
     pub fn test_signed_authn() -> Result<(), Box<dyn std::error::Error>> {
         let private_key = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/test_vectors/private.der"
         ));
 
-        let public_cert = include_bytes!(concat!(
+        let public_cert: CertificateDer = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/test_vectors/public.der"
         ))
@@ -265,7 +337,14 @@ mod test {
             .add_key_info(&public_cert)
             .to_signed_xml(private_key)?;
 
-        assert!(Crypto::verify_signed_xml(signed_authn_request, &public_cert, Some("ID"),).is_ok());
+        // The legacy test template uses SHA-1 for DigestMethod.
+        let policy = SignaturePolicy {
+            digest_algorithms: vec![AllowedDigestAlgorithm::Sha1, AllowedDigestAlgorithm::Sha256],
+            ..SignaturePolicy::default()
+        };
+        let verified =
+            Crypto::verify_and_extract_signed(&signed_authn_request, &[public_cert], &policy)?;
+        assert!(verified.root_was_signed);
 
         Ok(())
     }

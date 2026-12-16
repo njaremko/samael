@@ -1,77 +1,75 @@
 //!
-//! Central XmlSec1 Context
+//! Central XmlSec1 Context initialization
 //!
 use crate::crypto::xmlsec::wrapper::bindings;
 
-use lazy_static::lazy_static;
-
-use super::backend;
 use super::error::XmlSecError;
 use super::XmlSecResult;
-use std::convert::TryInto;
+use std::os::raw::c_int;
 use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-lazy_static! {
-    static ref XMLSEC: Mutex<Option<XmlSecContext>> = Mutex::new(None);
-}
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static INIT_LOCK: Mutex<bool> = Mutex::new(false);
 
+/// Initializes libxml2, xmlsec1, and its OpenSSL crypto backend once per process.
+///
+/// Partial initialization is rolled back on failure so callers may retry cleanly.
 pub fn guarantee_xmlsec_init() -> XmlSecResult<()> {
-    let mut inner = XMLSEC
-        .lock()
-        .expect("Unable to lock global wrapper initalization wrapper");
-
-    if inner.is_none() {
-        *inner = Some(XmlSecContext::new()?);
+    if INITIALIZED.load(Ordering::Acquire) {
+        return Ok(());
     }
 
+    let mut initialized = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if *initialized {
+        return Ok(());
+    }
+
+    libxml::init_parser();
+
+    init_xmlsec()?;
+    if let Err(err) = init_crypto_app() {
+        cleanup_xmlsec();
+        return Err(err);
+    }
+    if let Err(err) = init_crypto() {
+        cleanup_crypto_app();
+        cleanup_xmlsec();
+        return Err(err);
+    }
+
+    // Silence xmlsec1's default stderr error printer; callers inspect returned errors.
+    // SAFETY: xmlsec1 has been initialized under `INIT_LOCK`.
+    unsafe {
+        bindings::xmlSecErrorsDefaultCallbackEnableOutput(0);
+    }
+
+    *initialized = true;
+    INITIALIZED.store(true, Ordering::Release);
     Ok(())
 }
 
-/// XmlSec Global Context
-///
-/// This object initializes the underlying wrapper global state and cleans it
-/// up once gone out of scope. It is checked by all objects in the library that
-/// require the context to be initialized. See [`globals`][globals].
-///
-/// [globals]: globals
-pub struct XmlSecContext {}
-
-impl XmlSecContext {
-    /// Runs wrapper initialization and returns instance of itself.
-    pub fn new() -> XmlSecResult<Self> {
-        unsafe {
-            libxml::bindings::xmlInitParser();
-        }
-
-        init_xmlsec()?;
-        init_crypto_app()?;
-        init_crypto()?;
-
-        Ok(Self {})
-    }
-}
-
-impl Drop for XmlSecContext {
-    fn drop(&mut self) {
-        cleanup_crypto();
-        cleanup_crypto_app();
-        cleanup_xmlsec();
-    }
-}
-
-/// Init wrapper library
+/// Checks xmlsec1 ABI compatibility and initializes the core xmlsec1 library.
 fn init_xmlsec() -> XmlSecResult<()> {
+    let major = c_int::try_from(bindings::XMLSEC_VERSION_MAJOR)
+        .map_err(|_| XmlSecError::XmlSecAbiMismatch)?;
+    let minor = c_int::try_from(bindings::XMLSEC_VERSION_MINOR)
+        .map_err(|_| XmlSecError::XmlSecAbiMismatch)?;
+    let subminor = c_int::try_from(bindings::XMLSEC_VERSION_SUBMINOR)
+        .map_err(|_| XmlSecError::XmlSecAbiMismatch)?;
+
+    // `xmlSecCheckVersionExt` returns 1 if compatible, 0 if not, or negative on error.
     let rc = unsafe {
         bindings::xmlSecCheckVersionExt(
-            bindings::XMLSEC_VERSION_MAJOR.try_into().unwrap(),
-            bindings::XMLSEC_VERSION_MINOR.try_into().unwrap(),
-            bindings::XMLSEC_VERSION_SUBMINOR.try_into().unwrap(),
+            major,
+            minor,
+            subminor,
             bindings::xmlSecCheckVersionMode_xmlSecCheckVersionABICompatible,
         )
     };
 
-    if rc < 0 {
+    if rc != 1 {
         return Err(XmlSecError::XmlSecAbiMismatch);
     }
 
@@ -84,19 +82,9 @@ fn init_xmlsec() -> XmlSecResult<()> {
     }
 }
 
-/// Load default crypto engine if we are supporting dynamic loading for
-/// wrapper-crypto libraries. Use the crypto library name ("openssl",
-/// "nss", etc.) to load corresponding wrapper-crypto library.
+/// Initializes the OpenSSL xmlsec1 crypto app subsystem.
 fn init_crypto_app() -> XmlSecResult<()> {
-    #[cfg(xmlsec_dynamic)]
-    {
-        let rc = unsafe { backend::xmlSecCryptoDLLoadLibrary(null()) };
-        if rc < 0 {
-            return Err(XmlSecError::CryptoLoadLibraryError);
-        }
-    }
-
-    let rc = unsafe { backend::xmlSecCryptoAppInit(null()) };
+    let rc = unsafe { bindings::xmlSecOpenSSLAppInit(null()) };
 
     if rc < 0 {
         Err(XmlSecError::CryptoInitOpenSSLAppError)
@@ -105,9 +93,9 @@ fn init_crypto_app() -> XmlSecResult<()> {
     }
 }
 
-/// Init wrapper-crypto library
+/// Initializes the OpenSSL xmlsec1 crypto engine and registers its transforms.
 fn init_crypto() -> XmlSecResult<()> {
-    let rc = unsafe { backend::xmlSecCryptoInit() };
+    let rc = unsafe { bindings::xmlSecOpenSSLInit() };
 
     if rc < 0 {
         Err(XmlSecError::CryptoInitOpenSSLError)
@@ -116,17 +104,10 @@ fn init_crypto() -> XmlSecResult<()> {
     }
 }
 
-/// Shutdown wrapper-crypto library
-fn cleanup_crypto() {
-    unsafe { backend::xmlSecCryptoShutdown() };
-}
-
-/// Shutdown crypto library
 fn cleanup_crypto_app() {
-    unsafe { backend::xmlSecCryptoAppShutdown() };
+    unsafe { bindings::xmlSecOpenSSLAppShutdown() };
 }
 
-/// Shutdown wrapper library
 fn cleanup_xmlsec() {
     unsafe { bindings::xmlSecShutdown() };
 }

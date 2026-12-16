@@ -1,100 +1,87 @@
 //!
-//! Wrapper for XmlSec Key and Certificate management Context
+//! Wrapper for XmlSec Key and Certificate management
 //!
 use crate::crypto::xmlsec::wrapper::bindings;
 
-use super::backend;
-use super::error::XmlSecError;
-use super::error::XmlSecResult;
+use super::error::{XmlSecError, XmlSecResult};
 use super::xmlsec_internal;
 
-use std::ptr::null;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut, NonNull};
 
-/// x509 key format.
-#[allow(dead_code)]
-#[allow(missing_docs)]
-#[repr(u32)]
+/// X.509 certificate or private key encoding format accepted by xmlsec1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XmlSecKeyFormat {
-    Unknown = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatUnknown,
-    Binary = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatBinary,
-    Pem = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatPem,
-    Der = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatDer,
-    Pkcs8Pem = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatPkcs8Pem,
-    Pkcs8Der = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatPkcs8Der,
-    Pkcs12 = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatPkcs12,
-    CertPem = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatCertPem,
-    CertDer = bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatCertDer,
+    /// DER-encoded private key.
+    Der,
+    /// DER-encoded X.509 certificate.
+    CertDer,
 }
 
-/// Key with which we sign/verify signatures or encrypt data. Used by [`XmlSecSignatureContext`][sigctx].
+impl XmlSecKeyFormat {
+    fn to_raw(self) -> bindings::xmlSecKeyDataFormat {
+        match self {
+            Self::Der => bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatDer,
+            Self::CertDer => bindings::xmlSecKeyDataFormat_xmlSecKeyDataFormatCertDer,
+        }
+    }
+}
+
+/// Key with which we sign or verify signatures. Used by [`XmlSecSignatureContext`].
 ///
-/// [sigctx]: struct.XmlSecSignatureContext.html
+/// [`XmlSecSignatureContext`]: super::XmlSecSignatureContext
 #[derive(Debug)]
-pub struct XmlSecKey(*mut bindings::xmlSecKey);
+pub struct XmlSecKey(NonNull<bindings::xmlSecKey>);
 
 impl XmlSecKey {
-    /// Load key from buffer in memory, specifying format and optionally the password required to decrypt/unlock.
+    /// Loads a key or certificate from a memory buffer in the given format.
     pub fn from_memory(buffer: &[u8], format: XmlSecKeyFormat) -> XmlSecResult<Self> {
+        if buffer.is_empty() {
+            return Err(XmlSecError::KeyLoadError);
+        }
+        let len =
+            bindings::xmlSecSize::try_from(buffer.len()).map_err(|_| XmlSecError::KeyLoadError)?;
+
         xmlsec_internal::guarantee_xmlsec_init()?;
 
-        // Load key from buffer
+        // SAFETY: xmlsec is initialized and `buffer` is valid for `len` bytes.
         let key = unsafe {
-            backend::xmlSecCryptoAppKeyLoadMemory(
+            bindings::xmlSecOpenSSLAppKeyLoadMemory(
                 buffer.as_ptr(),
-                buffer.len().try_into().expect("Key buffer length overflow"),
-                format as u32,
+                len,
+                format.to_raw(),
                 null(),
                 null_mut(),
                 null_mut(),
             )
         };
 
-        if key.is_null() {
-            return Err(XmlSecError::KeyLoadError);
-        }
-
-        Ok(Self(key))
+        NonNull::new(key).map(Self).ok_or(XmlSecError::KeyLoadError)
     }
 
-    /// Create from raw pointer to an underlying wrapper key structure. Henceforth its lifetime will be managed by this
-    /// object.
-    pub unsafe fn from_ptr(ptr: *mut bindings::xmlSecKey) -> Self {
+    /// Takes ownership of a non-null raw `xmlSecKey` pointer.
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid, exclusively owned `xmlSecKey` allocated by xmlsec1
+    /// that can be freed with `xmlSecKeyDestroy`.
+    pub unsafe fn from_ptr(ptr: NonNull<bindings::xmlSecKey>) -> Self {
         Self(ptr)
     }
 
-    /// Leak the internal resource. This is needed by [`XmlSecSignatureContext`][sigctx], since wrapper takes over the
-    /// lifetime management of the underlying resource when setting it as the active key for signature signing or
-    /// verification.
+    /// Transfers ownership of the underlying `xmlSecKey` pointer to xmlsec1 without destroying it.
     ///
-    /// [sigctx]: struct.XmlSecSignatureContext.html
+    /// # Safety
+    /// The caller must ensure the returned pointer is eventually destroyed by xmlsec1
+    /// (for example by storing it in `xmlSecDSigCtx::signKey`).
     pub unsafe fn leak(key: Self) -> *mut bindings::xmlSecKey {
-        let ptr = key.0;
-
+        let ptr = key.0.as_ptr();
         std::mem::forget(key);
-
         ptr
-    }
-}
-
-impl PartialEq for XmlSecKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 // compare pointer addresses
-    }
-}
-
-impl Eq for XmlSecKey {}
-
-impl Clone for XmlSecKey {
-    fn clone(&self) -> Self {
-        let new = unsafe { bindings::xmlSecKeyDuplicate(self.0) };
-
-        Self(new)
     }
 }
 
 impl Drop for XmlSecKey {
     fn drop(&mut self) {
-        unsafe { bindings::xmlSecKeyDestroy(self.0) };
+        // SAFETY: `self.0` is owned exclusively by `self`.
+        unsafe { bindings::xmlSecKeyDestroy(self.0.as_ptr()) };
     }
 }

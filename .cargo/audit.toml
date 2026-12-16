@@ -1,4 +1,3 @@
 [advisories]
-ignore = [
-  "RUSTSEC-2020-0071",
-]
+# Keep empty unless an advisory is explicitly triaged with no upstream fix available.
+ignore = []

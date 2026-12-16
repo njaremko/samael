@@ -1,7 +1,8 @@
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use crate::traits::{ToXml, XmlWriteError};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Writer;
 use serde::Deserialize;
-use std::io::Cursor;
+use std::io::Write;
 
 const NAME: &str = "md:EncryptionMethod";
 
@@ -11,28 +12,12 @@ pub struct EncryptionMethod {
     pub algorithm: String,
 }
 
-impl TryFrom<EncryptionMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: EncryptionMethod) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&EncryptionMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &EncryptionMethod) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for EncryptionMethod {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
-
-        root.push_attribute(("Algorithm", value.algorithm.as_ref()));
-
+        root.push_attribute(("Algorithm", self.algorithm.as_str()));
         writer.write_event(Event::Start(root))?;
         writer.write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }

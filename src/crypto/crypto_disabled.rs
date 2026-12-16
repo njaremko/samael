@@ -1,37 +1,32 @@
-//! This module provides the behaviour if no crypto is available.
+//! Fail-closed crypto provider used when the `xmlsec` feature is disabled.
 
 use crate::crypto::{
-    AllowedSignatureAlgorithm, CertificateDer, CryptoError, CryptoProvider, ReduceMode,
+    CertificateDer, CryptoError, CryptoProvider, KeyTransportParams, SignaturePolicy, VerifiedXml,
+    ZeroizingBytes,
 };
 use crate::schema::CipherValue;
+use openssl::pkey::{PKey, Private};
 
 pub struct NoCrypto;
 
 impl CryptoProvider for NoCrypto {
-    type PrivateKey = ();
-    fn verify_signed_xml<Bytes: AsRef<[u8]>>(
-        _xml: Bytes,
-        _x509_cert_der: &CertificateDer,
-        _id_attribute: Option<&str>,
-    ) -> Result<(), CryptoError> {
-        // todo: Should have a warning??
-        Ok(())
+    fn is_enabled() -> bool {
+        false
     }
 
-    fn reduce_xml_to_signed_with_allowed_algorithms(
-        _xml_str: &str,
-        _certs: &[CertificateDer],
-        _reduce_mode: ReduceMode,
-        _allowed_algorithms: Option<&[AllowedSignatureAlgorithm]>,
-    ) -> Result<String, CryptoError> {
+    fn verify_and_extract_signed(
+        _xml: &str,
+        _certs_der: &[CertificateDer],
+        _policy: &SignaturePolicy,
+    ) -> Result<VerifiedXml, CryptoError> {
         Err(CryptoError::CryptoDisabled)
     }
 
     fn decrypt_assertion_key_info(
         _cipher_value: &CipherValue,
-        _method: &str,
-        _decryption_key: &Self::PrivateKey,
-    ) -> Result<Vec<u8>, CryptoError> {
+        _params: &KeyTransportParams<'_>,
+        _decryption_key: &PKey<Private>,
+    ) -> Result<ZeroizingBytes, CryptoError> {
         Err(CryptoError::CryptoDisabled)
     }
 
@@ -39,7 +34,7 @@ impl CryptoProvider for NoCrypto {
         _cipher_value: &CipherValue,
         _method: &str,
         _decryption_key: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    ) -> Result<ZeroizingBytes, CryptoError> {
         Err(CryptoError::CryptoDisabled)
     }
 
@@ -56,10 +51,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reduce_xml_to_signed_fails_closed_when_crypto_is_disabled() {
-        let error = NoCrypto::reduce_xml_to_signed("<Response/>", &[], ReduceMode::ValidateAndMark)
-            .expect_err("signature reduction should fail when crypto support is disabled");
+    fn all_methods_fail_closed_when_crypto_is_disabled() {
+        assert!(!NoCrypto::is_enabled());
 
-        assert!(matches!(error, CryptoError::CryptoDisabled));
+        let cert = CertificateDer::from(Vec::new());
+        let policy = SignaturePolicy::default();
+        assert!(matches!(
+            NoCrypto::verify_and_extract_signed("<Response/>", &[cert], &policy),
+            Err(CryptoError::CryptoDisabled)
+        ));
+
+        let cipher_value = CipherValue {
+            value: String::new(),
+        };
+        let params = KeyTransportParams {
+            method: "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
+            digest_method: None,
+            oaep_params: None,
+            mgf: None,
+            allow_rsa_1_5: false,
+        };
+        let key_der = include_bytes!("../../test_vectors/idp_private_key.der");
+        let rsa = openssl::rsa::Rsa::private_key_from_der(key_der).unwrap();
+        let private_key = PKey::from_rsa(rsa).unwrap();
+        assert!(matches!(
+            NoCrypto::decrypt_assertion_key_info(&cipher_value, &params, &private_key),
+            Err(CryptoError::CryptoDisabled)
+        ));
+
+        assert!(matches!(
+            NoCrypto::decrypt_assertion_value_info(
+                &cipher_value,
+                "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
+                &[],
+            ),
+            Err(CryptoError::CryptoDisabled)
+        ));
+
+        assert!(matches!(
+            NoCrypto::sign_xml("<Response/>", key_der),
+            Err(CryptoError::CryptoDisabled)
+        ));
     }
 }

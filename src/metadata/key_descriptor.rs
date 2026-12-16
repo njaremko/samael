@@ -1,9 +1,10 @@
 use crate::key_info::KeyInfo;
 use crate::metadata::EncryptionMethod;
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use crate::traits::{ToXml, XmlWriteError};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Writer;
 use serde::Deserialize;
-use std::io::Cursor;
+use std::io::Write;
 
 const NAME: &str = "md:KeyDescriptor";
 
@@ -18,47 +19,62 @@ pub struct KeyDescriptor {
 }
 
 impl KeyDescriptor {
+    /// Returns `true` if this key may be used for signing (SAML2 Metadata §2.4.1.1:
+    /// an omitted `use` attribute is valid for both signing and encryption).
     pub fn is_signing(&self) -> bool {
-        self.key_use
-            .as_ref()
-            .map(|u| u == "signing")
-            .unwrap_or(false)
+        self.key_use.as_deref().is_none_or(|u| u == "signing")
+    }
+
+    /// Returns `true` if this key may be used for encryption (SAML2 Metadata §2.4.1.1:
+    /// an omitted `use` attribute is valid for both signing and encryption).
+    pub fn is_encryption(&self) -> bool {
+        self.key_use.as_deref().is_none_or(|u| u == "encryption")
     }
 }
 
-impl TryFrom<KeyDescriptor> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: KeyDescriptor) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&KeyDescriptor> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &KeyDescriptor) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for KeyDescriptor {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
-        if let Some(key_use) = &value.key_use {
-            root.push_attribute(("use", key_use.as_ref()));
+        if let Some(key_use) = &self.key_use {
+            root.push_attribute(("use", key_use.as_str()));
         }
         writer.write_event(Event::Start(root))?;
 
-        let event: Event<'_> = (&value.key_info).try_into()?;
-        writer.write_event(event)?;
+        self.key_info.write_xml(writer)?;
 
-        if let Some(encryption_methods) = &value.encryption_methods {
-            for method in encryption_methods {
-                let event: Event<'_> = method.try_into()?;
-                writer.write_event(event)?;
-            }
+        for method in self.encryption_methods.iter().flatten() {
+            method.write_xml(writer)?;
         }
 
         writer.write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyDescriptor;
+
+    fn parse(xml: &str) -> KeyDescriptor {
+        quick_xml::de::from_str(xml).expect("valid KeyDescriptor")
+    }
+
+    #[test]
+    fn key_use_semantics() {
+        let omitted = parse("<KeyDescriptor><KeyInfo/></KeyDescriptor>");
+        assert!(omitted.is_signing());
+        assert!(omitted.is_encryption());
+
+        let signing = parse(r#"<KeyDescriptor use="signing"><KeyInfo/></KeyDescriptor>"#);
+        assert!(signing.is_signing());
+        assert!(!signing.is_encryption());
+
+        let encryption = parse(r#"<KeyDescriptor use="encryption"><KeyInfo/></KeyDescriptor>"#);
+        assert!(!encryption.is_signing());
+        assert!(encryption.is_encryption());
+
+        let empty = parse(r#"<KeyDescriptor use=""><KeyInfo/></KeyDescriptor>"#);
+        assert!(!empty.is_signing());
+        assert!(!empty.is_encryption());
     }
 }

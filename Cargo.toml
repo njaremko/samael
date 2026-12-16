@@ -1,8 +1,9 @@
 [package]
 name = "samael"
-version = "0.0.22"
+version = "0.1.0"
 authors = ["Nathan Jaremko <nathan@jaremko.ca>"]
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/njaremko/samael"
@@ -10,35 +11,38 @@ description = "A SAML2 library for Rust"
 keywords = ["saml", "saml2", "xml", "sso"]
 categories = ["authentication"]
 build = "bindings.rs"
+exclude = [
+    "/.cargo/",
+    "/.github/",
+    "/.jj/",
+    "/.vscode/",
+    "/flake.lock",
+    "/flake.nix",
+    "/nix/",
+]
 
 [lib]
-# Disabling doctests because they cause nix build check phase to fail
-doctest = false
-crate-type = ["staticlib", "rlib"]
+doctest = true
+crate-type = ["rlib"]
+
+[package.metadata.docs.rs]
+no-default-features = true
 
 [features]
 default = ["xmlsec"]
-xmlsec = ["libc", "lazy_static", "libxml"]
+xmlsec = ["dep:libxml"]
 
 [build-dependencies]
-pkg-config = "^0.3.17"
-bindgen = "^0.72.1"
+pkg-config = "0.3.30"
+bindgen = { version = "0.73.2", default-features = false, features = ["runtime"] }
 
 [dependencies]
-openssl = "^0.10.0"
-openssl-sys = "^0.9.0"
-openssl-probe = "^0.1.2"
-url = "^2.1.1"
-quick-xml = { version = "^0.41.0", features = ["serialize"] }
-serde = { version = "^1.0.0", features = ["derive"] }
-chrono = { version = "^0.4.0", features = ["serde"] }
-base64 = "^0.22.0"
-flate2 = "^1.0.0"
-rand = "^0.9.0"
-derive_builder = "^0.20.0"
-libxml = { version = "=0.3.3", optional = true }
-uuid = { version = "^1.3.0", features = ["v4"] }
-data-encoding = "2.9.0"
-libc = { version = "^0.2.66", optional = true }
-lazy_static = { version = "^1.4.0", optional = true }
-thiserror = "^2.0.11"
+openssl = "0.10.70"
+url = "2.5.4"
+quick-xml = { version = "0.41.0", features = ["serialize", "overlapped-lists"] }
+serde = { version = "1.0.219", features = ["derive"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
+base64 = "0.22.1"
+flate2 = "1.1.0"
+libxml = { version = "0.3.6", optional = true }
+thiserror = "2.0.12"

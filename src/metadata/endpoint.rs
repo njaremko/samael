@@ -1,7 +1,8 @@
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use crate::traits::XmlWriteError;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Writer;
 use serde::Deserialize;
-use std::io::Cursor;
+use std::io::Write;
 
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Endpoint {
@@ -14,20 +15,20 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    pub fn to_xml(&self, element_name: &str) -> Result<Event, Box<dyn std::error::Error>> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+    pub fn write_xml_as<W: Write>(
+        &self,
+        writer: &mut Writer<W>,
+        element_name: &str,
+    ) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(element_name);
-        root.push_attribute(("Binding", self.binding.as_ref()));
-        root.push_attribute(("Location", self.location.as_ref()));
+        root.push_attribute(("Binding", self.binding.as_str()));
+        root.push_attribute(("Location", self.location.as_str()));
         if let Some(response_location) = &self.response_location {
-            root.push_attribute(("ResponseLocation", response_location.as_ref()));
+            root.push_attribute(("ResponseLocation", response_location.as_str()));
         }
         writer.write_event(Event::Start(root))?;
         writer.write_event(Event::End(BytesEnd::new(element_name)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -46,24 +47,24 @@ pub struct IndexedEndpoint {
 }
 
 impl IndexedEndpoint {
-    pub fn to_xml(&self, element_name: &str) -> Result<Event, Box<dyn std::error::Error>> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+    pub fn write_xml_as<W: Write>(
+        &self,
+        writer: &mut Writer<W>,
+        element_name: &str,
+    ) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(element_name);
-        root.push_attribute(("Binding", self.binding.as_ref()));
-        root.push_attribute(("Location", self.location.as_ref()));
-        root.push_attribute(("index", self.index.to_string().as_ref()));
+        let index = self.index.to_string();
+        root.push_attribute(("Binding", self.binding.as_str()));
+        root.push_attribute(("Location", self.location.as_str()));
+        root.push_attribute(("index", index.as_str()));
         if let Some(response_location) = &self.response_location {
-            root.push_attribute(("ResponseLocation", response_location.as_ref()));
+            root.push_attribute(("ResponseLocation", response_location.as_str()));
         }
-        if let Some(is_default) = &self.is_default {
-            root.push_attribute(("isDefault", is_default.to_string().as_ref()));
+        if let Some(is_default) = self.is_default {
+            root.push_attribute(("isDefault", if is_default { "true" } else { "false" }));
         }
-
         writer.write_event(Event::Start(root))?;
         writer.write_event(Event::End(BytesEnd::new(element_name)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }

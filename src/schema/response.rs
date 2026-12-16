@@ -1,14 +1,16 @@
+use crate::crypto::SAML_PROTOCOL_NS;
 use crate::schema::{Assertion, EncryptedAssertion, Issuer, Status};
 use crate::signature::Signature;
-use chrono::prelude::*;
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use crate::traits::{deserialize_xml, format_timestamp, ToXml, XmlWriteError};
+use jiff::Timestamp;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Writer;
 use serde::Deserialize;
-use std::io::Cursor;
+use std::io::Write;
 use std::str::FromStr;
 
 const NAME: &str = "saml2p:Response";
-const SCHEMA: (&str, &str) = ("xmlns:saml2p", "urn:oasis:names:tc:SAML:2.0:protocol");
+const SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Response {
@@ -19,7 +21,7 @@ pub struct Response {
     #[serde(rename = "@Version")]
     pub version: String,
     #[serde(rename = "@IssueInstant")]
-    pub issue_instant: DateTime<Utc>,
+    pub issue_instant: Timestamp,
     #[serde(rename = "@Destination")]
     pub destination: Option<String>,
     #[serde(rename = "@Consent")]
@@ -40,76 +42,52 @@ impl FromStr for Response {
     type Err = quick_xml::DeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        quick_xml::de::from_str(s)
+        deserialize_xml(s)
     }
 }
 
-impl TryFrom<Response> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: Response) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&Response> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &Response) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
-        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-
+impl ToXml for Response {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
-        root.push_attribute(("ID", value.id.as_ref()));
-        if let Some(resp_to) = &value.in_response_to {
-            root.push_attribute(("InResponseTo", resp_to.as_ref()));
+        root.push_attribute(("ID", self.id.as_str()));
+        if let Some(resp_to) = &self.in_response_to {
+            root.push_attribute(("InResponseTo", resp_to.as_str()));
         }
-        root.push_attribute(("Version", value.version.as_ref()));
+        root.push_attribute(("Version", self.version.as_str()));
         root.push_attribute((
             "IssueInstant",
-            value
-                .issue_instant
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-                .as_ref(),
+            format_timestamp(self.issue_instant).as_str(),
         ));
-        if let Some(destination) = &value.destination {
-            root.push_attribute(("Destination", destination.as_ref()));
+        if let Some(destination) = &self.destination {
+            root.push_attribute(("Destination", destination.as_str()));
         }
-        if let Some(consent) = &value.consent {
-            root.push_attribute(("Consent", consent.as_ref()));
+        if let Some(consent) = &self.consent {
+            root.push_attribute(("Consent", consent.as_str()));
         }
 
         writer.write_event(Event::Start(root))?;
 
-        if let Some(issuer) = &value.issuer {
-            let event: Event<'_> = issuer.try_into()?;
-            writer.write_event(event)?;
+        if let Some(issuer) = &self.issuer {
+            issuer.write_xml(writer)?;
         }
-        if let Some(signature) = &value.signature {
-            let event: Event<'_> = signature.try_into()?;
-            writer.write_event(event)?;
+        if let Some(signature) = &self.signature {
+            signature.write_xml(writer)?;
         }
-        if let Some(status) = &value.status {
-            let event: Event<'_> = status.try_into()?;
-            writer.write_event(event)?;
+        if let Some(status) = &self.status {
+            status.write_xml(writer)?;
         }
 
-        if let Some(assertion) = &value.assertion {
-            let event: Event<'_> = assertion.try_into()?;
-            writer.write_event(event)?;
+        if let Some(assertion) = &self.assertion {
+            assertion.write_xml(writer)?;
         }
 
-        if let Some(encrypted_assertion) = &value.encrypted_assertion {
-            let event: Event<'_> = encrypted_assertion.try_into()?;
-            writer.write_event(event)?;
+        if let Some(encrypted_assertion) = &self.encrypted_assertion {
+            encrypted_assertion.write_xml(writer)?;
         }
 
         writer.write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -126,9 +104,36 @@ mod test {
         ));
         let expected_response: Response =
             response_xml.parse().expect("failed to parse response.xml");
+        assert_eq!(
+            expected_response.id,
+            "_8e8dc5f69a98cc4c1ff3427e5ce34606fd672f91e6"
+        );
+        assert_eq!(expected_response.version, "2.0");
+        assert_eq!(
+            expected_response
+                .issuer
+                .as_ref()
+                .and_then(|i| i.value.as_deref()),
+            Some("http://idp.example.com/metadata.php")
+        );
+        let assertion = expected_response
+            .assertion
+            .as_ref()
+            .expect("Assertion missing");
+        let first_attr_val =
+            &assertion.attribute_statements.as_ref().unwrap()[0].attributes[0].values[0];
+        assert_eq!(first_attr_val.attribute_type.as_deref(), Some("xs:string"));
+        assert_eq!(first_attr_val.value.as_deref(), Some("test"));
+
         let serialized_response = expected_response
-            .to_string()
+            .to_xml()
             .expect("failed to convert response to xml");
+        assert!(!serialized_response.starts_with("<?xml"));
+        crate::traits::assert_strict_namespaces(&serialized_response);
+        assert!(expected_response
+            .to_xml_document()
+            .expect("failed to convert response to xml document")
+            .starts_with("<?xml"));
         let actual_response: Response = serialized_response
             .parse()
             .expect("failed to re-parse response");
@@ -145,9 +150,16 @@ mod test {
         let expected_response: Response = response_xml
             .parse()
             .expect("failed to parse response_signed_assertion.xml");
+        assert!(expected_response
+            .assertion
+            .as_ref()
+            .and_then(|a| a.signature.as_ref())
+            .is_some());
         let serialized_response = expected_response
-            .to_string()
+            .to_xml()
             .expect("failed to convert response to xml");
+        assert!(!serialized_response.starts_with("<?xml"));
+        crate::traits::assert_strict_namespaces(&serialized_response);
         let actual_response: Response = serialized_response
             .parse()
             .expect("failed to re-parse response");
@@ -164,9 +176,12 @@ mod test {
         let expected_response: Response = response_xml
             .parse()
             .expect("failed to parse response_signed.xml");
+        assert!(expected_response.signature.is_some());
         let serialized_response = expected_response
-            .to_string()
+            .to_xml()
             .expect("failed to convert response to xml");
+        assert!(!serialized_response.starts_with("<?xml"));
+        crate::traits::assert_strict_namespaces(&serialized_response);
         let actual_response: Response = serialized_response
             .parse()
             .expect("failed to re-parse response");
@@ -183,9 +198,13 @@ mod test {
         let expected_response: Response = response_xml
             .parse()
             .expect("failed to parse response_encrypted.xml");
+        assert!(expected_response.encrypted_assertion.is_some());
+        assert!(expected_response.assertion.is_none());
         let serialized_response = expected_response
-            .to_string()
+            .to_xml()
             .expect("failed to convert response to xml");
+        assert!(!serialized_response.starts_with("<?xml"));
+        crate::traits::assert_strict_namespaces(&serialized_response);
         let actual_response: Response = serialized_response
             .parse()
             .expect("failed to re-parse response");

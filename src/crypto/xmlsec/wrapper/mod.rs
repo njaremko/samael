@@ -12,7 +12,6 @@
 #[doc(hidden)]
 pub use libxml::tree::document::Document as XmlDocument;
 
-mod backend;
 mod bindings;
 mod error;
 mod keys;
@@ -20,10 +19,7 @@ mod xmldsig;
 mod xmlsec_internal;
 
 // exports
-pub use self::bindings::XMLSEC_DSIG_FLAGS_STORE_SIGNEDINFO_REFERENCES;
-pub use self::error::XmlSecError;
-pub use self::error::XmlSecResult;
-pub use self::keys::XmlSecKey;
-pub use self::keys::XmlSecKeyFormat;
-pub use self::xmldsig::VerifiedReference;
-pub use self::xmldsig::XmlSecSignatureContext;
+pub use self::error::{XmlSecError, XmlSecResult};
+pub use self::keys::{XmlSecKey, XmlSecKeyFormat};
+pub use self::xmldsig::{resolve_verification_transforms, XmlSecSignatureContext};
+pub use self::xmlsec_internal::guarantee_xmlsec_init;

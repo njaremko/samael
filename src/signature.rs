@@ -1,14 +1,15 @@
-use crate::crypto::CertificateDer;
+use crate::crypto::{mime_encode_x509_cert, CertificateDer, XML_DSIG_NS};
 use crate::key_info::{KeyInfo, X509Data};
-use base64::{engine::general_purpose, Engine as _};
+use crate::traits::{write_text_element, ToXml, XmlWriteError};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::Writer;
 use serde::Deserialize;
-use std::io::Cursor;
+use std::convert::Infallible;
+use std::io::Write;
 use std::str::FromStr;
 
 const NAME: &str = "ds:Signature";
-const SCHEMA: (&str, &str) = ("xmlns:ds", "http://www.w3.org/2000/09/xmldsig#");
+const SCHEMA: (&str, &str) = ("xmlns:ds", XML_DSIG_NS);
 
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Signature {
@@ -24,6 +25,20 @@ pub struct Signature {
 
 impl Signature {
     pub fn template(ref_id: &str, x509_cert_der: &CertificateDer) -> Self {
+        Self::template_with_algorithms(
+            ref_id,
+            x509_cert_der,
+            SignatureAlgorithm::RsaSha256,
+            DigestAlgorithm::Sha256,
+        )
+    }
+
+    pub fn template_with_algorithms(
+        ref_id: &str,
+        x509_cert_der: &CertificateDer,
+        signature_algorithm: SignatureAlgorithm,
+        digest_algorithm: DigestAlgorithm,
+    ) -> Self {
         Signature {
             id: None,
             signed_info: SignedInfo {
@@ -32,7 +47,7 @@ impl Signature {
                     algorithm: "http://www.w3.org/2001/10/xml-exc-c14n#".to_string(),
                 },
                 signature_method: SignatureMethod {
-                    algorithm: SignatureAlgorithm::RsaSha256,
+                    algorithm: signature_algorithm,
                     hmac_output_length: None,
                 },
                 reference: vec![Reference {
@@ -50,74 +65,69 @@ impl Signature {
                         ],
                     }),
                     digest_method: DigestMethod {
-                        algorithm: DigestAlgorithm::Sha1,
+                        algorithm: digest_algorithm,
                     },
                     digest_value: Some(DigestValue {
-                        base64_content: Some("".to_string()),
+                        base64_content: Some(String::new()),
                     }),
-                    uri: Some(format!("#{}", ref_id)),
+                    uri: Some(format!("#{ref_id}")),
                     reference_type: None,
                     id: None,
                 }],
             },
             signature_value: SignatureValue {
                 id: None,
-                base64_content: Some("".to_string()),
+                base64_content: Some(String::new()),
             },
             key_info: Some(vec![KeyInfo {
                 id: None,
                 x509_data: Some(X509Data {
-                    certificates: vec![crate::crypto::mime_encode_x509_cert(x509_cert_der)],
+                    certificates: vec![mime_encode_x509_cert(x509_cert_der)],
                 }),
             }]),
         }
     }
 
     pub fn add_key_info(&mut self, public_cert_der: &CertificateDer) -> &mut Self {
-        self.key_info.get_or_insert(Vec::new()).push(KeyInfo {
-            id: None,
-            x509_data: Some(X509Data {
-                certificates: vec![general_purpose::STANDARD.encode(public_cert_der.der_data())],
-            }),
-        });
+        let encoded = mime_encode_x509_cert(public_cert_der);
+        let key_infos = self.key_info.get_or_insert_with(Vec::new);
+        if let Some(first) = key_infos.first_mut() {
+            first
+                .x509_data
+                .get_or_insert_with(|| X509Data {
+                    certificates: Vec::new(),
+                })
+                .certificates
+                .push(encoded);
+        } else {
+            key_infos.push(KeyInfo {
+                id: None,
+                x509_data: Some(X509Data {
+                    certificates: vec![encoded],
+                }),
+            });
+        }
         self
     }
 }
 
-impl TryFrom<Signature> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: Signature) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&Signature> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &Signature) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for Signature {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
-        if let Some(id) = &value.id {
-            root.push_attribute(("Id", id.as_ref()));
+        if let Some(id) = &self.id {
+            root.push_attribute(("Id", id.as_str()));
         }
         writer.write_event(Event::Start(root))?;
-        let event: Event<'_> = (&value.signed_info).try_into()?;
-        writer.write_event(event)?;
-        let event: Event<'_> = (&value.signature_value).try_into()?;
-        writer.write_event(event)?;
-        if let Some(key_infos) = &value.key_info {
+        self.signed_info.write_xml(writer)?;
+        self.signature_value.write_xml(writer)?;
+        if let Some(key_infos) = &self.key_info {
             for key_info in key_infos {
-                let event: Event<'_> = key_info.try_into()?;
-                writer.write_event(event)?;
+                key_info.write_xml(writer)?;
             }
         }
         writer.write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -131,32 +141,18 @@ pub struct SignatureValue {
     pub base64_content: Option<String>,
 }
 
-impl TryFrom<SignatureValue> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: SignatureValue) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&SignatureValue> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &SignatureValue) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for SignatureValue {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(SIGNATURE_VALUE_NAME);
-        if let Some(id) = &value.id {
-            root.push_attribute(("Id", id.as_ref()));
+        if let Some(id) = &self.id {
+            root.push_attribute(("Id", id.as_str()));
         }
         writer.write_event(Event::Start(root))?;
-        if let Some(ref base64_content) = value.base64_content {
-            writer.write_event(Event::Text(BytesText::from_escaped(base64_content)))?;
+        if let Some(base64_content) = &self.base64_content {
+            writer.write_event(Event::Text(BytesText::new(base64_content)))?;
         }
         writer.write_event(Event::End(BytesEnd::new(SIGNATURE_VALUE_NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -174,37 +170,20 @@ pub struct SignedInfo {
     pub reference: Vec<Reference>,
 }
 
-impl TryFrom<SignedInfo> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: SignedInfo) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&SignedInfo> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &SignedInfo) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for SignedInfo {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(SIGNED_INFO_NAME);
-        if let Some(id) = &value.id {
-            root.push_attribute(("Id", id.as_ref()));
+        if let Some(id) = &self.id {
+            root.push_attribute(("Id", id.as_str()));
         }
         writer.write_event(Event::Start(root))?;
-        let event: Event<'_> = (&value.canonicalization_method).try_into()?;
-        writer.write_event(event)?;
-        let event: Event<'_> = (&value.signature_method).try_into()?;
-        writer.write_event(event)?;
-        for reference in &value.reference {
-            let event: Event<'_> = reference.try_into()?;
-            writer.write_event(event)?;
+        self.canonicalization_method.write_xml(writer)?;
+        self.signature_method.write_xml(writer)?;
+        for reference in &self.reference {
+            reference.write_xml(writer)?;
         }
         writer.write_event(Event::End(BytesEnd::new(SIGNED_INFO_NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -216,26 +195,12 @@ pub struct CanonicalizationMethod {
     pub algorithm: String,
 }
 
-impl TryFrom<CanonicalizationMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: CanonicalizationMethod) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&CanonicalizationMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &CanonicalizationMethod) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for CanonicalizationMethod {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(CANONICALIZATION_METHOD);
-        root.push_attribute(("Algorithm", value.algorithm.as_ref()));
+        root.push_attribute(("Algorithm", self.algorithm.as_str()));
         writer.write_event(Event::Empty(root))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -246,91 +211,106 @@ const HMAC_OUTPUT_LENGTH_NAME: &str = "ds:HMACOutputLength";
 pub struct SignatureMethod {
     #[serde(rename = "@Algorithm")]
     pub algorithm: SignatureAlgorithm,
-    #[serde(rename = "@ds:HMACOutputLength")]
-    #[serde(alias = "@HMACOutputLength")]
+    #[serde(rename = "HMACOutputLength")]
     pub hmac_output_length: Option<usize>,
 }
 
-impl TryFrom<SignatureMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: SignatureMethod) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&SignatureMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &SignatureMethod) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
-
+impl ToXml for SignatureMethod {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(SIGNATURE_METHOD_NAME);
-        root.push_attribute(("Algorithm", value.algorithm.value()));
+        root.push_attribute(("Algorithm", self.algorithm.value()));
 
-        if let Some(hmac_output_length) = &value.hmac_output_length {
+        if let Some(hmac_output_length) = self.hmac_output_length {
             writer.write_event(Event::Start(root))?;
-
-            writer.write_event(Event::Start(BytesStart::new(HMAC_OUTPUT_LENGTH_NAME)))?;
-
-            writer.write_event(Event::Text(BytesText::from_escaped(
-                hmac_output_length.to_string(),
-            )))?;
-
-            writer.write_event(Event::End(BytesEnd::new(HMAC_OUTPUT_LENGTH_NAME)))?;
-
-            writer.write_event(Event::End(BytesEnd::new(SIGNATURE_METHOD_NAME)))?;
+            write_text_element(
+                writer,
+                HMAC_OUTPUT_LENGTH_NAME,
+                &hmac_output_length.to_string(),
+            )?;
             writer.write_event(Event::End(BytesEnd::new(SIGNATURE_METHOD_NAME)))?;
         } else {
             writer.write_event(Event::Empty(root))?;
         }
 
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub enum SignatureAlgorithm {
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha224")]
+    RsaSha224,
     #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256")]
     RsaSha256,
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384")]
+    RsaSha384,
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512")]
+    RsaSha512,
     #[serde(rename = "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1")]
     Sha256RsaMGF1,
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha224")]
+    EcdsaSha224,
     #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256")]
     EcdsaSha256,
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384")]
+    EcdsaSha384,
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512")]
+    EcdsaSha512,
+    #[serde(rename = "http://www.w3.org/2009/xmldsig11#dsa-sha256")]
+    DsaSha256,
+    #[serde(rename = "http://www.w3.org/2000/09/xmldsig#rsa-sha1")]
+    RsaSha1,
     #[serde(untagged)]
     Unsupported(String),
 }
 
 impl FromStr for SignatureAlgorithm {
-    type Err = Box<dyn std::error::Error>;
+    type Err = Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
-            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256" => SignatureAlgorithm::RsaSha256,
-            "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1" => {
-                SignatureAlgorithm::Sha256RsaMGF1
-            }
-            "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256" => {
-                SignatureAlgorithm::EcdsaSha256
-            }
+            Self::RSA_SHA224 => SignatureAlgorithm::RsaSha224,
+            Self::RSA_SHA256 => SignatureAlgorithm::RsaSha256,
+            Self::RSA_SHA384 => SignatureAlgorithm::RsaSha384,
+            Self::RSA_SHA512 => SignatureAlgorithm::RsaSha512,
+            Self::SHA256_RSA_MGF1 => SignatureAlgorithm::Sha256RsaMGF1,
+            Self::ECDSA_SHA224 => SignatureAlgorithm::EcdsaSha224,
+            Self::SHA256_ECDSA => SignatureAlgorithm::EcdsaSha256,
+            Self::ECDSA_SHA384 => SignatureAlgorithm::EcdsaSha384,
+            Self::ECDSA_SHA512 => SignatureAlgorithm::EcdsaSha512,
+            Self::DSA_SHA256 => SignatureAlgorithm::DsaSha256,
+            Self::RSA_SHA1 => SignatureAlgorithm::RsaSha1,
             i => SignatureAlgorithm::Unsupported(i.to_string()),
         })
     }
 }
 
 impl SignatureAlgorithm {
+    const RSA_SHA224: &'static str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha224";
     const RSA_SHA256: &'static str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+    const RSA_SHA384: &'static str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384";
+    const RSA_SHA512: &'static str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512";
     const SHA256_RSA_MGF1: &'static str = "http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1";
+    const ECDSA_SHA224: &'static str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha224";
     const SHA256_ECDSA: &'static str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
+    const ECDSA_SHA384: &'static str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
+    const ECDSA_SHA512: &'static str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512";
+    const DSA_SHA256: &'static str = "http://www.w3.org/2009/xmldsig11#dsa-sha256";
+    const RSA_SHA1: &'static str = "http://www.w3.org/2000/09/xmldsig#rsa-sha1";
 
     pub fn value(&self) -> &str {
         match self {
+            SignatureAlgorithm::RsaSha224 => Self::RSA_SHA224,
             SignatureAlgorithm::RsaSha256 => Self::RSA_SHA256,
+            SignatureAlgorithm::RsaSha384 => Self::RSA_SHA384,
+            SignatureAlgorithm::RsaSha512 => Self::RSA_SHA512,
             SignatureAlgorithm::Sha256RsaMGF1 => Self::SHA256_RSA_MGF1,
+            SignatureAlgorithm::EcdsaSha224 => Self::ECDSA_SHA224,
             SignatureAlgorithm::EcdsaSha256 => Self::SHA256_ECDSA,
+            SignatureAlgorithm::EcdsaSha384 => Self::ECDSA_SHA384,
+            SignatureAlgorithm::EcdsaSha512 => Self::ECDSA_SHA512,
+            SignatureAlgorithm::DsaSha256 => Self::DSA_SHA256,
+            SignatureAlgorithm::RsaSha1 => Self::RSA_SHA1,
             SignatureAlgorithm::Unsupported(algo) => algo,
         }
     }
@@ -344,44 +324,24 @@ const XPATH_NAME: &str = "ds:XPath";
 pub struct Transform {
     #[serde(rename = "@Algorithm")]
     pub algorithm: String,
-    #[serde(rename = "@ds:XPath")]
-    #[serde(alias = "@XPath")]
+    #[serde(rename = "XPath")]
     pub xpath: Option<String>,
 }
 
-impl TryFrom<Transform> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: Transform) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&Transform> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &Transform) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for Transform {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(TRANSFORM_NAME);
-        root.push_attribute(("Algorithm", value.algorithm.as_ref()));
+        root.push_attribute(("Algorithm", self.algorithm.as_str()));
 
-        if let Some(xpath) = &value.xpath {
+        if let Some(xpath) = &self.xpath {
             writer.write_event(Event::Start(root))?;
-
-            let xpath_root = Event::Start(BytesStart::new(XPATH_NAME));
-            writer.write_event(xpath_root)?;
-            writer.write_event(Event::Text(BytesText::from_escaped(xpath)))?;
-            writer.write_event(Event::End(BytesEnd::new(XPATH_NAME)))?;
-
+            write_text_element(writer, XPATH_NAME, xpath)?;
             writer.write_event(Event::End(BytesEnd::new(TRANSFORM_NAME)))?;
         } else {
             writer.write_event(Event::Empty(root))?;
         }
 
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -391,30 +351,14 @@ pub struct Transforms {
     pub transforms: Vec<Transform>,
 }
 
-impl TryFrom<Transforms> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: Transforms) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&Transforms> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &Transforms) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
-        let root = BytesStart::new(TRANSFORMS_NAME);
-        writer.write_event(Event::Start(root))?;
-        for transform in &value.transforms {
-            let event: Event<'_> = transform.try_into()?;
-            writer.write_event(event)?;
+impl ToXml for Transforms {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
+        writer.write_event(Event::Start(BytesStart::new(TRANSFORMS_NAME)))?;
+        for transform in &self.transforms {
+            transform.write_xml(writer)?;
         }
         writer.write_event(Event::End(BytesEnd::new(TRANSFORMS_NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -426,26 +370,12 @@ pub struct DigestMethod {
     pub algorithm: DigestAlgorithm,
 }
 
-impl TryFrom<DigestMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: DigestMethod) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&DigestMethod> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &DigestMethod) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for DigestMethod {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(DIGEST_METHOD);
-        root.push_attribute(("Algorithm", value.algorithm.value()));
+        root.push_attribute(("Algorithm", self.algorithm.value()));
         writer.write_event(Event::Empty(root))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -453,22 +383,38 @@ impl TryFrom<&DigestMethod> for Event<'_> {
 pub enum DigestAlgorithm {
     #[serde(rename = "http://www.w3.org/2000/09/xmldsig#sha1")]
     Sha1,
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#sha224")]
+    Sha224,
     #[serde(rename = "http://www.w3.org/2001/04/xmlenc#sha256")]
     Sha256,
+    #[serde(rename = "http://www.w3.org/2001/04/xmldsig-more#sha384")]
+    Sha384,
+    #[serde(rename = "http://www.w3.org/2001/04/xmlenc#sha512")]
+    Sha512,
     #[serde(untagged)]
     Unsupported(String),
 }
 
 impl DigestAlgorithm {
     const SHA1: &'static str = "http://www.w3.org/2000/09/xmldsig#sha1";
+    const SHA224: &'static str = "http://www.w3.org/2001/04/xmldsig-more#sha224";
     const SHA256: &'static str = "http://www.w3.org/2001/04/xmlenc#sha256";
+    const SHA384: &'static str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
+    const SHA512: &'static str = "http://www.w3.org/2001/04/xmlenc#sha512";
 
     pub fn value(&self) -> &str {
         match self {
             DigestAlgorithm::Sha1 => Self::SHA1,
+            DigestAlgorithm::Sha224 => Self::SHA224,
             DigestAlgorithm::Sha256 => Self::SHA256,
+            DigestAlgorithm::Sha384 => Self::SHA384,
+            DigestAlgorithm::Sha512 => Self::SHA512,
             DigestAlgorithm::Unsupported(algo) => algo,
         }
+    }
+
+    pub fn uri(&self) -> &str {
+        self.value()
     }
 }
 
@@ -479,29 +425,15 @@ pub struct DigestValue {
     #[serde(rename = "$value")]
     pub base64_content: Option<String>,
 }
-impl TryFrom<DigestValue> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
 
-    fn try_from(value: DigestValue) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&DigestValue> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &DigestValue) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
-        let root = BytesStart::new(DIGEST_VALUE_NAME);
-        writer.write_event(Event::Start(root))?;
-        if let Some(ref base64_content) = value.base64_content {
-            writer.write_event(Event::Text(BytesText::from_escaped(base64_content)))?;
+impl ToXml for DigestValue {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
+        writer.write_event(Event::Start(BytesStart::new(DIGEST_VALUE_NAME)))?;
+        if let Some(base64_content) = &self.base64_content {
+            writer.write_event(Event::Text(BytesText::new(base64_content)))?;
         }
         writer.write_event(Event::End(BytesEnd::new(DIGEST_VALUE_NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
@@ -524,55 +456,36 @@ pub struct Reference {
     pub id: Option<String>,
 }
 
-impl TryFrom<Reference> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: Reference) -> Result<Self, Self::Error> {
-        (&value).try_into()
-    }
-}
-
-impl TryFrom<&Reference> for Event<'_> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: &Reference) -> Result<Self, Self::Error> {
-        let mut write_buf = Vec::new();
-        let mut writer = Writer::new(Cursor::new(&mut write_buf));
+impl ToXml for Reference {
+    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(REFERENCE_NAME);
-        if let Some(id) = &value.id {
-            root.push_attribute(("Id", id.as_ref()));
+        if let Some(id) = &self.id {
+            root.push_attribute(("Id", id.as_str()));
         }
-        if let Some(uri) = &value.uri {
-            root.push_attribute(("URI", uri.as_ref()));
+        if let Some(uri) = &self.uri {
+            root.push_attribute(("URI", uri.as_str()));
         }
-        if let Some(reference_type) = &value.reference_type {
-            root.push_attribute(("Type", reference_type.as_ref()));
+        if let Some(reference_type) = &self.reference_type {
+            root.push_attribute(("Type", reference_type.as_str()));
         }
         writer.write_event(Event::Start(root))?;
 
-        if let Some(transforms) = &value.transforms {
-            let event: Event<'_> = transforms.try_into()?;
-            writer.write_event(event)?;
+        if let Some(transforms) = &self.transforms {
+            transforms.write_xml(writer)?;
         }
 
-        let event: Event<'_> = (&value.digest_method).try_into()?;
-        writer.write_event(event)?;
-        if let Some(ref digest_value) = value.digest_value {
-            let event: Event<'_> = digest_value.try_into()?;
-            writer.write_event(event)?;
+        self.digest_method.write_xml(writer)?;
+        if let Some(digest_value) = &self.digest_value {
+            digest_value.write_xml(writer)?;
         }
 
         writer.write_event(Event::End(BytesEnd::new(REFERENCE_NAME)))?;
-        Ok(Event::Text(BytesText::from_escaped(String::from_utf8(
-            write_buf,
-        )?)))
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod test {
-    use crate::traits::ToXml;
-
     use super::*;
 
     #[test]
@@ -585,7 +498,7 @@ mod test {
 </ds:Signature>
 "##;
         let deserialized: Signature = quick_xml::de::from_str(signature)?;
-        let serialized = deserialized.to_string()?;
+        let serialized = deserialized.to_xml()?;
         let re_deserialized: Signature = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
 
@@ -600,7 +513,7 @@ mod test {
 <ds:Reference URI="#pfxe33e94d1-ae1f-a607-5c5d-f0fd9d1bd963"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/><ds:DigestValue/></ds:Reference></ds:SignedInfo>
 "##;
         let deserialized: SignedInfo = quick_xml::de::from_str(signed_info)?;
-        let serialized = deserialized.to_string()?;
+        let serialized = deserialized.to_xml()?;
         let re_deserialized: SignedInfo = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
 
@@ -610,10 +523,10 @@ mod test {
     #[test]
     pub fn test_canonicalizationmethod_deserialization() -> Result<(), Box<dyn std::error::Error>> {
         let canonicalization_method =
-            r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#;
+            r##"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"##;
         let deserialized: CanonicalizationMethod =
             quick_xml::de::from_str(canonicalization_method)?;
-        let serialized = deserialized.to_string()?;
+        let serialized = deserialized.to_xml()?;
         let re_deserialized: CanonicalizationMethod = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
 
@@ -624,13 +537,26 @@ mod test {
     pub fn test_signaturemethod_deserialization() -> Result<(), Box<dyn std::error::Error>> {
         let signature_method = r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#;
         let deserialized: SignatureMethod = quick_xml::de::from_str(signature_method)?;
-        let serialized = deserialized.to_string()?;
+        assert_eq!(deserialized.algorithm, SignatureAlgorithm::RsaSha256);
+        let serialized = deserialized.to_xml()?;
         let re_deserialized: SignatureMethod = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
 
         let algo = r#"<ds:SignatureMethod Algorithm="UNSUPPORTED" />"#;
         let deserialized: SignatureMethod = quick_xml::de::from_str(algo)?;
-        let serialized = deserialized.to_string()?;
+        assert_eq!(
+            deserialized.algorithm,
+            SignatureAlgorithm::Unsupported("UNSUPPORTED".to_string())
+        );
+        let serialized = deserialized.to_xml()?;
+        let re_deserialized: SignatureMethod = quick_xml::de::from_str(&serialized)?;
+        assert_eq!(deserialized, re_deserialized);
+
+        let hmac = r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#hmac-sha256"><ds:HMACOutputLength>128</ds:HMACOutputLength></ds:SignatureMethod>"#;
+        let deserialized: SignatureMethod = quick_xml::de::from_str(hmac)?;
+        assert_eq!(deserialized.hmac_output_length, Some(128));
+        let serialized = deserialized.to_xml()?;
+        assert_eq!(serialized.matches("</ds:SignatureMethod>").count(), 1);
         let re_deserialized: SignatureMethod = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
 
@@ -639,11 +565,21 @@ mod test {
 
     #[test]
     pub fn test_transform_deserialization() -> Result<(), Box<dyn std::error::Error>> {
-        let transforms = r#"<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>"#;
+        let transforms = r##"<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms>"##;
         let deserialized: Transforms = quick_xml::de::from_str(transforms)?;
-        let serialized = deserialized.to_string()?;
+        let serialized = deserialized.to_xml()?;
         let re_deserialized: Transforms = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
+
+        let xpath_transform = Transform {
+            algorithm: "http://www.w3.org/TR/1999/REC-xpath-19991116".to_string(),
+            xpath: Some("count(. | //a[@x < 1 & 'y' > \"z\"])".to_string()),
+        };
+        let serialized = xpath_transform.to_xml()?;
+        assert!(serialized.contains("<ds:XPath>"));
+        assert!(serialized.contains("&lt;"));
+        let reparsed: Transform = quick_xml::de::from_str(&serialized)?;
+        assert_eq!(reparsed, xpath_transform);
 
         Ok(())
     }
@@ -653,16 +589,81 @@ mod test {
         let digest_method =
             r#"<ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1" />"#;
         let deserialized: DigestMethod = quick_xml::de::from_str(digest_method)?;
-        let serialized = deserialized.to_string()?;
+        assert_eq!(deserialized.algorithm, DigestAlgorithm::Sha1);
+        let serialized = deserialized.to_xml()?;
         let re_deserialized: DigestMethod = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
 
         let digest_method = r#"<ds:DigestMethod Algorithm="UNSUPPORTED" />"#;
         let deserialized: DigestMethod = quick_xml::de::from_str(digest_method)?;
-        let serialized = deserialized.to_string()?;
+        let serialized = deserialized.to_xml()?;
         let re_deserialized: DigestMethod = quick_xml::de::from_str(&serialized)?;
         assert_eq!(deserialized, re_deserialized);
 
         Ok(())
+    }
+
+    #[test]
+    pub fn test_template_defaults_and_add_key_info() {
+        let cert1: CertificateDer = b"cert-one".to_vec().into();
+        let cert2: CertificateDer = b"cert-two".to_vec().into();
+
+        let mut sig = Signature::template("req-1", &cert1);
+        assert_eq!(
+            sig.signed_info.signature_method.algorithm,
+            SignatureAlgorithm::RsaSha256
+        );
+        assert_eq!(
+            sig.signed_info.reference[0].digest_method.algorithm,
+            DigestAlgorithm::Sha256
+        );
+
+        sig.add_key_info(&cert2);
+        let key_infos = sig.key_info.as_ref().expect("key_info missing");
+        assert_eq!(key_infos.len(), 1);
+        let certs = &key_infos[0]
+            .x509_data
+            .as_ref()
+            .expect("x509_data missing")
+            .certificates;
+        assert_eq!(
+            certs,
+            &vec![mime_encode_x509_cert(&cert1), mime_encode_x509_cert(&cert2)]
+        );
+
+        let custom = Signature::template_with_algorithms(
+            "req-2",
+            &cert1,
+            SignatureAlgorithm::EcdsaSha384,
+            DigestAlgorithm::Sha384,
+        );
+        assert_eq!(
+            custom.signed_info.signature_method.algorithm,
+            SignatureAlgorithm::EcdsaSha384
+        );
+        assert_eq!(
+            custom.signed_info.reference[0].digest_method.algorithm,
+            DigestAlgorithm::Sha384
+        );
+    }
+
+    #[test]
+    pub fn test_values_are_xml_escaped() {
+        let sv = SignatureValue {
+            id: None,
+            base64_content: Some("<bad>&".to_string()),
+        };
+        assert_eq!(
+            sv.to_xml().unwrap(),
+            "<ds:SignatureValue>&lt;bad&gt;&amp;</ds:SignatureValue>"
+        );
+
+        let dv = DigestValue {
+            base64_content: Some("<bad>&".to_string()),
+        };
+        assert_eq!(
+            dv.to_xml().unwrap(),
+            "<ds:DigestValue>&lt;bad&gt;&amp;</ds:DigestValue>"
+        );
     }
 }
