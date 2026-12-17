@@ -8,178 +8,177 @@
 [mit-badge]: https://img.shields.io/crates/l/samael
 [mit-url]: https://github.com/njaremko/samael/blob/master/LICENSE
 
-A SAML 2.0 library for Rust (minimum supported Rust version: `1.88`).
+A 100% pure-Rust SAML 2.0 library with **zero C dependencies** and `#![forbid(unsafe_code)]`.
+
+Samael works out of the box with standard `cargo build` on Linux (including static musl), macOS, Windows, and WebAssembly (WASI). It targets Rust edition `2024` with a minimum supported Rust version (MSRV) of **`1.89`**.
+
+Upgrading from `0.1.x`? See [MIGRATING.md](https://github.com/njaremko/samael/blob/master/MIGRATING.md).
 
 Pull requests are welcome.
 
-## Features
+## Workspace architecture
 
-- Serializing and deserializing SAML 2.0 messages and metadata
-- SP-initiated SSO Redirect-POST binding
-- IdP-initiated SSO (disabled by default; opt in explicitly via `allow_idp_initiated(true)`)
-- Validating SAML assertions, including encrypted assertions:
-  - **Key transport:**
-    - `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p`
-    - `http://www.w3.org/2009/xmlenc11#rsa-oaep`
-    - `http://www.w3.org/2001/04/xmlenc#rsa-1_5` *(disabled by default; explicit opt-in via `allow_rsa_1_5`)*
-  - **Content encryption:**
-    - `http://www.w3.org/2009/xmlenc11#aes128-gcm`
-    - `http://www.w3.org/2009/xmlenc11#aes192-gcm`
-    - `http://www.w3.org/2009/xmlenc11#aes256-gcm`
-    - `http://www.w3.org/2001/04/xmlenc#aes128-cbc`
-    - `http://www.w3.org/2001/04/xmlenc#aes192-cbc`
-    - `http://www.w3.org/2001/04/xmlenc#aes256-cbc`
+The workspace is split into five lockstep-versioned (`0.2.0`) crates so metadata, schema, and cryptographic layers compile in parallel:
 
-    *(AES-CBC decryption on unsigned `Response` envelopes is disabled by default; explicit opt-in via `allow_unsigned_cbc`.)*
-- Verifying `SAMLRequest` (`AuthnRequest`) message signatures (XML and HTTP-Redirect URL signatures)
-- Creating signed `SAMLResponse` messages (RSA and ECDSA)
+| Crate | Purpose |
+| --- | --- |
+| `samael` | Root facade: re-exports, `prelude`, extension traits, `service_provider` (`sp`), and `idp` (`idp`) |
+| `samael-core` | Protocol-independent primitives: namespaces, `Copy` algorithm enums, `ToXml` / `XmlWriter` / `ParseError`, RFC 3986 URL helpers, `TimingPolicy`, `Attribute`, `KeyInfo`, and `Signature` AST (zero crypto, zero `roxmltree`, zero `url`) |
+| `samael-metadata` | SAML 2.0 metadata and MDUI types (`EntityDescriptor`, `EntitiesDescriptor`, `Binding`, helpers; zero crypto) |
+| `samael-schema` | SAML 2.0 core, protocol, and XML-Enc AST types (`AuthnRequest`, `Response`, `Assertion`, `EncryptedAssertion`, etc.; zero crypto) |
+| `samael-crypto` | Pure-Rust keys/certificates (`PrivateKey`, `PublicKey`, `Certificate`, `SigningCredentials`), C14N 1.0, XMLDSig, HTTP-Redirect signing/verification, and optional XML-Enc |
 
-### Feature flags and native dependencies
+## Cargo feature flags
 
-The `xmlsec` feature is **enabled by default** and adds XML signing, verification, and assertion decryption via bindings to `xmlsec1` (based on a modified copy of [rust-xmlsec](https://github.com/voipir/rust-xmlsec)).
+All feature flags are strictly additive:
 
-Setting `default-features = false` disables XML signing, verification, and decryption while keeping SAML parsing/serialization, HTTP-Redirect URL signing/verification, and `docs.rs` builds working without `xmlsec1` or `libxml2`.
-
-With the default `xmlsec` feature enabled, the build script uses `pkg-config` to probe `xmlsec1-openssl` directly (`xmlsec1-config` is not required). Install the following development libraries and tools:
-
-- `libiconv` *(macOS only; not needed on Linux)*
-- `libtool`
-- `libxml2`
-- `libxslt`
-- `libclang`
-- `openssl`
-- `pkg-config`
-- `xmlsec1` (with the OpenSSL backend / `xmlsec1-openssl.pc`)
-
-## Build instructions
-
-This repository provides a pure [Nix](https://nixos.org) flake with the stable Rust toolchain and the C libraries required by `xmlsec` so you do not need to install them globally.
-
-1. [Install Nix](https://github.com/DeterminateSystems/nix-installer).
-2. Build the library:
-   ```sh
-   nix build
-   ```
-3. Run all flake checks (build, clippy, rustdoc, rustfmt, cargo-audit, nextest, MSRV, and `--no-default-features` checks):
-   ```sh
-   nix flake check
-   ```
-4. Enter the development shell:
-   ```sh
-   nix develop
-   ```
-
-Common Cargo commands (inside `nix develop` or with native libraries installed):
-
-```sh
-cargo test
-cargo test --no-default-features
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+```toml
+default = ["sp", "idp", "sha1"]
 ```
+
+| Feature | Enables |
+| --- | --- |
+| `metadata` | `samael-metadata` |
+| `schema` | `samael-schema` |
+| `crypto` | `samael-crypto` (keys, certificates, XMLDSig, C14N 1.0, HTTP-Redirect) |
+| `xmlenc` | `crypto` + XML-Enc assertion decryption (`aes`, `aes-gcm`, `cbc`) |
+| `cert-builder` | `crypto` + `samael-crypto/cert-builder` (self-signed X.509 certificate builder, DER-encoded directly via `der` with zero `sha1` dependency; also enabled by `idp`) |
+| `sp` | Service Provider (`metadata`, `schema`, `crypto`, `xmlenc`, HTTP-Redirect DEFLATE via pure-Rust `flate2`/`miniz_oxide`, `AuthnRequestBindingExt`) |
+| `idp` | Identity Provider (`metadata`, `schema`, `crypto`, `cert-builder`) |
+| `sha1` | Compiles legacy SHA-1 support (`Sha1`, `RsaSha1`, `rsa-oaep-mgf1p`, and `xmlenc11#rsa-oaep` SHA-1 digest / MGF1-SHA1 variants). No-op without `crypto`; **never** adds SHA-1 to `SignaturePolicy::default()`. |
+| `rsa-1-5` | *(Off by default.)* Implies `xmlenc` + `crypto` and compiles legacy `xmlenc#rsa-1_5` key transport decryption. Still requires runtime `DecryptionConfig::allow_rsa_1_5(true)`. The signed-outer-`Response` restriction is enforced by `ServiceProvider` (low-level `EncryptedAssertionExt::decrypt_to_xml` and `decrypt_assertion_key_info` do not verify outer signatures). Distinct from RSASSA-PKCS1-v1_5 signing, which is mandatory in SAML. |
+
+Standalone `samael-crypto` exposes `default = ["xmlenc", "sha1"]`, plus `cert-builder` and `rsa-1-5` (which implies `xmlenc`).
+
+No native C libraries are required to build or use `samael`. (`xmlsec1` and `openssl` are included in `nix develop` solely for fixture generation scripts and the `#[ignore]` `xmlsec_interop` differential test.)
+
+## Supported algorithms
+
+- **XMLDSig & HTTP-Redirect signatures:**
+  - *Allowed by default (`SignaturePolicy::default()`):* `rsa-sha256`, `rsa-sha384`, `rsa-sha512`, `ecdsa-sha256` (P-256), `ecdsa-sha384` (P-384), `ecdsa-sha512` (P-521), with a minimum RSA key size of **2048 bits** (configurable via `SignaturePolicy::with_min_rsa_bits`).
+  - *Opt-in legacy:* `rsa-sha224`, and `rsa-sha1` (requires the `sha1` feature).
+  - *Dropped in `0.2.0`:* `ecdsa-sha224`, `dsa-sha256`, and `sha256-rsa-MGF1` (unrecognized algorithm URIs still round-trip losslessly in the XML AST via `AlgorithmUri::Unknown`).
+- **XMLDSig digests:**
+  - *Allowed by default:* `sha256`, `sha384`, `sha512`.
+  - *Opt-in legacy:* `sha224`, and `sha1` (requires the `sha1` feature).
+- **XML Canonicalization 1.0:**
+  - *Allowed by default:* Exclusive C14N 1.0 (with and without comments, including `ec:InclusiveNamespaces`). Single-transform `[enveloped-signature]` references use implicit Inclusive C14N 1.0 without comments per W3C XMLDSig §4.3.3.5.
+  - *Opt-in explicit:* Inclusive C14N 1.0 (with and without comments).
+- **XML-Enc key transport (`xmlenc` feature):**
+  - `http://www.w3.org/2009/xmlenc11#rsa-oaep` (SHA-1/256/384/512 × MGF1-SHA1/256/384/512; SHA-1 variants require `sha1`)
+  - `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` (requires `sha1`)
+  - `http://www.w3.org/2001/04/xmlenc#rsa-1_5` *(requires **both** the `rsa-1-5` Cargo feature and runtime `allow_rsa_1_5(true)`; restricted to signed outer `Response` envelopes by `ServiceProvider`)*
+- **XML-Enc content encryption (`xmlenc` feature):**
+  - `aes128-gcm`, `aes192-gcm`, `aes256-gcm`
+  - `aes128-cbc`, `aes192-cbc`, `aes256-cbc` *(disabled on unsigned `Response` envelopes by default; opt in via `DecryptionConfig::allow_unsigned_cbc(true)`)*
 
 ## Usage
 
-Add the dependencies for the example below:
+Add `samael` to `Cargo.toml` (no `openssl` or system package required):
 
 ```toml
 [dependencies]
-samael = "0.1.0"
-tokio = { version = "1", features = ["full"] }
-warp = "0.3"
-reqwest = "0.12"
-openssl = "0.10"
+samael = "0.2.0"
+
+# Recommended for fast RSA key generation in debug builds (this repository already sets it;
+# alternatively scope optimization to `rsa`, `crypto-bigint`, and `crypto-primes`):
+[profile.dev.package."*"]
+opt-level = 2
 ```
 
-Example Service Provider (SP-initiated flow):
+### Service Provider (SP)
 
 ```rust,no_run
-use openssl::pkey::PKey;
-use openssl::rsa::Rsa;
-use openssl::x509::X509;
-use samael::crypto::CertificateDer;
-use samael::metadata::{ContactPerson, EntityDescriptor};
-use samael::service_provider::ServiceProviderBuilder;
-use samael::traits::ToXml;
-use std::collections::HashMap;
 use std::fs;
-use warp::http::StatusCode;
-use warp::Filter;
+use samael::prelude::*;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let resp = reqwest::get("https://idp.example.com/metadata")
-        .await?
-        .text()
-        .await?;
-    let idp_metadata: EntityDescriptor = resp.parse()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let idp_metadata: EntityDescriptor = fs::read_to_string("idp-metadata.xml")?.parse()?;
+    let key = PrivateKey::from_pem(&fs::read("sp-key.pem")?)?;
+    let cert = Certificate::from_pem(&fs::read("sp-cert.pem")?)?;
+    let creds = SigningCredentials::new(key.clone(), cert)?;
 
-    let cert = X509::from_pem(&fs::read("./publickey.cer")?)?;
-    let private_key = Rsa::private_key_from_pem(&fs::read("./privatekey.pem")?)?;
+    let sp = ServiceProvider::builder(
+        "https://sp.example.com/metadata",
+        "https://sp.example.com/saml/acs",
+    )
+    .signing_credentials(creds)
+    .build_with_idp(idp_metadata)?;
 
-    let sp = ServiceProviderBuilder::default()
-        .entity_id("https://sp.example.com/metadata")
-        .key(PKey::from_rsa(private_key)?)
-        .certificate(CertificateDer::from(cert.to_der()?))
-        .contact_person(ContactPerson {
-            sur_name: Some("Bob".to_string()),
-            contact_type: Some("technical".to_string()),
-            ..ContactPerson::default()
-        })
-        .idp_metadata(idp_metadata)
-        .acs_url("https://sp.example.com/saml/acs")
-        .slo_url("https://sp.example.com/saml/slo")
-        .build();
+    let _metadata_xml = sp.metadata()?.to_xml_document()?;
+    let sso_url = sp.idp_sso_url(Binding::HttpRedirect).ok_or("missing SSO URL")?;
+    let req = sp.make_authn_request(sso_url)?;
+    let _redirect_url = req.signed_redirect("relay-state", &key)?;
 
-    let metadata = sp.metadata()?.to_xml_document()?;
-
-    let metadata_route = warp::get().and(warp::path("metadata")).map(move || {
-        warp::reply::with_header(
-            metadata.clone(),
-            "content-type",
-            "application/samlmetadata+xml",
-        )
-    });
-
-    let acs_route = warp::post()
-        .and(warp::path("acs"))
-        .and(warp::body::form())
-        .map(move |form: HashMap<String, String>| {
-            let Some(encoded_resp) = form.get("SAMLResponse") else {
-                return warp::reply::with_status(
-                    "missing SAMLResponse".to_string(),
-                    StatusCode::BAD_REQUEST,
-                );
-            };
-
-            match sp.parse_base64_response(encoded_resp, Some(&["a_possible_request_id"])) {
-                Ok(assertion) => {
-                    // IMPORTANT: Persist seen `assertion.id` values until `NotOnOrAfter`
-                    // (plus configured clock skew) and reject duplicates to prevent replay.
-                    warp::reply::with_status(
-                        format!("Authenticated subject: {:?}", assertion.subject),
-                        StatusCode::OK,
-                    )
-                }
-                Err(err) => {
-                    eprintln!("SAMLResponse validation failed: {err}");
-                    warp::reply::with_status(
-                        "invalid SAMLResponse".to_string(),
-                        StatusCode::UNAUTHORIZED,
-                    )
-                }
-            }
-        });
-
-    let saml_routes = warp::path("saml").and(acs_route.or(metadata_route));
-    warp::serve(saml_routes).run(([127, 0, 0, 1], 8080)).await;
+    // In your POST /saml/acs handler, verify the base64 `SAMLResponse` form parameter:
+    let encoded_saml_response = "...";
+    let verified: VerifiedAssertion =
+        sp.parse_post_response(encoded_saml_response, ExpectedRequest::One(&req.id))?;
+    // Persist `verified.assertion_id()` until `verified.replay_until()` to block replays.
+    println!("subject={:?} replay_until={}", verified.subject_name_id(), verified.replay_until());
     Ok(())
 }
 ```
 
-### Security notes
+### Identity Provider (IdP)
 
-- **Replay protection:** `samael` is stateless. Callers **MUST** persist every accepted `Assertion.id` value until its `NotOnOrAfter` timestamp (plus any configured clock skew) and reject replayed assertions, and should consume matched `AuthnRequest` IDs after a single use.
-- **IdP-initiated SSO:** `allow_idp_initiated` defaults to `false`. Only enable it if your threat model requires unsolicited responses.
-- **RSA PKCS#1 v1.5:** `rsa-1_5` key transport is disabled by default due to Bleichenbacher-class attacks. Prefer `rsa-oaep-mgf1p` or `rsa-oaep`, and only set `allow_rsa_1_5` when interoperating with a legacy IdP that requires it.
-- **Unsigned AES-CBC responses:** `allow_unsigned_cbc` defaults to `false`. Decrypting AES-CBC assertions inside an unsigned `Response` envelope requires explicit opt-in; prefer AES-GCM or a signed outer `Response`.
+```rust,no_run
+use std::fs;
+use samael::prelude::*;
+
+fn handle_authn_request(request_xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let key = PrivateKey::from_pem(&fs::read("idp-key.pem")?)?;
+    let cert = Certificate::from_pem(&fs::read("idp-cert.pem")?)?;
+    let idp = IdentityProvider::new(SigningCredentials::new(key, cert)?);
+    let sp = SpMetadata::from_xml(&fs::read_to_string("sp-metadata.xml")?)?;
+
+    let validated = UnverifiedAuthnRequest::from_xml(request_xml)?
+        .verify_with_sp(&sp, &SignaturePolicy::default())?
+        .validate(&sp, "https://idp.example.com/sso", TimingPolicy::default())?;
+    // Verify the resolved ACS binding matches the binding you deliver over (e.g. HTTP-POST).
+    if validated.acs_binding() != Binding::HttpPost.uri() {
+        return Err("unsupported ACS binding".into());
+    }
+
+    let params =
+        AuthnResponseParams::for_request("https://idp.example.com", &validated, "alice@example.com");
+    Ok(idp.sign_authn_response(&params)?)
+}
+```
+
+## Building and testing
+
+```sh
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --check
+cargo test -p samael --all-features --test xmlsec_interop -- --ignored # requires `xmlsec1` on PATH
+```
+
+WebAssembly targets checked in CI:
+
+```sh
+cargo check --locked --target wasm32-unknown-unknown -p samael --no-default-features --features metadata,schema
+cargo check --locked --workspace --target wasm32-wasip2 --all-features
+```
+
+On `wasm32-unknown-unknown`, there is no default OS clock or RNG: use `*_at` methods (or enable `jiff/js`), and when enabling `crypto`, `sp`, or `idp`, prefer `wasm32-wasip2` or configure `getrandom`'s `wasm_js` backend alongside `jiff/js`.
+
+This repository also includes a pure [Nix](https://nixos.org) flake (pinned to `nixos-26.11`, Rust `1.100.1`, and `xmlsec` `1.3.12`):
+
+- `nix build` builds the workspace (`--locked --workspace --all-features`).
+- `nix flake check` runs `samael`, `samael-clippy`, `samael-doc` (`--all-features`), `samael-fmt`, `samael-audit`, `samael-nextest`, `samael-features` (feature-matrix checks for `samael` and standalone `samael-crypto`, dependency-isolation assertions, `--no-default-features`/`cert-builder`/`sp`/`idp`/`xmlenc`/`schema_crypto` feature-scoped tests, `xmlsec_interop` `--no-run` without `sha1`, workspace doctests via `--workspace --all-features --doc`, offline `samael-core` packaging via `cargo package --no-verify`, and `cargo package --list` manifest assertions verifying `LICENSE`/`README.md` inclusion and fixture exclusion across all 5 crates), `samael-xmlsec-diff` (runs the `#[ignore]` `xmlsec_interop` test with `xmlsec` and `openssl`), and `samael-msrv` (checks `--workspace --all-features` on Rust `1.89.0`). All non-MSRV Cargo checks build with `RUSTFLAGS="-D warnings"`.
+- `nix develop` enters a dev shell with the Rust toolchain, `cargo-audit`, `cargo-nextest`, `xmlsec`, and `openssl`.
+
+## Security notes
+
+- **Replay protection:** `samael` is stateless. Callers **must** persist every accepted `VerifiedAssertion::assertion_id()` until `VerifiedAssertion::replay_until()` (which accounts for matched/valid bearer confirmations, `Conditions/@NotOnOrAfter`, and configured clock skew) and reject duplicates, and should consume matched `AuthnRequest` IDs after a single use.
+- **IdP-initiated SSO:** Choose request-correlation expectations explicitly per call with `ExpectedRequest` (`One`, `AnyOf`, `IdpInitiated`, or `SpOrIdpInitiated`). Only pass `IdpInitiated` or `SpOrIdpInitiated` when your threat model requires unsolicited responses.
+- **Metadata advertisement vs. assertion-signature enforcement:** `ServiceProviderBuilder::want_assertions_signed` (default `true`) only sets the `WantAssertionsSigned` attribute advertised in generated SP metadata; it does not reject unsigned inner `Assertion`s delivered inside a signed outer `Response` (SAML 2.0 Profiles §4.1.4.2). To require at runtime that every accepted `Assertion` (plain or encrypted) carries its own verified IdP signature, enable `ServiceProviderBuilder::require_assertions_signed(true)` (default `false`; rejects unsigned assertions with `SpError::AssertionNotSigned`).
+- **XML size and node limits:** `FromStr` (`.parse()`) implementations on metadata and schema types are unbounded; for untrusted XML, use `from_xml_with_max_bytes` (with `DEFAULT_MAX_XML_BYTES`, re-exported from `samael-metadata` and `samael-schema`), `SpMetadata::from_xml`, or `ServiceProvider` response verification. XML deserialization and decrypted-assertion root inspection also cap element count at `DEFAULT_MAX_XML_NODES` (`131_072`), returning `ParseError::MaxNodesExceeded`.
+- **X.509 certificate validity and CA filtering:** X.509 `notBefore`/`notAfter` dates are ignored by default (following SAML2Int convention; only metadata `validUntil` is enforced) unless `ServiceProviderBuilder::enforce_certificate_validity(true)` or `SpMetadata::with_enforce_certificate_validity(true)` is enabled. CA certificates (`BasicConstraints` `ca=true`) are filtered across all `<ds:X509Data>` entries inside each `<ds:KeyInfo>` when at least one non-CA certificate is present. `Certificate::from_pem` rejects PEM blocks whose label is not `CERTIFICATE`. Upstream `x509-cert` limits `BasicConstraints` `pathLenConstraint` to `u8` (`<= 255`).
+- **RSA PKCS#1 v1.5 (`rsa-1_5`):** Disabled at compile time and runtime by default due to Bleichenbacher/Marvin-class timing attacks. Prefer `rsa-oaep` or `rsa-oaep-mgf1p`. Enabling `rsa-1_5` requires both the `rsa-1-5` Cargo feature and `DecryptionConfig::allow_rsa_1_5(true)`; `ServiceProvider` permits it only inside signed outer `Response` envelopes (low-level `EncryptedAssertionExt::decrypt_to_xml` and `decrypt_assertion_key_info` do not verify outer signatures).
+- **Unsigned AES-CBC and low-level decryption:** `DecryptionConfig::allow_unsigned_cbc` defaults to `false`. Decrypting AES-CBC assertions inside an unsigned `Response` envelope requires explicit opt-in; avoid unauthenticated AES-CBC and prefer AES-GCM or a signed outer `Response`. Low-level `EncryptedAssertionExt::decrypt_to_xml` does not verify signatures and evaluates all `<EncryptedKey>` candidates without early exit (`constant_candidate_count = true`).
+- **Minimum RSA key size:** `SignaturePolicy::default()` enforces `min_rsa_bits = 2048` on XML signing, XML verification, HTTP-Redirect signing (`sign_url` and `signed_redirect`), and HTTP-Redirect verification (`UrlVerifier`). Use `sign_url_with` / `signed_redirect_with` (with `SignaturePolicy::with_min_rsa_bits` or custom algorithms) when non-default algorithms or legacy smaller keys are required.
+- **Upstream `rsa 0.10.0` caveats:** Upstream `rsa 0.10.0` documents remaining PKCS#1 v1.5 (`rsa-1_5`) timing caveats (`RustCrypto/RSA#626`), ignores the leading `Y` octet during RSAES-OAEP decryption instead of checking `Y == 0x00` (RFC 8017 §7.1.2 step 3.g), and omits `qinv` (as well as the secret prime `p` inside `BoxedMontyParams`) in `PrecomputedValues::zeroize`.
+- **Unsupported encrypted elements:** `<saml2:EncryptedID>` and `<saml2:EncryptedAttribute>` are currently unsupported and ignored during deserialization.

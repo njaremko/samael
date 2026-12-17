@@ -3,7 +3,7 @@
     $ grep "$(openssl x509 -inform der -in idp_cert.der | grep -v -- '-----' | tr -d '\n')" *
     idp_metadata.xml:                    <ds:X509Certificate>....
 
-TODO: it is unknown which key signed `response_signed.xml` (it is not the certificate in `idp_metadata.xml`). It is used only for parsing tests; signature verification is covered by `idp::tests::test_accept_signed_with_correct_key_idp_2` and `test_accept_signed_with_correct_key_idp_3`.
+TODO: it is unknown which key signed `response_signed.xml` (it is not the certificate in `idp_metadata.xml`). It is used only for parsing tests; signature verification of `response_signed_by_idp_2.xml` and `response_signed_by_idp_ecdsa.xml` is covered in `src/service_provider/tests.rs` and `crates/samael-crypto/src/xmldsig/tests.rs`.
 
 `response_encrypted.xml` is an encrypted response; it is encrypted with the public key in `sp_cert.pem`. `sp_private.pem` is the private key of `sp_cert.pem`. Note that `sp_cert.pem` (`CN=example.com`) and `sp_cert.der` (`CN=sp.example.com`) are distinct certificates, not different encodings of the same cert.
 
@@ -51,7 +51,7 @@ xmlsec1 --sign --privkey-der ec_private.der,ec_cert.der --output response_signed
 
 # Multi-signature responses (`multi_saml_response.sh`)
 
-`multi_saml_response.sh` generates `cert.pem` (a 10-year self-signed cert) from `private.der`, then signs `multi_saml_response_template.xml` in two passes using `xmlsec1` (writing the intermediate PEM key and first-pass XML to a temporary directory that is removed on exit):
+`multi_saml_response.sh` generates `cert.pem` from `private.der` (the checked-in `cert.pem` is valid for 1 year, `2026-04-02` to `2027-04-02`; re-running the script passes `-days 3650` for a 10-year self-signed cert), then signs `multi_saml_response_template.xml` in two passes using `xmlsec1` (writing the intermediate PEM key and first-pass XML to a temporary directory that is removed on exit):
 
 1. Signs the nested `Assertion` (temporary intermediate XML).
 2. Signs the enclosing `Response` (`multi_saml_response_signed_2.xml`).
@@ -60,7 +60,7 @@ Run it from any directory with `bash test_vectors/multi_saml_response.sh`.
 
 # Security / attack fixtures
 
-These fixtures exercise signature verification defenses (`XmlSec::verify_and_extract_signed`) in `src/idp/tests.rs` (and `src/crypto/xmlsec/mod.rs` for `xpath_transform.xml` and `xpointer_attack_signed.xml`):
+These fixtures exercise signature verification defenses (`samael_crypto::verify_and_extract_signed` and `ServiceProvider::parse_xml_response_at`) in `crates/samael-crypto/src/xmldsig/tests.rs` and `src/service_provider/tests.rs`:
 
 - `ancestor_attack_signed.xml`: wraps a signed `Response`/`Assertion` inside a malicious outer `Response` `<Issuer>` to verify unsigned ancestor wrapping is rejected.
 - `object_attack_response_template.xml` / `object_attack_response.xml`: places an unsigned `<saml:Assertion>` inside `<ds:Object>` under `<ds:Signature>` to verify `<ds:Object>`-wrapping attacks are rejected.
