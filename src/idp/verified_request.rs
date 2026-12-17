@@ -145,13 +145,23 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         Ok(Self { request, xml })
     }
 
-    /// Parses an unverified `AuthnRequest` XML document bounded by [`DEFAULT_MAX_XML_BYTES`].
+    /// Parses an unverified `AuthnRequest` XML document bounded by [`DEFAULT_MAX_XML_BYTES`],
+    /// rejecting documents whose root element is not a SAML 2.0 `AuthnRequest`.
+    ///
+    /// Callers inflating HTTP-Redirect `SAMLRequest` payloads **must** bound raw-DEFLATE
+    /// decompression (for example via `DeflateDecoder::take(DEFAULT_MAX_XML_BYTES as u64 + 1)`)
+    /// before calling this method.
     pub fn from_xml(xml: &'a str) -> Result<Self, Error> {
         Self::from_xml_with_max_bytes(xml, DEFAULT_MAX_XML_BYTES)
     }
 
     /// Parses an unverified `AuthnRequest` XML document, rejecting inputs larger than
-    /// `max_bytes` bytes with [`Error::ParseAuthnRequest`].
+    /// `max_bytes` bytes or documents whose root element is not a SAML 2.0 `AuthnRequest` with
+    /// [`Error::ParseAuthnRequest`].
+    ///
+    /// Callers inflating HTTP-Redirect `SAMLRequest` payloads **must** bound raw-DEFLATE
+    /// decompression (for example via `DeflateDecoder::take(max_bytes as u64 + 1)`) before
+    /// calling this method.
     pub fn from_xml_with_max_bytes(xml: &'a str, max_bytes: usize) -> Result<Self, Error> {
         Self::from_xml_cow(Cow::Borrowed(xml), max_bytes)
     }
@@ -210,6 +220,11 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     }
 
     /// Verifies the request against a single trusted X.509 certificate.
+    ///
+    /// Unlike [`Self::verify_with_sp`], this method does not associate `cert` with any
+    /// [`SpMetadata`]; callers must bind `cert` (the resulting
+    /// [`VerifiedAuthnRequest::signing_cert`]) to `sp.entity_id()` themselves before calling
+    /// [`VerifiedAuthnRequest::validate`].
     pub fn verify_with_cert(
         self,
         cert: &Certificate,
@@ -221,6 +236,10 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     /// Verifies the request against one or more trusted X.509 certificates, requiring a
     /// root-enveloped signature over a SAML 2.0 `AuthnRequest`, and deserializes the
     /// returned request strictly from the verified pre-digest XML.
+    ///
+    /// Unlike [`Self::verify_with_sp`], this method does not associate `certs` with any
+    /// [`SpMetadata`]; callers must bind [`VerifiedAuthnRequest::signing_cert`] to
+    /// `sp.entity_id()` themselves before calling [`VerifiedAuthnRequest::validate`].
     pub fn verify_with_certs(
         self,
         certs: &[Certificate],
@@ -287,6 +306,10 @@ impl SelfSignedAuthnRequest {
     /// Promotes this request to a [`VerifiedAuthnRequest`] (preserving
     /// [`Self::signing_cert`] with `signing_cert_index() == None`) after `check` confirms
     /// that [`Self::signing_cert`] is trusted.
+    ///
+    /// Callers must ensure `check` binds [`Self::signing_cert`] to the expected
+    /// `sp.entity_id()` (unlike [`UnverifiedAuthnRequest::verify_with_sp`],
+    /// [`VerifiedAuthnRequest::validate`] does not re-check that `signing_cert` belongs to `sp`).
     pub fn trust_with<E>(
         self,
         check: impl FnOnce(&Certificate) -> Result<(), E>,
@@ -346,6 +369,11 @@ impl VerifiedAuthnRequest {
 
     /// Performs SAML 2.0 semantic validation against trusted `sp` metadata at the current
     /// system timestamp.
+    ///
+    /// Callers that obtained `self` without [`UnverifiedAuthnRequest::verify_with_sp`] (or
+    /// [`UnverifiedAuthnRequest::verify_with_sp_at`]) must bind [`Self::signing_cert`] to
+    /// `sp.entity_id()` themselves; this method does not check that `signing_cert` appears in
+    /// `sp`.
     pub fn validate(
         self,
         sp: &SpMetadata,
@@ -357,6 +385,11 @@ impl VerifiedAuthnRequest {
 
     /// Performs SAML 2.0 semantic validation against trusted `sp` metadata at `now`,
     /// consuming `self` without cloning the underlying `AuthnRequest`.
+    ///
+    /// Callers that obtained `self` without [`UnverifiedAuthnRequest::verify_with_sp`] (or
+    /// [`UnverifiedAuthnRequest::verify_with_sp_at`]) must bind [`Self::signing_cert`] to
+    /// `sp.entity_id()` themselves; this method does not check that `signing_cert` appears in
+    /// `sp`.
     pub fn validate_at(
         self,
         sp: &SpMetadata,

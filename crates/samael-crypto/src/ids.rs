@@ -1,14 +1,15 @@
 //! Random SAML 2.0 identifier generation backed by the operating system CSPRNG.
 
 use crate::error::CryptoError;
+use crate::rng::{EntropySource, SystemRng};
 
 /// 160 bits of randomness, meeting SAML 2.0 Core §1.3.4 identifier requirements.
 const ID_RANDOM_BYTES: usize = 20;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-fn gen_prefixed_id(prefix: &str) -> Result<String, CryptoError> {
+fn gen_prefixed_id(prefix: &str, rng: &mut dyn EntropySource) -> Result<String, CryptoError> {
     let mut bytes = [0u8; ID_RANDOM_BYTES];
-    getrandom::fill(&mut bytes).map_err(|e| CryptoError::RandomGenerationFailed(e.to_string()))?;
+    rng.fill_bytes(&mut bytes)?;
 
     let mut id = String::with_capacity(prefix.len() + ID_RANDOM_BYTES * 2);
     id.push_str(prefix);
@@ -21,17 +22,44 @@ fn gen_prefixed_id(prefix: &str) -> Result<String, CryptoError> {
 
 /// Generates a random SAML request identifier (`id-` followed by 40 lowercase hex chars).
 pub fn gen_saml_request_id() -> Result<String, CryptoError> {
-    gen_prefixed_id("id-")
+    gen_prefixed_id("id-", &mut SystemRng)
+}
+
+/// Generates a SAML request identifier (`id-` followed by 40 lowercase hex chars) using `rng`.
+///
+/// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+pub fn gen_saml_request_id_with_rng<R: EntropySource + ?Sized>(
+    mut rng: &mut R,
+) -> Result<String, CryptoError> {
+    gen_prefixed_id("id-", &mut rng)
 }
 
 /// Generates a random SAML response identifier (`id` followed by 40 lowercase hex chars).
 pub fn gen_saml_response_id() -> Result<String, CryptoError> {
-    gen_prefixed_id("id")
+    gen_prefixed_id("id", &mut SystemRng)
+}
+
+/// Generates a SAML response identifier (`id` followed by 40 lowercase hex chars) using `rng`.
+///
+/// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+pub fn gen_saml_response_id_with_rng<R: EntropySource + ?Sized>(
+    mut rng: &mut R,
+) -> Result<String, CryptoError> {
+    gen_prefixed_id("id", &mut rng)
 }
 
 /// Generates a random SAML assertion identifier (`_` followed by 40 lowercase hex chars).
 pub fn gen_saml_assertion_id() -> Result<String, CryptoError> {
-    gen_prefixed_id("_")
+    gen_prefixed_id("_", &mut SystemRng)
+}
+
+/// Generates a SAML assertion identifier (`_` followed by 40 lowercase hex chars) using `rng`.
+///
+/// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+pub fn gen_saml_assertion_id_with_rng<R: EntropySource + ?Sized>(
+    mut rng: &mut R,
+) -> Result<String, CryptoError> {
+    gen_prefixed_id("_", &mut rng)
 }
 
 #[cfg(test)]

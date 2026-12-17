@@ -567,4 +567,22 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn content_encryption_is_aead_and_is_cbc_all_variants() {
+        let expected = [
+            (ContentEncryptionAlgorithm::Aes128Gcm, true, false),
+            (ContentEncryptionAlgorithm::Aes192Gcm, true, false),
+            (ContentEncryptionAlgorithm::Aes256Gcm, true, false),
+            (ContentEncryptionAlgorithm::Aes128Cbc, false, true),
+            (ContentEncryptionAlgorithm::Aes192Cbc, false, true),
+            (ContentEncryptionAlgorithm::Aes256Cbc, false, true),
+        ];
+        assert_eq!(expected.len(), ContentEncryptionAlgorithm::ALL.len());
+        for (alg, is_aead, is_cbc) in expected {
+            assert_eq!(alg.is_aead(), is_aead, "{alg:?}.is_aead()");
+            assert_eq!(alg.is_cbc(), is_cbc, "{alg:?}.is_cbc()");
+            assert!(ContentEncryptionAlgorithm::ALL.contains(&alg));
+        }
+    }
 }

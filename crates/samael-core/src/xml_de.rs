@@ -540,6 +540,15 @@ impl<'de> XmlDeserializer<'de> {
         tag: &BytesStart<'de>,
         collect_attrs: bool,
     ) -> Result<StartInfo<'de>, ParseError> {
+        self.enter_start_tag_with_ns(tag, collect_attrs)
+            .map(|(info, _)| info)
+    }
+
+    fn enter_start_tag_with_ns(
+        &mut self,
+        tag: &BytesStart<'de>,
+        collect_attrs: bool,
+    ) -> Result<(StartInfo<'de>, Option<u32>), ParseError> {
         if self.depth >= DEFAULT_MAX_XML_DEPTH {
             return Err(ParseError::MaxDepthExceeded {
                 max: DEFAULT_MAX_XML_DEPTH,
@@ -590,15 +599,15 @@ impl<'de> XmlDeserializer<'de> {
         )?;
 
         self.ns_scope.push_frame(bound);
-        let elem_ns = match elem_prefix {
-            Some(prefix) => self
-                .ns_scope
-                .get(prefix)
-                .map_or(ElemNs::UnboundPrefix, |b| ElemNs::from_kind(b.kind)),
-            None => match self.ns_scope.get("").map(|b| b.kind) {
-                None => ElemNs::None,
-                Some(NsKind::Empty) => ElemNs::Empty,
-                Some(kind) => ElemNs::from_kind(kind),
+        let (elem_ns, elem_ns_id) = match elem_prefix {
+            Some(prefix) => match self.ns_scope.get(prefix) {
+                Some(b) => (ElemNs::from_kind(b.kind), Some(b.id)),
+                None => (ElemNs::UnboundPrefix, None),
+            },
+            None => match self.ns_scope.get("") {
+                None => (ElemNs::None, None),
+                Some(b) if b.kind == NsKind::Empty => (ElemNs::Empty, Some(b.id)),
+                Some(b) => (ElemNs::from_kind(b.kind), Some(b.id)),
             },
         };
         let local = borrow_input_str(self.input, elem_local);
@@ -649,14 +658,72 @@ impl<'de> XmlDeserializer<'de> {
         }
         let attrs_end = self.attrs_pool.len();
         self.depth += 1;
-        Ok(StartInfo {
-            local,
-            ns: elem_ns,
-            attrs_start,
-            attrs_end,
-            arena_start,
-            is_nil,
-        })
+        Ok((
+            StartInfo {
+                local,
+                ns: elem_ns,
+                attrs_start,
+                attrs_end,
+                arena_start,
+                is_nil,
+            },
+            elem_ns_id,
+        ))
+    }
+
+    fn read_root_start(
+        &mut self,
+        expected_root: Option<(&[&str], &str)>,
+    ) -> Result<StartInfo<'de>, ParseError> {
+        let (tag, is_empty) = loop {
+            match self.read_content_event()? {
+                RawEvent::Start(tag) => break (tag, false),
+                RawEvent::Empty(tag) => break (tag, true),
+                RawEvent::Text(text) => {
+                    let content = text
+                        .xml_content(XmlVersion::Implicit1_0)
+                        .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
+                    if !is_xml_whitespace(content.as_bytes()) {
+                        return Err(ParseError::InvalidXmlDeclaration(
+                            "unexpected content in XML prolog".to_owned(),
+                        ));
+                    }
+                }
+                RawEvent::Eof => {
+                    return Err(ParseError::Xml(
+                        "unexpected EOF before XML root element".to_owned(),
+                    ));
+                }
+                RawEvent::CData(_) | RawEvent::GeneralRef(_) | RawEvent::End => {
+                    return Err(ParseError::InvalidXmlDeclaration(
+                        "unexpected content in XML prolog".to_owned(),
+                    ));
+                }
+            }
+        };
+        let (info, bound_ns_id) = self.enter_start_tag_with_ns(&tag, true)?;
+        if let Some((expected_locals, expected_ns)) = expected_root {
+            if !expected_locals.contains(&info.local) {
+                return Err(ParseError::InvalidValue(format!(
+                    "unexpected root element `{}`",
+                    info.local
+                )));
+            }
+            // Resolve while the root's namespace frame is still active (before leaving an
+            // empty root element releases any dynamic URI entry).
+            let bound_ns = bound_ns_id.map(|id| self.ns_scope.uri_of(id));
+            if bound_ns.is_some_and(|uri| uri != expected_ns) {
+                return Err(ParseError::InvalidValue(format!(
+                    "unexpected root namespace for `{}`",
+                    info.local
+                )));
+            }
+        }
+        if is_empty {
+            self.leave_element();
+            self.pending_raw = Some(PendingRaw::End);
+        }
+        Ok(info)
     }
 
     fn read_content_event(&mut self) -> Result<RawEvent<'de>, ParseError> {
@@ -1497,28 +1564,25 @@ impl<'de> de::Deserializer<'de> for ScalarDeserializer<'_> {
 /// Deserializes a single XML root element from `input`, assuming the caller has already
 /// run `prepare_xml_str`.
 pub(crate) fn deserialize_xml_str<T: DeserializeOwned>(input: &str) -> Result<T, ParseError> {
+    deserialize_xml_str_inner(input, None)
+}
+
+/// Like [`deserialize_xml_str`], additionally verifying the root element's local name
+/// against `expected_locals` and, when bound, its namespace URI against `expected_ns`.
+pub(crate) fn deserialize_xml_str_with_root<T: DeserializeOwned>(
+    input: &str,
+    expected_locals: &[&str],
+    expected_ns: &str,
+) -> Result<T, ParseError> {
+    deserialize_xml_str_inner(input, Some((expected_locals, expected_ns)))
+}
+
+fn deserialize_xml_str_inner<T: DeserializeOwned>(
+    input: &str,
+    expected_root: Option<(&[&str], &str)>,
+) -> Result<T, ParseError> {
     let mut de = XmlDeserializer::new(input);
-    let root = loop {
-        match de.next_token()? {
-            Token::Start(info) => break info,
-            Token::Text {
-                whitespace_only: true,
-            } => {}
-            Token::Eof => {
-                return Err(ParseError::Xml(
-                    "unexpected EOF before XML root element".to_owned(),
-                ));
-            }
-            Token::Text {
-                whitespace_only: false,
-            }
-            | Token::End => {
-                return Err(ParseError::InvalidXmlDeclaration(
-                    "unexpected content in XML prolog".to_owned(),
-                ));
-            }
-        }
-    };
+    let root = de.read_root_start(expected_root)?;
     let foreign = is_foreign_element(root.ns, false, false);
     let value = T::deserialize(ElementDeserializer {
         de: &mut de,

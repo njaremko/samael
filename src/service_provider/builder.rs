@@ -51,6 +51,10 @@ fn verify_certificate_matches(
 /// RSA key size is bounded solely by [`PrivateKey`]'s `1024..=8192`-bit parse-time check; unlike
 /// [`SignaturePolicy::min_rsa_bits`] (which defaults to [`samael_crypto::DEFAULT_MIN_RSA_BITS`],
 /// 2048 bits), decryption accepts any loaded RSA key of at least 1024 bits.
+///
+/// When exposing IdP-initiated endpoints with multiple large RSA decryption keys configured,
+/// rate-limit incoming requests: on unsigned outer `Response`s (Case 3), verification evaluates
+/// up to `MAX_DECRYPTION_KEYS * 8` `(key, EncryptedKey)` candidates without early exit.
 #[derive(Clone, Debug)]
 pub struct DecryptionConfig {
     /// Always non-empty; index `0` is the primary key from [`Self::new`] or

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose};
 use der::Decode as _;
-use getrandom::SysRng;
 use p256::elliptic_curve::Generate as _;
 use pkcs1::{DecodeRsaPublicKey as _, RsaPrivateKeyRef};
 use pkcs8::{EncodePrivateKey as _, ObjectIdentifier, PrivateKeyInfoRef};
@@ -19,10 +18,14 @@ use zeroize::Zeroizing;
 use samael_core::algorithms::SignatureAlgorithm;
 
 use crate::error::CryptoError;
+use crate::rng::{EntropySource, RandCoreAdapter, SystemRng};
 use crate::secrets::{SecretBytes, SecretString};
 
 const MAX_KEY_PEM_BYTES: usize = 64 * 1024;
 const MAX_KEY_DER_BYTES: usize = 64 * 1024;
+/// Minimum accepted RSA public exponent (`65537`, Fermat prime F4).
+const MIN_RSA_PUBLIC_EXPONENT: u32 = 65_537;
+const RSA_SMALL_EXPONENT_REASON: &str = "RSA public exponent must be at least 65537";
 
 const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
@@ -57,10 +60,36 @@ fn validate_rsa_modulus_bits(pkcs1_key: &RsaPrivateKeyRef<'_>) -> Result<(), Cry
     Ok(())
 }
 
+fn is_valid_rsa_public_exponent_be(bytes: &[u8]) -> bool {
+    let Some(first) = bytes.iter().position(|&b| b != 0) else {
+        return false;
+    };
+    let rest = &bytes[first..];
+    match rest.len() {
+        0..=2 => false,
+        3 => u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) >= MIN_RSA_PUBLIC_EXPONENT,
+        _ => true,
+    }
+}
+
+fn validate_rsa_public_exponent(key: &RsaPublicKey) -> Result<(), CryptoError> {
+    if key.e() < &rsa::BoxedUint::from(MIN_RSA_PUBLIC_EXPONENT) {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: RSA_SMALL_EXPONENT_REASON,
+        });
+    }
+    Ok(())
+}
+
 fn parse_rsa_pkcs1_der(der: &[u8], reason: &'static str) -> Result<RsaPrivateKey, CryptoError> {
     let pkcs1_key =
         RsaPrivateKeyRef::from_der(der).map_err(|_| CryptoError::InvalidPrivateKey { reason })?;
     validate_rsa_modulus_bits(&pkcs1_key)?;
+    if !is_valid_rsa_public_exponent_be(pkcs1_key.public_exponent.as_bytes()) {
+        return Err(CryptoError::InvalidPrivateKey {
+            reason: RSA_SMALL_EXPONENT_REASON,
+        });
+    }
     RsaPrivateKey::try_from(pkcs1_key).map_err(|_| CryptoError::InvalidPrivateKey { reason })
 }
 
@@ -356,31 +385,49 @@ impl PrivateKey {
 
     /// Generates a new private key according to `spec` using the operating system CSPRNG.
     pub fn generate(spec: KeySpec) -> Result<Self, CryptoError> {
-        let mut rng = SysRng;
+        Self::generate_inner(spec, &mut SystemRng)
+    }
+
+    /// Generates a new private key according to `spec` using `rng`.
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+    pub fn generate_with_rng<R: EntropySource + ?Sized>(
+        spec: KeySpec,
+        mut rng: &mut R,
+    ) -> Result<Self, CryptoError> {
+        Self::generate_inner(spec, &mut rng)
+    }
+
+    fn generate_inner(spec: KeySpec, rng: &mut dyn EntropySource) -> Result<Self, CryptoError> {
+        let mut adapter = RandCoreAdapter::new(rng);
+        let map_rsa = |err, adapter: &mut RandCoreAdapter<'_, dyn EntropySource>| match err {
+            rsa::Error::Rng => CryptoError::from(adapter.take_error()),
+            _ => CryptoError::KeyGenerationFailed,
+        };
         let inner = match spec {
             KeySpec::Rsa2048 => PrivateKeyInner::Rsa(
-                RsaPrivateKey::new(&mut rng, 2048).map_err(|_| CryptoError::KeyGenerationFailed)?,
+                RsaPrivateKey::new(&mut adapter, 2048).map_err(|err| map_rsa(err, &mut adapter))?,
             ),
             KeySpec::Rsa3072 => PrivateKeyInner::Rsa(
-                RsaPrivateKey::new(&mut rng, 3072).map_err(|_| CryptoError::KeyGenerationFailed)?,
+                RsaPrivateKey::new(&mut adapter, 3072).map_err(|err| map_rsa(err, &mut adapter))?,
             ),
             KeySpec::Rsa4096 => PrivateKeyInner::Rsa(
-                RsaPrivateKey::new(&mut rng, 4096).map_err(|_| CryptoError::KeyGenerationFailed)?,
+                RsaPrivateKey::new(&mut adapter, 4096).map_err(|err| map_rsa(err, &mut adapter))?,
             ),
             KeySpec::EcP256 => PrivateKeyInner::P256(
-                p256::SecretKey::try_generate_from_rng(&mut rng)
+                p256::SecretKey::try_generate_from_rng(&mut adapter)
                     .map(Into::into)
-                    .map_err(|_| CryptoError::KeyGenerationFailed)?,
+                    .map_err(|_| CryptoError::from(adapter.take_error()))?,
             ),
             KeySpec::EcP384 => PrivateKeyInner::P384(
-                p384::SecretKey::try_generate_from_rng(&mut rng)
+                p384::SecretKey::try_generate_from_rng(&mut adapter)
                     .map(Into::into)
-                    .map_err(|_| CryptoError::KeyGenerationFailed)?,
+                    .map_err(|_| CryptoError::from(adapter.take_error()))?,
             ),
             KeySpec::EcP521 => PrivateKeyInner::P521(
-                p521::SecretKey::try_generate_from_rng(&mut rng)
+                p521::SecretKey::try_generate_from_rng(&mut adapter)
                     .map(Into::into)
-                    .map_err(|_| CryptoError::KeyGenerationFailed)?,
+                    .map_err(|_| CryptoError::from(adapter.take_error()))?,
             ),
         };
         Ok(Self(Arc::new(inner)))
@@ -401,10 +448,20 @@ impl PrivateKey {
     /// Serializes this private key as unencrypted PKCS#8 PEM with LF line endings, wrapped in
     /// [`SecretString`].
     pub fn to_pkcs8_pem(&self) -> Result<SecretString, CryptoError> {
+        const LABEL: &str = "PRIVATE KEY";
         let der = self.to_pkcs8_der()?;
-        let pem = der::pem::encode_string("PRIVATE KEY", der::pem::LineEnding::LF, der.as_slice())
+        let encoded_len = der::pem::encoded_len(LABEL, der::pem::LineEnding::LF, der.as_slice())
             .map_err(|_| CryptoError::KeyEncodingFailed)?;
-        Ok(SecretString::from(pem))
+        let mut buf = Zeroizing::new(vec![0u8; encoded_len]);
+        let written_len =
+            der::pem::encode(LABEL, der::pem::LineEnding::LF, der.as_slice(), &mut buf)
+                .map_err(|_| CryptoError::KeyEncodingFailed)?
+                .len();
+        if written_len != encoded_len {
+            return Err(CryptoError::KeyEncodingFailed);
+        }
+        SecretString::try_from_bytes(SecretBytes::from_zeroizing(buf))
+            .map_err(|_| CryptoError::KeyEncodingFailed)
     }
 
     /// Derives the corresponding public key.
@@ -508,11 +565,12 @@ impl PublicKey {
     pub(crate) fn from_spki_ref(spki: SubjectPublicKeyInfoRef<'_>) -> Result<Self, CryptoError> {
         let inner = match spki.algorithm.oid {
             OID_RSA_ENCRYPTION => {
-                PublicKeyInner::Rsa(RsaPublicKey::try_from(spki).map_err(|_| {
-                    CryptoError::InvalidPublicKey {
+                let key =
+                    RsaPublicKey::try_from(spki).map_err(|_| CryptoError::InvalidPublicKey {
                         reason: "invalid RSA SPKI public key",
-                    }
-                })?)
+                    })?;
+                validate_rsa_public_exponent(&key)?;
+                PublicKeyInner::Rsa(key)
             }
             OID_EC_PUBLIC_KEY => {
                 let curve =
@@ -566,6 +624,7 @@ impl PublicKey {
         let key = RsaPublicKey::from_pkcs1_der(der).map_err(|_| CryptoError::InvalidPublicKey {
             reason: "invalid RSA PKCS#1 public key",
         })?;
+        validate_rsa_public_exponent(&key)?;
         Ok(Self(Arc::new(PublicKeyInner::Rsa(key))))
     }
 
@@ -1273,5 +1332,89 @@ mod tests {
         };
         assert_eq!(hash_of(&rsa.public_key()), hash_of(&rsa.public_key()));
         assert_eq!(hash_of(&ec1.public_key()), hash_of(&ec1.public_key()));
+    }
+
+    #[test]
+    fn rejects_rsa_public_exponent_below_65537() {
+        use der::Encode as _;
+        use der::asn1::{OctetStringRef, UintRef};
+        use pkcs1::EncodeRsaPublicKey as _;
+
+        assert!(!is_valid_rsa_public_exponent_be(&[]));
+        assert!(!is_valid_rsa_public_exponent_be(&[3]));
+        assert!(!is_valid_rsa_public_exponent_be(&[0xff, 0xff]));
+        assert!(!is_valid_rsa_public_exponent_be(&[0x01, 0x00, 0x00]));
+        assert!(is_valid_rsa_public_exponent_be(&[0x01, 0x00, 0x01]));
+        assert!(is_valid_rsa_public_exponent_be(&[0x00, 0x01, 0x00, 0x01]));
+        assert!(is_valid_rsa_public_exponent_be(&[0x01, 0x00, 0x00, 0x00]));
+
+        let rsa = PrivateKey::from_rsa_pkcs1_der(IDP_RSA_KEY_DER).unwrap();
+        let modulus = match rsa.public_key().inner() {
+            PublicKeyInner::Rsa(k) => k.n().clone(),
+            _ => panic!("expected RSA public key"),
+        };
+        let idp_cert_der = include_bytes!("../../../test_vectors/idp_cert.der");
+
+        for small_e in [3u32, 17, 65_535] {
+            let small_pub =
+                RsaPublicKey::new(modulus.clone().get(), rsa::BoxedUint::from(small_e)).unwrap();
+            let spki_der = small_pub.to_public_key_der().unwrap();
+            let pkcs1_pub_der = small_pub.to_pkcs1_der().unwrap();
+
+            assert!(matches!(
+                PublicKey::from_spki_der(spki_der.as_bytes()),
+                Err(CryptoError::InvalidPublicKey { reason }) if reason.contains("65537")
+            ));
+            assert!(matches!(
+                PublicKey::from_rsa_pkcs1_der(pkcs1_pub_der.as_bytes()),
+                Err(CryptoError::InvalidPublicKey { reason }) if reason.contains("65537")
+            ));
+
+            let cert_der = crate::x509::tests::build_test_cert(
+                idp_cert_der,
+                None,
+                Some(spki_der.as_bytes()),
+                None,
+            );
+            let cert = crate::x509::Certificate::from_der(cert_der).unwrap();
+            assert!(matches!(
+                cert.public_key(),
+                Err(CryptoError::InvalidPublicKey { reason }) if reason.contains("65537")
+            ));
+        }
+
+        // Private keys (PKCS#1 and PKCS#8) with valid modulus length and e < 65537 are rejected.
+        let mut mod_1024 = vec![0u8; 128];
+        mod_1024[0] = 0x80;
+        let one = UintRef::new(&[1]).unwrap();
+        for bad_e in [&[3u8][..], &[0xff, 0xff][..]] {
+            let pkcs1_der = RsaPrivateKeyRef {
+                modulus: UintRef::new(&mod_1024).unwrap(),
+                public_exponent: UintRef::new(bad_e).unwrap(),
+                private_exponent: one,
+                prime1: one,
+                prime2: one,
+                exponent1: one,
+                exponent2: one,
+                coefficient: one,
+                other_prime_infos: None,
+            }
+            .to_der()
+            .unwrap();
+            let pkcs8_der = PrivateKeyInfoRef::new(
+                pkcs1::ALGORITHM_ID,
+                OctetStringRef::new(&pkcs1_der).unwrap(),
+            )
+            .to_der()
+            .unwrap();
+            assert!(matches!(
+                PrivateKey::from_rsa_pkcs1_der(&pkcs1_der),
+                Err(CryptoError::InvalidPrivateKey { reason }) if reason.contains("65537")
+            ));
+            assert!(matches!(
+                PrivateKey::from_pkcs8_der(&pkcs8_der),
+                Err(CryptoError::InvalidPrivateKey { reason }) if reason.contains("65537")
+            ));
+        }
     }
 }

@@ -12,6 +12,7 @@ use samael_core::url::{
 
 use crate::error::{CryptoError, UrlVerifierError};
 use crate::keys::{PrivateKey, PublicKey};
+use crate::rng::{EntropySource, SystemRng};
 use crate::signing::{self, DigestBytes, Hasher};
 use crate::x509::Certificate;
 use crate::{SignaturePolicy, default_policy};
@@ -124,6 +125,12 @@ fn map_crypto_key_err(err: CryptoError) -> UrlVerifierError {
 ///
 /// Callers should decode [`Self::payload`] and [`Self::relay_state`] directly instead of
 /// re-parsing the original URL so they consume the exact values covered by the signature.
+///
+/// # Decompression safety
+/// Callers decoding [`Self::payload`] for an HTTP-Redirect `SAMLRequest` **MUST** bound
+/// raw-DEFLATE decompression (for example with `DeflateDecoder::take(max_bytes + 1)` and
+/// rejecting inputs exceeding `max_bytes` bytes) before passing the decompressed XML to
+/// `UnverifiedAuthnRequest::from_xml_with_max_bytes` (in the root `samael` crate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VerifiedRedirectQuery<'a> {
     payload: &'a str,
@@ -469,6 +476,30 @@ pub fn sign_url_with(
     alg: SignatureAlgorithm,
     policy: &SignaturePolicy,
 ) -> Result<String, UrlVerifierError> {
+    sign_url_inner(unsigned_url, private_key, alg, policy, &mut SystemRng)
+}
+
+/// Like the 4-argument [`sign_url_with`] (not the 2-argument [`sign_url`]), supplying `rng` for
+/// RSA signature blinding.
+///
+/// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+pub fn sign_url_with_rng<R: EntropySource + ?Sized>(
+    unsigned_url: &str,
+    private_key: &PrivateKey,
+    alg: SignatureAlgorithm,
+    policy: &SignaturePolicy,
+    mut rng: &mut R,
+) -> Result<String, UrlVerifierError> {
+    sign_url_inner(unsigned_url, private_key, alg, policy, &mut rng)
+}
+
+fn sign_url_inner(
+    unsigned_url: &str,
+    private_key: &PrivateKey,
+    alg: SignatureAlgorithm,
+    policy: &SignaturePolicy,
+    rng: &mut dyn EntropySource,
+) -> Result<String, UrlVerifierError> {
     check_url_len(unsigned_url.len(), policy)?;
     check_no_forbidden_chars(unsigned_url)?;
 
@@ -522,7 +553,7 @@ pub fn sign_url_with(
         &encoded_sig_alg,
     )?;
 
-    let signature = signing::sign_prehash(private_key, alg, digest.as_slice())?;
+    let signature = signing::sign_prehash(private_key, alg, digest.as_slice(), rng)?;
     let encoded_signature = rfc3986_percent_encode(&encode_base64_compact(&signature));
     check_url_len(base_len.saturating_add(encoded_signature.len()), policy)?;
     let appended = format!("SigAlg={encoded_sig_alg}&Signature={encoded_signature}");

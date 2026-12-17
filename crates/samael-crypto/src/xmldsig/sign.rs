@@ -8,6 +8,7 @@ use samael_core::traits::{is_xml_whitespace, strip_utf8_bom};
 use crate::SignaturePolicy;
 use crate::error::CryptoError;
 use crate::keys::PrivateKey;
+use crate::rng::{EntropySource, SystemRng};
 use crate::signing::{self, Hasher};
 
 use super::c14n::{BoundedDigestSink, C14nBudget, C14nWorkspace, canonicalize};
@@ -137,6 +138,27 @@ pub fn sign_xml(
     private_key: &PrivateKey,
     policy: &SignaturePolicy,
 ) -> Result<String, CryptoError> {
+    sign_xml_inner(xml, private_key, policy, &mut SystemRng)
+}
+
+/// Like [`sign_xml`], supplying `rng` for RSA signature blinding.
+///
+/// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+pub fn sign_xml_with_rng<R: EntropySource + ?Sized>(
+    xml: &str,
+    private_key: &PrivateKey,
+    policy: &SignaturePolicy,
+    mut rng: &mut R,
+) -> Result<String, CryptoError> {
+    sign_xml_inner(xml, private_key, policy, &mut rng)
+}
+
+fn sign_xml_inner(
+    xml: &str,
+    private_key: &PrivateKey,
+    policy: &SignaturePolicy,
+    rng: &mut dyn EntropySource,
+) -> Result<String, CryptoError> {
     let prepared = prepare_xml(
         xml,
         policy.max_xml_bytes,
@@ -201,7 +223,7 @@ pub fn sign_xml(
     )?;
     let si_digest = si_sink.finalize();
 
-    let sig_bytes = signing::sign_prehash(private_key, meta.sig_alg, si_digest.as_slice())?;
+    let sig_bytes = signing::sign_prehash(private_key, meta.sig_alg, si_digest.as_slice(), rng)?;
     let sv_b64 = encode_base64_compact(&sig_bytes);
 
     // Splice into the original BOM-stripped input so untouched bare `\r` bytes and XML declaration

@@ -20,11 +20,13 @@ pub use authn_request::AuthnRequest;
 pub use conditions::{
     AudienceRestriction, Conditions, OneTimeUse, ProxyRestriction, UnknownCondition,
 };
-#[doc(hidden)]
-pub use encrypted_assertion::inspect_single_assertion_root;
 pub use encrypted_assertion::{
     CipherData, CipherValue, EncryptedAssertion, EncryptedData, EncryptedKey, EncryptionMethod,
     MAX_ENCRYPTED_KEYS, Mgf,
+};
+#[doc(hidden)]
+pub use encrypted_assertion::{
+    inspect_single_assertion_root, inspect_single_assertion_root_with_limits,
 };
 pub use encrypted_key_info::{EncryptedKeyInfo, RetrievalMethod};
 pub use issuer::Issuer;
@@ -199,7 +201,12 @@ impl_xml_struct_deserialize! {
     }
 }
 
-impl_xml_parse!(LogoutRequest, "a `<LogoutRequest>`");
+impl_xml_parse!(
+    LogoutRequest,
+    "a `<LogoutRequest>`",
+    ["LogoutRequest"],
+    SAML_PROTOCOL_NS
+);
 
 const LOGOUT_REQUEST_NAME: &str = "saml2p:LogoutRequest";
 const SESSION_INDEX_NAME: &str = "saml2p:SessionIndex";
@@ -279,7 +286,12 @@ const ASSERTION_NAME: &str = "saml2:Assertion";
 const ASSERTION_SCHEMA: &[(&str, &str)] =
     &[("xmlns:saml2", SAML_ASSERTION_NS), ("xmlns:xsd", XML_XS_NS)];
 
-impl_xml_parse!(Assertion, "an `<Assertion>`");
+impl_xml_parse!(
+    Assertion,
+    "an `<Assertion>`",
+    ["Assertion"],
+    SAML_ASSERTION_NS
+);
 
 impl Assertion {
     /// Returns an iterator over all attributes across every `<saml2:AttributeStatement>`.
@@ -727,7 +739,12 @@ pub struct LogoutResponse {
     pub status: Option<Status>,
 }
 
-impl_xml_parse!(LogoutResponse, "a `<LogoutResponse>`");
+impl_xml_parse!(
+    LogoutResponse,
+    "a `<LogoutResponse>`",
+    ["LogoutResponse"],
+    SAML_PROTOCOL_NS
+);
 
 const LOGOUT_RESPONSE_NAME: &str = "saml2p:LogoutResponse";
 
@@ -1296,6 +1313,42 @@ mod test {
                 "expected ParseError::Xml containing {expected:?} for {bad}, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_rejects_mismatched_root_element_and_namespace() {
+        for xml in ["<saml2p:LogoutRequest/>", r#"<AuthnRequest xmlns=""/>"#] {
+            let res = xml.parse::<AuthnRequest>();
+            assert!(
+                matches!(res, Err(ParseError::InvalidValue(_))),
+                "expected InvalidValue parsing {xml} as AuthnRequest, got {res:?}"
+            );
+        }
+
+        let resp_res = "<saml2p:LogoutResponse/>".parse::<Response>();
+        assert!(
+            matches!(resp_res, Err(ParseError::InvalidValue(_))),
+            "expected InvalidValue parsing LogoutResponse as Response, got {resp_res:?}"
+        );
+
+        let assertion_res =
+            r#"<ds:Assertion xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#.parse::<Assertion>();
+        assert!(
+            matches!(assertion_res, Err(ParseError::InvalidValue(_))),
+            "expected InvalidValue parsing ds:Assertion as Assertion, got {assertion_res:?}"
+        );
+
+        let lr_res = "<AuthnRequest/>".parse::<LogoutRequest>();
+        assert!(
+            matches!(lr_res, Err(ParseError::InvalidValue(_))),
+            "expected InvalidValue parsing AuthnRequest as LogoutRequest, got {lr_res:?}"
+        );
+
+        let lresp_res = "<AuthnRequest/>".parse::<LogoutResponse>();
+        assert!(
+            matches!(lresp_res, Err(ParseError::InvalidValue(_))),
+            "expected InvalidValue parsing AuthnRequest as LogoutResponse, got {lresp_res:?}"
+        );
     }
 
     pub(crate) mod proptests {

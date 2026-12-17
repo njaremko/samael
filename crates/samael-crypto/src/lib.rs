@@ -10,6 +10,7 @@ mod credentials;
 mod error;
 mod ids;
 mod keys;
+mod rng;
 mod secrets;
 mod signing;
 mod url_verification;
@@ -38,10 +39,16 @@ pub use samael_core::url::{percent_decode_form_strict, rfc3986_percent_encode};
 
 pub use crate::credentials::SigningCredentials;
 pub use crate::error::{CryptoError, UrlVerifierError};
-pub use crate::ids::{gen_saml_assertion_id, gen_saml_request_id, gen_saml_response_id};
+pub use crate::ids::{
+    gen_saml_assertion_id, gen_saml_assertion_id_with_rng, gen_saml_request_id,
+    gen_saml_request_id_with_rng, gen_saml_response_id, gen_saml_response_id_with_rng,
+};
 pub use crate::keys::{KeyAlgorithm, KeySpec, PrivateKey, PublicKey};
+pub use crate::rng::{EntropyError, EntropySource, SystemRng};
 pub use crate::secrets::{SecretBytes, SecretString};
-pub use crate::url_verification::{UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with};
+pub use crate::url_verification::{
+    UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with, sign_url_with_rng,
+};
 pub use crate::x509::Certificate;
 #[cfg(feature = "cert-builder")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cert-builder")))]
@@ -49,14 +56,15 @@ pub use crate::x509::CertificateParams;
 #[doc(hidden)]
 pub use crate::xmldsig::{VerifyResponseOutcome, verify_and_extract_signed_or_unsigned_encrypted};
 pub use crate::xmldsig::{
-    extract_root_signature_certs, sign_xml, verify_and_extract_self_signed,
+    extract_root_signature_certs, sign_xml, sign_xml_with_rng, verify_and_extract_self_signed,
     verify_and_extract_signed, verify_and_extract_signed_with_keys,
 };
 #[cfg(feature = "xmlenc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
 pub use crate::xmlenc::{
     SUPPORTED_ENCRYPTION_METHODS, decode_encrypted_value, decrypt_assertion_key_info,
-    decrypt_assertion_value_bytes, decrypt_assertion_value_bytes_ct,
+    decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes,
+    decrypt_assertion_value_bytes_ct, decrypt_assertion_value_bytes_ct_with_rng,
 };
 
 /// Default minimum RSA modulus size in bits accepted by [`SignaturePolicy::default`].
@@ -75,6 +83,17 @@ pub struct SignaturePolicy {
     /// and explicit `<ds:Transform>` entries).
     pub canonicalization_algorithms: Vec<C14nAlgorithm>,
     /// Maximum accepted XML document length in bytes before parsing.
+    ///
+    /// # Memory amplification note
+    /// `roxmltree` 0.21.3 pre-allocates its attribute table with
+    /// `attributes_capacity = min(count('='), len / 5)` entries before tokenizing — a `~14.4×`
+    /// transient allocation factor relative to `max_xml_bytes` on 64-bit targets for `=`-dense
+    /// inputs that reach `roxmltree` (roughly 58 MiB at the default 4 MiB limit). The pre-scan
+    /// caps actual attributes at `(max_xml_nodes * 8).min(65_536)` and skips `roxmltree` for
+    /// structurally balanced unsigned inputs that contain no `Signature` element (or
+    /// `EncryptedAssertion` where permitted; `MissingSignature` may therefore preempt
+    /// `InvalidXml` on lexically malformed unsigned XML without an `ID`/`xml:id`), but memory
+    /// budgets must still account for `~14.4×` on inputs that enter `roxmltree`.
     pub max_xml_bytes: usize,
     /// Maximum number of XML nodes parsed from a single document.
     pub max_xml_nodes: u32,
@@ -350,6 +369,10 @@ impl VerifiedXml {
 }
 
 /// Parameters controlling XML-Enc symmetric key decryption.
+///
+/// RSA-OAEP SHA-1 support (including `xmlenc#rsa-oaep-mgf1p` / MGF1-SHA1 and `xmlenc11#rsa-oaep`
+/// with an explicit or omitted default SHA-1 digest or MGF) is governed exclusively by the `sha1`
+/// Cargo feature, not by [`SignaturePolicy`].
 #[cfg(feature = "xmlenc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
 #[non_exhaustive]

@@ -23,7 +23,7 @@ use super::c14n::{
 use super::parse::{
     DocumentScan, check_no_child_elements, check_no_non_ws_text, check_xml_len,
     decode_node_base64_bounded, decode_node_digest, extract_root_signature_certs_from_doc,
-    is_element_qname, parse_prepared_xml, prepare_xml, scan_document, unprefixed_attr,
+    is_element_qname, parse_prepared_xml, prepare_xml_with_summary, scan_document, unprefixed_attr,
 };
 
 /// Maximum raw text length accepted for `<ds:DigestValue>` before base64 decoding (1 KiB).
@@ -456,7 +456,7 @@ pub fn verify_and_extract_signed_or_unsigned_encrypted(
     policy: &SignaturePolicy,
 ) -> Result<VerifyResponseOutcome, CryptoError> {
     let source = KeySource::Certs(certs);
-    with_scanned_doc(xml, &source, policy, |doc, scan| {
+    with_scanned_doc(xml, &source, policy, true, |doc, scan| {
         if scan.signature_nodes.is_empty()
             && is_element_qname(doc.root_element(), SAML_PROTOCOL_NS, "Response")
             && scan.root_has_encrypted_assertion
@@ -491,12 +491,15 @@ pub fn verify_and_extract_self_signed(
     max_certs: usize,
     policy: &SignaturePolicy,
 ) -> Result<(VerifiedXml, Certificate), CryptoError> {
-    let prepared = prepare_xml(
+    let (prepared, summary) = prepare_xml_with_summary(
         xml,
         policy.max_xml_bytes,
         policy.max_xml_nodes,
         policy.max_xml_depth,
     )?;
+    if summary.root_closed && !summary.saw_signature {
+        return Err(CryptoError::MissingSignature);
+    }
     let doc = parse_prepared_xml(&prepared, policy.max_xml_nodes)?;
     let mut certs = extract_root_signature_certs_from_doc(&doc, max_certs)?;
     if certs.is_empty() {
@@ -513,7 +516,7 @@ fn verify_with_source(
     source: &KeySource<'_>,
     policy: &SignaturePolicy,
 ) -> Result<VerifiedXml, CryptoError> {
-    with_scanned_doc(xml, source, policy, |doc, scan| {
+    with_scanned_doc(xml, source, policy, false, |doc, scan| {
         verify_scanned_doc(doc, scan, source, policy)
     })
 }
@@ -522,6 +525,7 @@ fn with_scanned_doc<R>(
     xml: &str,
     source: &KeySource<'_>,
     policy: &SignaturePolicy,
+    allow_encrypted: bool,
     f: impl for<'a> FnOnce(&'a Document<'a>, DocumentScan<'a>) -> Result<R, CryptoError>,
 ) -> Result<R, CryptoError> {
     check_xml_len(xml, policy.max_xml_bytes)?;
@@ -529,12 +533,19 @@ fn with_scanned_doc<R>(
         return Err(CryptoError::EmptyCertificates);
     }
 
-    let prepared = prepare_xml(
+    let (prepared, summary) = prepare_xml_with_summary(
         xml,
         policy.max_xml_bytes,
         policy.max_xml_nodes,
         policy.max_xml_depth,
     )?;
+    if summary.root_closed
+        && !summary.saw_signature
+        && !(allow_encrypted && summary.saw_encrypted_assertion)
+        && !summary.saw_id_attr
+    {
+        return Err(CryptoError::MissingSignature);
+    }
     let doc = parse_prepared_xml(&prepared, policy.max_xml_nodes)?;
     let scan = scan_document(&doc, policy.max_xml_depth)?;
     f(&doc, scan)

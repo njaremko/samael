@@ -42,6 +42,10 @@ pub(crate) const MAX_DISTINCT_XMLNS: usize = 4096;
 /// ceiling clamps the total to `<= 32 MiB` (`16 MiB` each) while staying well below `u32::MAX`
 /// for `roxmltree`'s `ShortRange`.
 pub(crate) const MAX_EXPANDED_NS_REFS: usize = 8 * 1024 * 1024;
+/// Hard ceiling on cumulative attributes (including `xmlns` declarations) across a document.
+///
+/// The effective limit per document is `(max_xml_nodes as usize).saturating_mul(8).min(MAX_TOTAL_XML_ATTRS)`.
+pub(crate) const MAX_TOTAL_XML_ATTRS: usize = 65_536;
 
 enum StartTagEvent<'a> {
     Name(&'a [u8]),
@@ -147,6 +151,10 @@ struct TagBudget<'a> {
     distinct_xmlns: HashSet<(&'a [u8], &'a [u8])>,
     attr_cmp_used: usize,
     attr_cmp_max: usize,
+    total_attrs: usize,
+    max_total_attrs: usize,
+    node_count: u32,
+    max_xml_nodes: u32,
 }
 
 impl TagBudget<'_> {
@@ -162,13 +170,29 @@ impl TagBudget<'_> {
     }
 }
 
-struct StartTagStats {
+struct StartTagStats<'a> {
     /// Byte index immediately after the closing `>`.
     next: usize,
+    name: &'a [u8],
     own_xmlns: usize,
     prefixed_attrs: usize,
     max_own_uri_len: usize,
     self_closing: bool,
+    saw_id_attr: bool,
+}
+
+/// Summary returned by `prescan_xml` and [`prepare_xml_with_summary`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrescanSummary {
+    /// `true` if any start tag had local name `Signature`.
+    pub(crate) saw_signature: bool,
+    /// `true` if any start tag had local name `EncryptedAssertion`.
+    pub(crate) saw_encrypted_assertion: bool,
+    /// `true` if any start tag carried an `ID` or `xml:id` attribute.
+    pub(crate) saw_id_attr: bool,
+    /// `true` if the pre-scan observed exactly one cleanly closed root element with matching
+    /// start/end tag names, no non-whitespace text outside the root, and no syntax bailout.
+    pub(crate) root_closed: bool,
 }
 
 /// Scans an XML start tag beginning at `bytes[start]` (which must be `b'<'`).
@@ -187,7 +211,8 @@ fn scan_start_tag<'a>(
     in_scope: usize,
     max_own_xmlns: usize,
     budget: &mut TagBudget<'a>,
-) -> Result<Option<StartTagStats>, CryptoError> {
+) -> Result<Option<StartTagStats<'a>>, CryptoError> {
+    let mut name: &'a [u8] = b"";
     let mut attr_count = 0usize;
     let mut non_xmlns_attrs = 0usize;
     let mut prev_attr_local_bytes = 0usize;
@@ -196,14 +221,22 @@ fn scan_start_tag<'a>(
     let mut prefix_lookup_bytes = 0usize;
     let mut max_own_uri_len = 0usize;
     let mut saw_xmlns_xml = false;
+    let mut saw_id_attr = false;
 
     let outcome = for_each_start_tag_event(bytes, start, |event| match event {
         StartTagEvent::Name(elem_name) => {
+            if budget.node_count >= budget.max_xml_nodes {
+                return ControlFlow::Break(CryptoError::TooManyXmlNodes {
+                    max: budget.max_xml_nodes,
+                });
+            }
+            budget.node_count = budget.node_count.saturating_add(1);
             if elem_name.starts_with(b":") {
                 return ControlFlow::Break(CryptoError::InvalidXml(
                     "XML element name must not start with ':'".to_owned(),
                 ));
             }
+            name = elem_name;
             let prefix_len = elem_name.iter().position(|&b| b == b':').unwrap_or(1);
             if let Err(err) = budget.charge(in_scope.saturating_mul(prefix_len)) {
                 return ControlFlow::Break(err);
@@ -222,6 +255,16 @@ fn scan_start_tag<'a>(
                 return ControlFlow::Break(CryptoError::InvalidXml(format!(
                     "XML element attribute count exceeds maximum {MAX_ATTRS_PER_ELEMENT}"
                 )));
+            }
+            budget.total_attrs = budget.total_attrs.saturating_add(1);
+            if budget.total_attrs > budget.max_total_attrs {
+                return ControlFlow::Break(CryptoError::InvalidXml(format!(
+                    "XML total attribute count exceeds maximum {}",
+                    budget.max_total_attrs
+                )));
+            }
+            if attr_name == b"ID" || attr_name == b"xml:id" {
+                saw_id_attr = true;
             }
             if let Some(xmlns_key) = parse_xmlns_prefix(attr_name) {
                 let in_scope_so_far = in_scope.saturating_add(own_xmlns);
@@ -331,10 +374,12 @@ fn scan_start_tag<'a>(
     match outcome {
         StartTagOutcome::Closed { next, self_closing } => Ok(Some(StartTagStats {
             next,
+            name,
             own_xmlns,
             prefixed_attrs,
             max_own_uri_len,
             self_closing,
+            saw_id_attr,
         })),
         StartTagOutcome::Malformed => Ok(None),
         StartTagOutcome::Break(err) => Err(err),
@@ -381,15 +426,23 @@ pub(crate) fn scan_start_tag_end(bytes: &[u8]) -> Option<(usize, bool)> {
 
 /// Single linear, quote-aware pre-scan enforcing bounds before `roxmltree` allocates:
 /// leading-colon QNames, reserved/empty prefixed `xmlns` bindings, element nesting depth,
-/// per-element attribute count, simultaneously in-scope `xmlns` count, `xmlns` URI length,
-/// distinct `xmlns` binding count, pairwise prefixed-attribute comparison work, and cumulative
-/// expanded namespace references (bounding `roxmltree`'s `Namespaces::tree_order` growth).
-fn prescan_xml(input: &str, max_xml_nodes: u32, max_xml_depth: usize) -> Result<(), CryptoError> {
+/// per-element and cumulative attribute counts, simultaneously in-scope `xmlns` count, `xmlns` URI
+/// length, distinct `xmlns` binding count, pairwise prefixed-attribute comparison work, and
+/// cumulative expanded namespace references (bounding `roxmltree`'s `Namespaces::tree_order`
+/// growth).
+fn prescan_xml(
+    input: &str,
+    max_xml_nodes: u32,
+    max_xml_depth: usize,
+) -> Result<PrescanSummary, CryptoError> {
     let bytes = input.as_bytes();
     let max_expanded_ns_refs = (max_xml_nodes as usize)
         .saturating_mul(8)
         .min(input.len().saturating_mul(4))
         .clamp(4096, MAX_EXPANDED_NS_REFS);
+    let max_total_attrs = (max_xml_nodes as usize)
+        .saturating_mul(8)
+        .min(MAX_TOTAL_XML_ATTRS);
     // `MIN_ATTR_CMP_BUDGET` (`12 MiB` = `192 KiB * 64`) permits a single element at
     // `MAX_ATTRS_PER_ELEMENT` with short names (~10 MiB pairwise bound) and `MAX_XMLNS_IN_SCOPE`
     // nested short-prefix bindings (~2.1 MiB including `resolve_namespaces` scans) while scaling
@@ -401,37 +454,59 @@ fn prescan_xml(input: &str, max_xml_nodes: u32, max_xml_depth: usize) -> Result<
         .min(MAX_XML_BYTES_CAP)
         .saturating_mul(64)
         .clamp(MIN_ATTR_CMP_BUDGET, usize::MAX - 1);
-    // Stores `(own_xmlns, prev_max_in_scope_uri_len)` per open element.
-    let mut scope_stack: Vec<(usize, usize)> = Vec::with_capacity(max_xml_depth.min(64));
+    // Stores `(elem_qname, own_xmlns, prev_max_in_scope_uri_len)` per open element.
+    let mut scope_stack: Vec<(&[u8], usize, usize)> = Vec::with_capacity(max_xml_depth.min(64));
     let mut budget = TagBudget {
         distinct_xmlns: HashSet::new(),
         attr_cmp_used: 0,
         attr_cmp_max: max_attr_cmp_budget,
+        total_attrs: 0,
+        max_total_attrs,
+        // Account for `roxmltree`'s synthetic `NodeKind::Root` (`NodeId(0)`).
+        node_count: 1,
+        max_xml_nodes,
     };
     let mut in_scope = 0usize;
     let mut max_in_scope_uri_len = 0usize;
     let mut expanded_ns_refs = 0usize;
+    let mut root_seen = false;
+    let mut saw_malformed = false;
+    let mut saw_signature = false;
+    let mut saw_encrypted_assertion = false;
+    let mut saw_id_attr = false;
     let mut i = 0usize;
 
     while i < bytes.len() {
         let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            if !is_xml_whitespace(&bytes[i..]) {
+                saw_malformed = true;
+            }
             break;
         };
+        if scope_stack.is_empty() && !is_xml_whitespace(&bytes[i..i + rel_lt]) {
+            saw_malformed = true;
+        }
         i += rel_lt;
         let rest = &bytes[i..];
 
         if let Some(after) = rest.strip_prefix(b"<!--") {
             let Some(end_rel) = find_subslice(after, b"-->") else {
+                saw_malformed = true;
                 break;
             };
             i += 4 + end_rel + 3;
         } else if let Some(after) = rest.strip_prefix(b"<![CDATA[") {
+            if scope_stack.is_empty() {
+                saw_malformed = true;
+            }
             let Some(end_rel) = find_subslice(after, b"]]>") else {
+                saw_malformed = true;
                 break;
             };
             i += 9 + end_rel + 3;
         } else if let Some(after) = rest.strip_prefix(b"<?") {
             let Some(end_rel) = find_subslice(after, b"?>") else {
+                saw_malformed = true;
                 break;
             };
             let is_leading_xml_decl = i == 0
@@ -448,20 +523,34 @@ fn prescan_xml(input: &str, max_xml_nodes: u32, max_xml_depth: usize) -> Result<
                     "XML close tag name must not start with ':'".to_owned(),
                 ));
             }
-            let Some((popped_xmlns, prev_max_uri_len)) = scope_stack.pop() else {
+            let Some((popped_name, popped_xmlns, prev_max_uri_len)) = scope_stack.pop() else {
+                saw_malformed = true;
                 break;
             };
             in_scope -= popped_xmlns;
             max_in_scope_uri_len = prev_max_uri_len;
             let Some(end_rel) = bytes[i + 2..].iter().position(|&b| b == b'>') else {
+                saw_malformed = true;
                 break;
             };
+            let close_raw = &bytes[i + 2..i + 2 + end_rel];
+            let close_end = close_raw
+                .iter()
+                .rposition(|&b| !is_xml_ws_byte(b))
+                .map_or(0, |idx| idx + 1);
+            if &close_raw[..close_end] != popped_name {
+                saw_malformed = true;
+            }
             i += 2 + end_rel + 1;
         } else if rest.starts_with(b"<!") {
             // Unexpected markup declaration (e.g. `<!DOCTYPE` outside prolog); let `roxmltree`
             // stop and report `DtdNotAllowed` or `InvalidXml`.
+            saw_malformed = true;
             break;
         } else {
+            if root_seen && scope_stack.is_empty() {
+                saw_malformed = true;
+            }
             if scope_stack.len() >= max_xml_depth {
                 return Err(CryptoError::XmlDepthExceeded { max: max_xml_depth });
             }
@@ -469,8 +558,27 @@ fn prescan_xml(input: &str, max_xml_nodes: u32, max_xml_depth: usize) -> Result<
                 MAX_XMLNS_PER_ELEMENT.min(MAX_XMLNS_IN_SCOPE.saturating_sub(in_scope));
             let Some(stats) = scan_start_tag(bytes, i, in_scope, max_own_xmlns, &mut budget)?
             else {
+                saw_malformed = true;
                 break;
             };
+            root_seen = true;
+            let (local_name, multiple_colons) = match stats.name.iter().position(|&b| b == b':') {
+                Some(colon) => {
+                    let after_colon = &stats.name[colon + 1..];
+                    (after_colon, after_colon.contains(&b':'))
+                }
+                None => (stats.name, false),
+            };
+            if multiple_colons || local_name.is_empty() {
+                saw_malformed = true;
+            } else if local_name == b"Signature" {
+                saw_signature = true;
+            } else if local_name == b"EncryptedAssertion" {
+                saw_encrypted_assertion = true;
+            }
+            if stats.saw_id_attr {
+                saw_id_attr = true;
+            }
             let new_in_scope = in_scope + stats.own_xmlns;
             if stats.own_xmlns > 0 {
                 expanded_ns_refs = expanded_ns_refs.saturating_add(new_in_scope);
@@ -490,7 +598,7 @@ fn prescan_xml(input: &str, max_xml_nodes: u32, max_xml_depth: usize) -> Result<
                 budget.charge(cmp_cost)?;
             }
             if !stats.self_closing {
-                scope_stack.push((stats.own_xmlns, max_in_scope_uri_len));
+                scope_stack.push((stats.name, stats.own_xmlns, max_in_scope_uri_len));
                 in_scope = new_in_scope;
                 max_in_scope_uri_len = new_max_uri_len;
             }
@@ -498,7 +606,12 @@ fn prescan_xml(input: &str, max_xml_nodes: u32, max_xml_depth: usize) -> Result<
         }
     }
 
-    Ok(())
+    Ok(PrescanSummary {
+        saw_signature,
+        saw_encrypted_assertion,
+        saw_id_attr,
+        root_closed: root_seen && scope_stack.is_empty() && !saw_malformed,
+    })
 }
 
 /// Checks that `xml.len()` does not exceed `max_xml_bytes` (clamped to `i32::MAX`).
@@ -546,6 +659,17 @@ pub(crate) fn prepare_xml(
     max_xml_nodes: u32,
     max_xml_depth: usize,
 ) -> Result<Cow<'_, str>, CryptoError> {
+    prepare_xml_with_summary(xml, max_xml_bytes, max_xml_nodes, max_xml_depth).map(|(xml, _)| xml)
+}
+
+/// Like [`prepare_xml`], also returning the [`PrescanSummary`] so verification entry points can
+/// short-circuit cleanly closed unsigned documents before `roxmltree` allocates.
+pub(crate) fn prepare_xml_with_summary(
+    xml: &str,
+    max_xml_bytes: usize,
+    max_xml_nodes: u32,
+    max_xml_depth: usize,
+) -> Result<(Cow<'_, str>, PrescanSummary), CryptoError> {
     check_xml_len(xml, max_xml_bytes)?;
     let input = strip_utf8_bom(xml);
     let raw = input.as_bytes();
@@ -565,7 +689,7 @@ pub(crate) fn prepare_xml(
         PrologError::DtdNotAllowed => CryptoError::DtdNotAllowed,
         PrologError::InvalidDeclaration(msg) => CryptoError::InvalidXml(msg),
     })?;
-    prescan_xml(input, max_xml_nodes, max_xml_depth)?;
+    let summary = prescan_xml(input, max_xml_nodes, max_xml_depth)?;
 
     let mut normalized = match first_bare_cr {
         None => Cow::Borrowed(input),
@@ -579,7 +703,7 @@ pub(crate) fn prepare_xml(
         // ASCII byte preserves exact 1:1 byte offsets for `sign_xml`.
         normalized.to_mut().replace_range(5..6, " ");
     }
-    Ok(normalized)
+    Ok((normalized, summary))
 }
 
 /// Parses XML previously validated and normalized by [`prepare_xml`].
@@ -893,7 +1017,11 @@ pub fn extract_root_signature_certs(
     max_xml_nodes: u32,
     max_certs: usize,
 ) -> Result<Vec<Certificate>, CryptoError> {
-    let prepared = prepare_xml(xml, max_xml_bytes, max_xml_nodes, DEFAULT_MAX_XML_DEPTH)?;
+    let (prepared, summary) =
+        prepare_xml_with_summary(xml, max_xml_bytes, max_xml_nodes, DEFAULT_MAX_XML_DEPTH)?;
+    if summary.root_closed && !summary.saw_signature {
+        return Err(CryptoError::MissingSignature);
+    }
     let doc = parse_prepared_xml(&prepared, max_xml_nodes)?;
     extract_root_signature_certs_from_doc(&doc, max_certs)
 }

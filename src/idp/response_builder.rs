@@ -1,8 +1,12 @@
 use jiff::{SignedDuration, Timestamp};
 use samael_core::attribute::{Attribute, AttributeValue};
 use samael_core::ns::{SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER};
+use samael_core::traits::is_valid_ncname;
 use samael_core::url::validate_http_endpoint_url;
-use samael_crypto::{SigningCredentials, gen_saml_assertion_id, gen_saml_response_id};
+use samael_crypto::{
+    EntropySource, SigningCredentials, gen_saml_assertion_id_with_rng,
+    gen_saml_response_id_with_rng,
+};
 use samael_schema::{
     Assertion, AttributeStatement, AudienceRestriction, AuthnContext, AuthnContextClassRef,
     AuthnStatement, Conditions, Issuer, NameId, Response, Status, StatusCode, Subject,
@@ -136,7 +140,8 @@ pub struct AuthnResponseParams<'a> {
     /// [`DEFAULT_AUTHN_CONTEXT_CLASS_REF`] (must be non-empty).
     pub authn_context_class_ref: &'a str,
     /// Optional request identifier written to `InResponseTo` on `Response` and
-    /// `SubjectConfirmationData` (must be non-empty when `Some`; omit for IdP-initiated SSO).
+    /// `SubjectConfirmationData` (must be a valid XML NCName when `Some`; omit for
+    /// IdP-initiated SSO).
     pub in_response_to: Option<&'a str>,
     /// Attributes included in the assertion's `AttributeStatement` (omitted when empty).
     pub attributes: &'a [ResponseAttribute<'a>],
@@ -305,8 +310,9 @@ fn build_assertion(
     issuer: Issuer,
     now: Timestamp,
     not_on_or_after: Timestamp,
+    rng: &mut dyn EntropySource,
 ) -> Result<Assertion, Error> {
-    let assertion_id = gen_saml_assertion_id()?;
+    let assertion_id = gen_saml_assertion_id_with_rng(rng)?;
 
     // SAML 2.0 Core XSD §2.7.3 requires at least one Attribute inside AttributeStatement.
     let attribute_statements = if params.attributes.is_empty() {
@@ -362,6 +368,7 @@ pub(crate) fn build_response_template(
     params: &AuthnResponseParams<'_>,
     credentials: &SigningCredentials,
     now: Timestamp,
+    rng: &mut dyn EntropySource,
 ) -> Result<Response, Error> {
     validate_http_endpoint_url(params.acs_url)
         .map_err(|err| Error::InvalidConfiguration(format!("invalid response ACS URL: {err}")))?;
@@ -382,6 +389,14 @@ pub(crate) fn build_response_template(
                 "response {field} must not be empty"
             )));
         }
+    }
+    if params
+        .in_response_to
+        .is_some_and(|irt| !is_valid_ncname(irt))
+    {
+        return Err(Error::InvalidConfiguration(
+            "response in_response_to must be a valid XML NCName".to_owned(),
+        ));
     }
     for attr in params.attributes {
         for (field, value) in [
@@ -416,8 +431,8 @@ pub(crate) fn build_response_template(
         ..Issuer::default()
     };
 
-    let response_id = gen_saml_response_id()?;
-    let assertion = build_assertion(params, issuer.clone(), now, not_on_or_after)?;
+    let response_id = gen_saml_response_id_with_rng(rng)?;
+    let assertion = build_assertion(params, issuer.clone(), now, not_on_or_after, rng)?;
 
     Ok(Response {
         id: response_id.clone(),

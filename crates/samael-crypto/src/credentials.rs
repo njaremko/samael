@@ -11,6 +11,8 @@ use crate::error::CryptoError;
 #[cfg(feature = "cert-builder")]
 use crate::keys::KeySpec;
 use crate::keys::PrivateKey;
+#[cfg(feature = "cert-builder")]
+use crate::rng::{EntropySource, SystemRng};
 use crate::x509::Certificate;
 #[cfg(feature = "cert-builder")]
 use crate::x509::CertificateParams;
@@ -75,8 +77,34 @@ impl SigningCredentials {
         params: &CertificateParams<'_>,
         now: Timestamp,
     ) -> Result<Self, CryptoError> {
-        let private_key = PrivateKey::generate(spec)?;
-        let certificate = Certificate::self_signed_at(&private_key, params, now)?;
+        Self::generate_self_signed_at_inner(spec, params, now, &mut SystemRng)
+    }
+
+    /// Generates a new keypair of type `spec` and a matching self-signed certificate valid from
+    /// `now` using `rng`.
+    ///
+    /// Requires the `cert-builder` feature (enabled by the `idp` feature in the root `samael`
+    /// crate). Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+    #[cfg(feature = "cert-builder")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cert-builder")))]
+    pub fn generate_self_signed_at_with_rng<R: EntropySource + ?Sized>(
+        spec: KeySpec,
+        params: &CertificateParams<'_>,
+        now: Timestamp,
+        mut rng: &mut R,
+    ) -> Result<Self, CryptoError> {
+        Self::generate_self_signed_at_inner(spec, params, now, &mut rng)
+    }
+
+    #[cfg(feature = "cert-builder")]
+    fn generate_self_signed_at_inner(
+        spec: KeySpec,
+        params: &CertificateParams<'_>,
+        now: Timestamp,
+        rng: &mut dyn EntropySource,
+    ) -> Result<Self, CryptoError> {
+        let private_key = PrivateKey::generate_with_rng(spec, rng)?;
+        let certificate = Certificate::self_signed_at_with_rng(&private_key, params, now, rng)?;
         Ok(Self::from_validated(private_key, certificate))
     }
 

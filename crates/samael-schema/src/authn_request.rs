@@ -100,7 +100,12 @@ impl Default for AuthnRequest {
     }
 }
 
-impl_xml_parse!(AuthnRequest, "an `<AuthnRequest>`");
+impl_xml_parse!(
+    AuthnRequest,
+    "an `<AuthnRequest>`",
+    ["AuthnRequest"],
+    SAML_PROTOCOL_NS
+);
 
 impl AuthnRequest {
     /// Returns the requested subject's `<saml2:NameID>` text value, if present.

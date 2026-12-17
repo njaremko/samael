@@ -12,7 +12,9 @@ mod sealed {
 mod sign_ext {
     use samael_core::signature::Signature;
     use samael_core::traits::XmlWriteError;
-    use samael_crypto::{CryptoError, SignaturePolicy, SigningCredentials};
+    use samael_crypto::{
+        CryptoError, EntropySource, SignaturePolicy, SigningCredentials, SystemRng,
+    };
     use samael_schema::AuthnRequest;
 
     /// Error returned when serializing and XML-signing an [`AuthnRequest`].
@@ -53,6 +55,7 @@ mod sign_ext {
         creds: &SigningCredentials,
         policy: &SignaturePolicy,
         include_decl: bool,
+        rng: &mut dyn EntropySource,
     ) -> Result<String, SignXmlError> {
         let generated;
         let sig_opt = if let Some(sig) = req.signature.as_ref() {
@@ -67,7 +70,12 @@ mod sign_ext {
         };
         let xml = req.to_xml_with_signature(sig_opt, include_decl)?;
 
-        Ok(samael_crypto::sign_xml(&xml, creds.private_key(), policy)?)
+        Ok(samael_crypto::sign_xml_with_rng(
+            &xml,
+            creds.private_key(),
+            policy,
+            rng,
+        )?)
     }
 
     /// Extension methods for serializing and enveloped-signing an [`AuthnRequest`].
@@ -88,6 +96,17 @@ mod sign_ext {
             creds: &SigningCredentials,
             policy: &SignaturePolicy,
         ) -> Result<String, SignXmlError>;
+
+        /// Like [`Self::to_signed_xml_with_policy`], drawing any required signing randomness
+        /// from `rng` instead of [`SystemRng`].
+        fn to_signed_xml_with_policy_and_rng<R: EntropySource + ?Sized>(
+            &self,
+            creds: &SigningCredentials,
+            policy: &SignaturePolicy,
+            rng: &mut R,
+        ) -> Result<String, SignXmlError>
+        where
+            Self: Sized;
     }
 
     impl AuthnRequestSignExt for AuthnRequest {
@@ -100,7 +119,17 @@ mod sign_ext {
             creds: &SigningCredentials,
             policy: &SignaturePolicy,
         ) -> Result<String, SignXmlError> {
-            sign_authn_request_xml(self, creds, policy, false)
+            self.to_signed_xml_with_policy_and_rng(creds, policy, &mut SystemRng)
+        }
+
+        fn to_signed_xml_with_policy_and_rng<R: EntropySource + ?Sized>(
+            &self,
+            creds: &SigningCredentials,
+            policy: &SignaturePolicy,
+            rng: &mut R,
+        ) -> Result<String, SignXmlError> {
+            let mut rng = rng;
+            sign_authn_request_xml(self, creds, policy, false, &mut rng)
         }
     }
 }
@@ -114,14 +143,15 @@ pub use sign_ext::{AuthnRequestSignExt, SignXmlError};
 #[cfg(feature = "xmlenc")]
 mod xmlenc_ext {
     use samael_core::algorithms::{ContentEncryptionAlgorithm, KeyTransportAlgorithm};
-    use samael_core::ns::XMLENC_ELEMENT_TYPE;
+    use samael_core::ns::{DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, XMLENC_ELEMENT_TYPE};
     use samael_crypto::{
-        CryptoError, KeyTransportParams, PrivateKey, SecretString, decode_encrypted_value,
-        decrypt_assertion_key_info, decrypt_assertion_value_bytes,
-        decrypt_assertion_value_bytes_ct,
+        CryptoError, EntropySource, KeyTransportParams, PrivateKey, SecretString, SystemRng,
+        decode_encrypted_value, decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes,
+        decrypt_assertion_value_bytes_ct_with_rng,
     };
     use samael_schema::{
-        EncryptedAssertion, EncryptedKey, MAX_ENCRYPTED_KEYS, inspect_single_assertion_root,
+        EncryptedAssertion, EncryptedKey, MAX_ENCRYPTED_KEYS,
+        inspect_single_assertion_root_with_limits,
     };
 
     /// Extension methods for decrypting a SAML 2.0 [`EncryptedAssertion`].
@@ -154,6 +184,17 @@ mod xmlenc_ext {
             key: &PrivateKey,
             allow_rsa_1_5: bool,
         ) -> Result<SecretString, CryptoError>;
+
+        /// Like [`Self::decrypt_to_xml`], drawing RSA blinding and constant-time fallback
+        /// randomness from `rng` instead of [`SystemRng`].
+        fn decrypt_to_xml_with_rng<R: EntropySource + ?Sized>(
+            &self,
+            key: &PrivateKey,
+            allow_rsa_1_5: bool,
+            rng: &mut R,
+        ) -> Result<SecretString, CryptoError>
+        where
+            Self: Sized;
     }
 
     impl EncryptedAssertionExt for EncryptedAssertion {
@@ -162,9 +203,27 @@ mod xmlenc_ext {
             key: &PrivateKey,
             allow_rsa_1_5: bool,
         ) -> Result<SecretString, CryptoError> {
+            self.decrypt_to_xml_with_rng(key, allow_rsa_1_5, &mut SystemRng)
+        }
+
+        fn decrypt_to_xml_with_rng<R: EntropySource + ?Sized>(
+            &self,
+            key: &PrivateKey,
+            allow_rsa_1_5: bool,
+            rng: &mut R,
+        ) -> Result<SecretString, CryptoError> {
             let prepared = prepare_encrypted_assertion(self)?;
-            let (xml, _has_signature) =
-                decrypt_prepared_assertion_xml(&prepared, key, allow_rsa_1_5, true, false)?;
+            let mut rng = rng;
+            let (xml, _has_signature) = decrypt_prepared_assertion_xml(
+                &prepared,
+                key,
+                allow_rsa_1_5,
+                true,
+                false,
+                DEFAULT_MAX_XML_DEPTH,
+                DEFAULT_MAX_XML_NODES,
+                &mut rng,
+            )?;
             Ok(xml)
         }
     }
@@ -241,15 +300,20 @@ mod xmlenc_ext {
     /// candidates are evaluated without breaking early after a valid match. When `prefer_signed`
     /// is `true`, the first candidate with `has_direct_signature == true` wins over any earlier
     /// unsigned candidate (falling back to the first unsigned candidate if none is signed).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decrypt_prepared_assertion_xml(
         prepared: &PreparedEncryptedAssertion<'_>,
         key: &PrivateKey,
         allow_rsa_1_5: bool,
         constant_candidate_count: bool,
         prefer_signed: bool,
+        max_depth: usize,
+        max_nodes: u32,
+        rng: &mut dyn EntropySource,
     ) -> Result<(SecretString, bool), CryptoError> {
         let mut saw_supported_key = false;
         let mut unsupported_key_method: Option<String> = None;
+        let mut last_rng_err: Option<String> = None;
         let mut best_valid: Option<(SecretString, bool)> = None;
 
         for candidate in prepared.nested.iter().chain(prepared.sibling.iter()) {
@@ -280,14 +344,15 @@ mod xmlenc_ext {
                 .with_mgf(em.mgf.as_ref().map(|m| m.algorithm.as_str()))
                 .with_allow_rsa_1_5(cfg!(feature = "rsa-1-5") && allow_rsa_1_5);
 
-            match decrypt_assertion_key_info(&cipher_value.value, &params, key) {
+            match decrypt_assertion_key_info_with_rng(&cipher_value.value, &params, key, rng) {
                 Ok(cek) => {
                     saw_supported_key = true;
-                    let plaintext_res = if is_rsa_1_5 {
-                        decrypt_assertion_value_bytes_ct(
+                    let plaintext_res = if is_rsa_1_5 || constant_candidate_count {
+                        decrypt_assertion_value_bytes_ct_with_rng(
                             &prepared.decoded_value,
                             prepared.value_alg,
                             &cek,
+                            rng,
                         )
                     } else {
                         decrypt_assertion_value_bytes(
@@ -298,7 +363,8 @@ mod xmlenc_ext {
                     };
                     if let Ok(pt_bytes) = plaintext_res
                         && let Ok(xml) = SecretString::try_from_bytes(pt_bytes)
-                        && let Ok(has_sig) = inspect_single_assertion_root(&xml)
+                        && let Ok(has_sig) =
+                            inspect_single_assertion_root_with_limits(&xml, max_depth, max_nodes)
                     {
                         record_decrypted_candidate(&mut best_valid, (xml, has_sig), prefer_signed);
                         if !constant_candidate_count && (!prefer_signed || has_sig) {
@@ -309,14 +375,37 @@ mod xmlenc_ext {
                 Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
                     unsupported_key_method.get_or_insert(method);
                 }
-                Err(_) => {
+                Err(err) => {
                     saw_supported_key = true;
+                    if let CryptoError::RandomGenerationFailed(msg) = err {
+                        last_rng_err = Some(msg);
+                    }
+                    // When evaluating all candidates without early exit, run constant-time
+                    // content decryption even on key-unwrap failure so GHASH/AES work does not
+                    // distinguish OAEP failure from a mismatched or malformed CEK.
+                    if constant_candidate_count {
+                        let _ = decrypt_assertion_value_bytes_ct_with_rng(
+                            &prepared.decoded_value,
+                            prepared.value_alg,
+                            &[],
+                            rng,
+                        );
+                    }
                 }
             }
         }
 
         if let Some(valid) = best_valid {
+            if prefer_signed
+                && !valid.1
+                && let Some(msg) = last_rng_err
+            {
+                return Err(CryptoError::RandomGenerationFailed(msg));
+            }
             return Ok(valid);
+        }
+        if let Some(msg) = last_rng_err {
+            return Err(CryptoError::RandomGenerationFailed(msg));
         }
         if !saw_supported_key && let Some(method) = unsupported_key_method {
             return Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method });

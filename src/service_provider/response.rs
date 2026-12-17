@@ -13,8 +13,9 @@ use samael_core::traits::{
     ParseError, deserialize_xml_bounded, is_valid_ncname, non_empty_trimmed,
 };
 use samael_crypto::{
-    Certificate, CryptoError, SecretString, VerifiedXml, VerifyResponseOutcome,
-    verify_and_extract_signed, verify_and_extract_signed_or_unsigned_encrypted,
+    Certificate, CryptoError, EntropySource, SecretString, SystemRng, VerifiedXml,
+    VerifyResponseOutcome, verify_and_extract_signed,
+    verify_and_extract_signed_or_unsigned_encrypted,
 };
 use samael_schema::{Assertion, EncryptedAssertion, Issuer, Response, SubjectConfirmationData};
 
@@ -72,6 +73,10 @@ impl ExpectedRequest<'_> {
 
 /// A cryptographically verified and validated SAML 2.0 [`Assertion`] together with
 /// verification metadata.
+///
+/// `<OneTimeUse>` and `<ProxyRestriction>` conditions are parsed rather than rejected; callers
+/// caching assertions or acting as SAML proxies should inspect [`Assertion::conditions`]
+/// directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAssertion {
     assertion: Assertion,
@@ -333,6 +338,18 @@ impl ServiceProvider {
         expected: ExpectedRequest<'_>,
         now: Timestamp,
     ) -> Result<VerifiedAssertion, Error> {
+        self.parse_post_response_at_with_rng(saml_response_b64, expected, now, &mut SystemRng)
+    }
+
+    /// Like [`Self::parse_post_response_at`], drawing any required decryption randomness (such as
+    /// RSA blinding and constant-time fallback bytes) from `rng` instead of [`SystemRng`].
+    pub fn parse_post_response_at_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        saml_response_b64: &str,
+        expected: ExpectedRequest<'_>,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<VerifiedAssertion, Error> {
         let active_certs = self.active_idp_certs_at(now)?;
         let max_xml_bytes = self.signature_policy().max_xml_bytes;
         let bytes =
@@ -348,7 +365,8 @@ impl ServiceProvider {
                 },
             )?;
         let decoded = std::str::from_utf8(&bytes)?;
-        self.parse_xml_response_with_certs_at(decoded, &active_certs, expected, now)
+        let mut rng = rng;
+        self.parse_xml_response_with_certs_at(decoded, &active_certs, expected, now, &mut rng)
     }
 
     /// Verifies, decrypts (if encrypted), and validates a SAML 2.0 `Response` XML document
@@ -367,7 +385,10 @@ impl ServiceProvider {
     /// # Unsigned-wrapper boundary
     ///
     /// - **Case 1 (signed outer `Response`):** Full outer validation, optional inner
-    ///   signature (verified if present), and `response_id()` populated.
+    ///   signature (verified if present), and `response_id()` populated. When the outer
+    ///   `Response` wraps an `EncryptedAssertion` (Case 1b), inner-signature detection checks
+    ///   only a direct-child `{http://www.w3.org/2000/09/xmldsig#}Signature` element on the
+    ///   decrypted `<Assertion>`.
     /// - **Case 2 (unsigned outer `Response` + signed plaintext `Assertion`):** The outer
     ///   wrapper is never deserialized; `response_id()` is `None`. Rejected if the outer
     ///   `Response` also contains a direct-child `EncryptedAssertion`.
@@ -382,8 +403,21 @@ impl ServiceProvider {
         expected: ExpectedRequest<'_>,
         now: Timestamp,
     ) -> Result<VerifiedAssertion, Error> {
+        self.parse_xml_response_at_with_rng(response_xml, expected, now, &mut SystemRng)
+    }
+
+    /// Like [`Self::parse_xml_response_at`], drawing any required decryption randomness (such as
+    /// RSA blinding and constant-time fallback bytes) from `rng` instead of [`SystemRng`].
+    pub fn parse_xml_response_at_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        response_xml: &str,
+        expected: ExpectedRequest<'_>,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<VerifiedAssertion, Error> {
         let active_certs = self.active_idp_certs_at(now)?;
-        self.parse_xml_response_with_certs_at(response_xml, &active_certs, expected, now)
+        let mut rng = rng;
+        self.parse_xml_response_with_certs_at(response_xml, &active_certs, expected, now, &mut rng)
     }
 
     fn parse_xml_response_with_certs_at(
@@ -392,6 +426,7 @@ impl ServiceProvider {
         active_certs: &ActiveCerts<'_>,
         expected: ExpectedRequest<'_>,
         now: Timestamp,
+        rng: &mut dyn EntropySource,
     ) -> Result<VerifiedAssertion, Error> {
         match verify_and_extract_signed_or_unsigned_encrypted(
             response_xml,
@@ -413,13 +448,14 @@ impl ServiceProvider {
                         self.signature_policy().max_canonical_bytes,
                     )
                     .map_err(Error::ParseSamlResponse)?;
-                    self.validate_parsed_response_at(
+                    self.validate_parsed_response_at_with_rng(
                         response,
                         Some(signing_cert),
                         verified.has_signed_direct_assertion(),
                         active_certs,
                         expected,
                         now,
+                        rng,
                     )
                 } else {
                     if verified.has_encrypted_assertion() {
@@ -454,12 +490,21 @@ impl ServiceProvider {
                 if response.encrypted_assertion.is_none() || response.assertion.is_some() {
                     return Err(Error::SignatureValidation(CryptoError::MissingSignature));
                 }
-                self.validate_parsed_response_at(response, None, false, active_certs, expected, now)
+                self.validate_parsed_response_at_with_rng(
+                    response,
+                    None,
+                    false,
+                    active_certs,
+                    expected,
+                    now,
+                    rng,
+                )
             }
             Err(err) => Err(Error::SignatureValidation(err)),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn validate_parsed_response_at(
         &self,
         response: Response,
@@ -468,6 +513,28 @@ impl ServiceProvider {
         active_certs: &ActiveCerts<'_>,
         expected: ExpectedRequest<'_>,
         now: Timestamp,
+    ) -> Result<VerifiedAssertion, Error> {
+        self.validate_parsed_response_at_with_rng(
+            response,
+            outer_cert,
+            has_signed_direct_assertion,
+            active_certs,
+            expected,
+            now,
+            &mut SystemRng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_parsed_response_at_with_rng(
+        &self,
+        response: Response,
+        outer_cert: Option<(usize, Certificate)>,
+        has_signed_direct_assertion: bool,
+        active_certs: &ActiveCerts<'_>,
+        expected: ExpectedRequest<'_>,
+        now: Timestamp,
+        rng: &mut dyn EntropySource,
     ) -> Result<VerifiedAssertion, Error> {
         let response_was_signed = outer_cert.is_some();
 
@@ -548,6 +615,7 @@ impl ServiceProvider {
                         &encrypted_assertion,
                         response_was_signed,
                         active_certs,
+                        rng,
                     )?;
                     let assertion_was_signed = inner_cert.is_some();
                     let signing_cert = outer_cert
@@ -583,8 +651,10 @@ impl ServiceProvider {
         encrypted_assertion: &EncryptedAssertion,
         response_was_signed: bool,
         active_certs: &ActiveCerts<'_>,
+        rng: &mut dyn EntropySource,
     ) -> Result<(Assertion, Option<(usize, Certificate)>), Error> {
         let decryption = self.decryption().ok_or(Error::MissingDecryptionKey)?;
+        let policy = self.signature_policy();
 
         let verify_inner =
             |decrypted_xml: &str| -> Result<(Assertion, (usize, Certificate)), Error> {
@@ -620,7 +690,7 @@ impl ServiceProvider {
                 && encrypted_assertion
                     .value_encryption_method()
                     .and_then(ContentEncryptionAlgorithm::from_uri)
-                    .is_some_and(ContentEncryptionAlgorithm::is_cbc)
+                    .is_some_and(|alg| !alg.is_aead())
             {
                 return Err(Error::DecryptionFailed);
             }
@@ -630,6 +700,7 @@ impl ServiceProvider {
             // `constant_candidate_count` is `true`, so every (key, candidate) pair is evaluated
             // without breaking early on a match.
             let mut saw_other_error = false;
+            let mut last_rng_err: Option<String> = None;
             let mut unsupported_key_method: Option<String> = None;
             let mut decrypted: Option<(SecretString, bool)> = None;
             for entry in &decryption.keys {
@@ -639,6 +710,9 @@ impl ServiceProvider {
                     allow_rsa_1_5,
                     constant_candidate_count,
                     prefer_signed,
+                    policy.max_xml_depth,
+                    policy.max_xml_nodes,
+                    rng,
                 ) {
                     Ok(ok) => {
                         let is_signed = ok.1;
@@ -650,6 +724,10 @@ impl ServiceProvider {
                     Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
                         unsupported_key_method.get_or_insert(method);
                     }
+                    Err(CryptoError::RandomGenerationFailed(msg)) => {
+                        saw_other_error = true;
+                        last_rng_err = Some(msg);
+                    }
                     Err(_) => {
                         saw_other_error = true;
                     }
@@ -658,6 +736,9 @@ impl ServiceProvider {
             let (decrypted_xml, has_signature) = match decrypted {
                 Some(ok) => ok,
                 None => {
+                    if let Some(msg) = last_rng_err {
+                        return Err(Error::Crypto(CryptoError::RandomGenerationFailed(msg)));
+                    }
                     if !saw_other_error && let Some(method) = unsupported_key_method {
                         return Err(Error::EncryptedAssertionKeyMethodUnsupported { method });
                     }
@@ -670,6 +751,9 @@ impl ServiceProvider {
                 Ok((assertion, Some(cert)))
             } else {
                 if !response_was_signed || self.requires_assertions_signed() {
+                    if let Some(msg) = last_rng_err {
+                        return Err(Error::Crypto(CryptoError::RandomGenerationFailed(msg)));
+                    }
                     return Err(Error::AssertionNotSigned);
                 }
                 let assertion: Assertion =
@@ -957,13 +1041,13 @@ fn before_not_before_at(
         .filter(|earliest| now < *earliest)
 }
 
-fn on_or_after_expired_at(
+pub(super) fn on_or_after_expired_at(
     not_on_or_after: Timestamp,
     max_skew: SignedDuration,
     now: Timestamp,
 ) -> Option<Timestamp> {
-    not_on_or_after
+    let expiry = not_on_or_after
         .checked_add(max_skew)
-        .ok()
-        .filter(|expiry| *expiry <= now)
+        .unwrap_or(Timestamp::MAX);
+    (expiry <= now).then_some(expiry)
 }

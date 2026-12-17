@@ -16,6 +16,8 @@ use samael_core::ns::MAX_CERT_DER_BYTES;
 
 use crate::error::CryptoError;
 use crate::keys::{PrivateKey, PublicKey, parse_pem_blocks};
+#[cfg(feature = "cert-builder")]
+use crate::rng::{EntropySource, RandCoreAdapter, SystemRng};
 
 /// Parameters for generating a self-signed X.509 v3 certificate.
 ///
@@ -86,6 +88,11 @@ fn parse_is_ca(tbs: &x509_cert::certificate::TbsCertificate) -> Result<bool, Cry
                         reason: "invalid BasicConstraints extension",
                     }
                 })?;
+                if !bc.ca && bc.path_len_constraint.is_some() {
+                    return Err(CryptoError::InvalidCertificate {
+                        reason: "BasicConstraints pathLenConstraint set when cA is FALSE",
+                    });
+                }
                 is_ca = Some(bc.ca);
             }
         }
@@ -116,9 +123,10 @@ impl Certificate {
     /// Upstream `der` / `x509-cert` decoding accepts `UTCTime` values representing `>= 1970`
     /// (`1970-01-01T00:00:00Z` through `2049-12-31T23:59:59Z`); pre-1970 `UTCTime` (years
     /// `50..=69`) and pre-1970 `GeneralizedTime` timestamps are rejected. If a
-    /// `BasicConstraints` (`2.5.29.19`) extension is present and malformed or duplicated,
-    /// parsing returns [`CryptoError::InvalidCertificate`]. Upstream `x509-cert` limits
-    /// `BasicConstraints` `pathLenConstraint` to `u8` (`<= 255`).
+    /// `BasicConstraints` (`2.5.29.19`) extension is present and malformed, duplicated, or sets
+    /// `pathLenConstraint` with `cA = FALSE` (RFC 5280 §4.2.1.9), parsing returns
+    /// [`CryptoError::InvalidCertificate`]. Upstream `x509-cert` limits `BasicConstraints`
+    /// `pathLenConstraint` to `u8` (`<= 255`).
     pub fn from_der(der: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<Self, CryptoError> {
         if der.as_ref().len() > MAX_CERT_DER_BYTES {
             return Err(CryptoError::InvalidCertificate {
@@ -211,7 +219,23 @@ impl Certificate {
         params: &CertificateParams<'_>,
         now: Timestamp,
     ) -> Result<Self, CryptoError> {
-        build_self_signed(key, params, now)
+        build_self_signed(key, params, now, &mut SystemRng)
+    }
+
+    /// Generates a self-signed X.509 v3 certificate valid starting at `now` (floored to whole
+    /// seconds per RFC 5280 §4.1.2.5) using `rng` for the serial number and RSA blinding.
+    ///
+    /// Requires the `cert-builder` feature (enabled by the `idp` feature in the root `samael`
+    /// crate). Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+    #[cfg(feature = "cert-builder")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cert-builder")))]
+    pub fn self_signed_at_with_rng<R: EntropySource + ?Sized>(
+        key: &PrivateKey,
+        params: &CertificateParams<'_>,
+        now: Timestamp,
+        mut rng: &mut R,
+    ) -> Result<Self, CryptoError> {
+        build_self_signed(key, params, now, &mut rng)
     }
 
     /// Returns the raw DER bytes of this certificate.
@@ -393,6 +417,7 @@ fn build_self_signed(
     key: &PrivateKey,
     params: &CertificateParams<'_>,
     now: Timestamp,
+    rng: &mut dyn EntropySource,
 ) -> Result<Certificate, CryptoError> {
     use der::asn1::{
         BitStringRef, ContextSpecific, ContextSpecificRef, GeneralizedTime, OctetString, UtcTime,
@@ -594,8 +619,7 @@ fn build_self_signed(
 
     // RFC 5280 §4.1.2.2: strictly positive integer in at most 20 octets, no leading zero octet.
     let mut serial_bytes = [0u8; 20];
-    getrandom::fill(&mut serial_bytes)
-        .map_err(|e| CryptoError::RandomGenerationFailed(e.to_string()))?;
+    rng.fill_bytes(&mut serial_bytes)?;
     serial_bytes[0] = (serial_bytes[0] & 0x7f) | 0x01;
     let serial =
         SerialNumber::new(&serial_bytes).map_err(|_| CryptoError::CertificateBuildFailed {
@@ -652,11 +676,17 @@ fn build_self_signed(
     }
 
     let sig_bytes = match key.inner() {
-        PrivateKeyInner::Rsa(rsa_key) => rsa_key
-            .pkcs1v15_sign_with_rng::<sha2::Sha256, _>(&mut getrandom::SysRng, &tbs_der)
-            .map_err(|_| CryptoError::CertificateBuildFailed {
-                reason: "failed to sign certificate",
-            })?,
+        PrivateKeyInner::Rsa(rsa_key) => {
+            let mut adapter = RandCoreAdapter::new(rng);
+            rsa_key
+                .pkcs1v15_sign_with_rng::<sha2::Sha256, _>(&mut adapter, &tbs_der)
+                .map_err(|err| match err {
+                    rsa::Error::Rng => adapter.take_error().into(),
+                    _ => CryptoError::CertificateBuildFailed {
+                        reason: "failed to sign certificate",
+                    },
+                })?
+        }
         PrivateKeyInner::P256(ec_key) => ecdsa_der_sign!(p256::ecdsa::DerSignature, ec_key),
         PrivateKeyInner::P384(ec_key) => ecdsa_der_sign!(p384::ecdsa::DerSignature, ec_key),
         PrivateKeyInner::P521(ec_key) => ecdsa_der_sign!(p521::ecdsa::DerSignature, ec_key),
@@ -1145,6 +1175,43 @@ pub(crate) mod tests {
             Certificate::from_der(build_with_exts(&[bad_bc])),
             Err(CryptoError::InvalidCertificate { .. })
         ));
+
+        // RFC 5280 §4.2.1.9: pathLenConstraint with cA = FALSE -> rejected; cA = TRUE -> accepted.
+        let ee_pathlen = Extension {
+            extn_id: BasicConstraints::OID,
+            critical: true,
+            extn_value: OctetString::new(
+                BasicConstraints {
+                    ca: false,
+                    path_len_constraint: Some(0),
+                }
+                .to_der()
+                .unwrap(),
+            )
+            .unwrap(),
+        };
+        assert!(matches!(
+            Certificate::from_der(build_with_exts(&[ee_pathlen])),
+            Err(CryptoError::InvalidCertificate { .. })
+        ));
+        let ca_pathlen = Extension {
+            extn_id: BasicConstraints::OID,
+            critical: true,
+            extn_value: OctetString::new(
+                BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                }
+                .to_der()
+                .unwrap(),
+            )
+            .unwrap(),
+        };
+        assert!(
+            Certificate::from_der(build_with_exts(&[ca_pathlen]))
+                .unwrap()
+                .is_ca()
+        );
 
         // Divergent AsRef vs Into<Vec<u8>> must be validated against the owned bytes.
         struct Divergent(Vec<u8>);

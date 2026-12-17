@@ -79,6 +79,17 @@ fn ensure_inside_root(root_closed: bool, at_root_level: bool) -> Result<(), Pars
 /// `<Signature>` element in the XML Digital Signature namespace.
 #[doc(hidden)]
 pub fn inspect_single_assertion_root(xml: &str) -> Result<bool, ParseError> {
+    inspect_single_assertion_root_with_limits(xml, DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES)
+}
+
+/// Like [`inspect_single_assertion_root`], enforcing caller-supplied maximum
+/// element nesting depth (`max_depth`) and total element count (`max_nodes`).
+#[doc(hidden)]
+pub fn inspect_single_assertion_root_with_limits(
+    xml: &str,
+    max_depth: usize,
+    max_nodes: u32,
+) -> Result<bool, ParseError> {
     let input = prepare_xml_str(xml)?;
 
     let mut reader = Reader::from_str(input);
@@ -117,20 +128,16 @@ pub fn inspect_single_assertion_root(xml: &str) -> Result<bool, ParseError> {
             }
             Event::DocType(_) => return Err(ParseError::DtdNotAllowed),
             Event::Start(tag) | Event::Empty(tag) => {
-                if elem_count >= DEFAULT_MAX_XML_NODES {
-                    return Err(ParseError::MaxNodesExceeded {
-                        max: DEFAULT_MAX_XML_NODES,
-                    });
+                if elem_count >= max_nodes {
+                    return Err(ParseError::MaxNodesExceeded { max: max_nodes });
                 }
                 elem_count += 1;
                 if root_closed {
                     return Err(ParseError::TrailingContent);
                 }
                 let depth = xmlns_stack.len();
-                if depth >= DEFAULT_MAX_XML_DEPTH {
-                    return Err(ParseError::MaxDepthExceeded {
-                        max: DEFAULT_MAX_XML_DEPTH,
-                    });
+                if depth >= max_depth {
+                    return Err(ParseError::MaxDepthExceeded { max: max_depth });
                 }
                 let tag_name = tag.name();
                 let (raw_prefix, raw_local) = split_qname(tag_name.as_ref());
@@ -1008,6 +1015,44 @@ mod test {
             ),
             "expected MaxNodesExceeded for {limit} child elements, got {res:?}"
         );
+    }
+
+    #[test]
+    fn test_inspect_single_assertion_root_with_limits() {
+        let single = format!(r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"/>"#);
+        let depth_three = format!(
+            r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"><a><b/></a></saml:Assertion>"#
+        );
+        let three_nodes_flat = format!(
+            r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"><a/><b/></saml:Assertion>"#
+        );
+
+        // Zero limits reject the root element cleanly without underflow.
+        assert!(matches!(
+            inspect_single_assertion_root_with_limits(&single, 1, 0),
+            Err(ParseError::MaxNodesExceeded { max: 0 })
+        ));
+        assert!(matches!(
+            inspect_single_assertion_root_with_limits(&single, 0, 1),
+            Err(ParseError::MaxDepthExceeded { max: 0 })
+        ));
+
+        // Exact limits accept.
+        assert!(!inspect_single_assertion_root_with_limits(&single, 1, 1).unwrap());
+        assert!(!inspect_single_assertion_root_with_limits(&depth_three, 3, 3).unwrap());
+        assert!(!inspect_single_assertion_root_with_limits(&three_nodes_flat, 2, 3).unwrap());
+
+        // Tighter depth limit rejects with MaxDepthExceeded.
+        assert!(matches!(
+            inspect_single_assertion_root_with_limits(&depth_three, 2, 10),
+            Err(ParseError::MaxDepthExceeded { max: 2 })
+        ));
+
+        // Tighter node limit rejects with MaxNodesExceeded.
+        assert!(matches!(
+            inspect_single_assertion_root_with_limits(&three_nodes_flat, 10, 2),
+            Err(ParseError::MaxNodesExceeded { max: 2 })
+        ));
     }
 
     mod proptests {

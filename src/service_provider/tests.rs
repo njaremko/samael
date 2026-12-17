@@ -18,9 +18,9 @@ use samael_core::algorithms::{
     DEFAULT_ALLOWED_DIGEST_ALGORITHMS, DEFAULT_ALLOWED_SIGNATURE_ALGORITHMS,
 };
 use samael_core::ns::{
-    DEFAULT_MAX_XML_DEPTH, XMLENC_AES128_CBC, XMLENC_AES128_GCM, XMLENC_AES192_CBC,
-    XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_RSA_1_5, XMLENC_RSA_OAEP,
-    XMLENC_RSA_OAEP_MGF1P,
+    DEFAULT_MAX_XML_BYTES, DEFAULT_MAX_XML_DEPTH, XMLENC_AES128_CBC, XMLENC_AES128_GCM,
+    XMLENC_AES192_CBC, XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_RSA_1_5,
+    XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
 };
 use samael_core::traits::{ParseError, ToXml};
 use samael_core::url::{UrlError, percent_decode_form_strict, split_uri_query_fragment};
@@ -1009,10 +1009,13 @@ fn test_authn_request_redirect_validation_fragment_and_signing() {
     let raw_saml_request = extract_query_param(query, "SAMLRequest").unwrap();
     let saml_request = percent_decode_form_strict(raw_saml_request).unwrap();
     let compressed = general_purpose::STANDARD.decode(saml_request).unwrap();
-    let mut inflated = String::new();
+    let mut bytes = Vec::new();
     DeflateDecoder::new(compressed.as_slice())
-        .read_to_string(&mut inflated)
+        .take(DEFAULT_MAX_XML_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .unwrap();
+    assert!(bytes.len() <= DEFAULT_MAX_XML_BYTES);
+    let inflated = String::from_utf8(bytes).unwrap();
     assert!(inflated.contains("AuthnRequest"));
     assert!(
         !inflated.contains("Signature"),
@@ -4624,4 +4627,34 @@ fn test_assertion_missing_authn_instant_and_reserved_param_display_and_reexports
     );
     let _ = crate::crypto::decrypt_assertion_value_bytes;
     let _ = crate::crypto::decrypt_assertion_value_bytes_ct;
+}
+
+#[test]
+fn test_on_or_after_expired_at_saturates_at_timestamp_max() {
+    use super::response::on_or_after_expired_at;
+
+    let skew = SignedDuration::from_secs(180);
+    let before_max = Timestamp::MAX
+        .checked_sub(SignedDuration::from_secs(1))
+        .unwrap();
+
+    // Overflowing `not_on_or_after + max_skew` saturates to `Timestamp::MAX`, so `now == MAX`
+    // is expired while any earlier timestamp remains valid.
+    assert_eq!(
+        on_or_after_expired_at(Timestamp::MAX, skew, Timestamp::MAX),
+        Some(Timestamp::MAX)
+    );
+    assert_eq!(
+        on_or_after_expired_at(Timestamp::MAX, SignedDuration::ZERO, Timestamp::MAX),
+        Some(Timestamp::MAX)
+    );
+    assert_eq!(
+        on_or_after_expired_at(before_max, skew, Timestamp::MAX),
+        Some(Timestamp::MAX)
+    );
+    assert_eq!(
+        on_or_after_expired_at(Timestamp::MAX, skew, before_max),
+        None
+    );
+    assert_eq!(on_or_after_expired_at(before_max, skew, before_max), None);
 }

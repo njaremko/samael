@@ -12,7 +12,8 @@ use jiff::Timestamp;
 use samael_core::timing::now_millis;
 use samael_core::traits::ToXml;
 use samael_crypto::{
-    Certificate, PrivateKey, SignaturePolicy, SigningCredentials, default_policy, sign_xml,
+    Certificate, EntropySource, PrivateKey, SignaturePolicy, SigningCredentials, SystemRng,
+    default_policy, sign_xml_with_rng,
 };
 use samael_schema::Response;
 
@@ -59,7 +60,18 @@ impl IdentityProvider {
         params: &CertificateParams<'_>,
         now: Timestamp,
     ) -> Result<Self, Error> {
-        let certificate = Certificate::self_signed_at(&key, params, now)?;
+        Self::with_self_signed_at_with_rng(key, params, now, &mut SystemRng)
+    }
+
+    /// Like [`Self::with_self_signed_at`], generating the certificate serial number and any
+    /// required signing randomness from `rng` instead of [`SystemRng`].
+    pub fn with_self_signed_at_with_rng<R: EntropySource + ?Sized>(
+        key: PrivateKey,
+        params: &CertificateParams<'_>,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<Self, Error> {
+        let certificate = Certificate::self_signed_at_with_rng(&key, params, now, rng)?;
         let credentials = SigningCredentials::new(key, certificate)?;
         Ok(Self::new(credentials))
     }
@@ -95,7 +107,19 @@ impl IdentityProvider {
         params: &AuthnResponseParams<'_>,
         now: Timestamp,
     ) -> Result<Response, Error> {
-        build_response_template(params, &self.credentials, now)
+        self.build_response_template_at_with_rng(params, now, &mut SystemRng)
+    }
+
+    /// Like [`Self::build_response_template_at`], generating the `Response` and `Assertion`
+    /// identifiers from `rng` instead of [`SystemRng`].
+    pub fn build_response_template_at_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        params: &AuthnResponseParams<'_>,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<Response, Error> {
+        let mut rng = rng;
+        build_response_template(params, &self.credentials, now, &mut rng)
     }
 
     /// Builds and signs a SAML 2.0 `AuthnResponse` at the current system timestamp using
@@ -136,9 +160,22 @@ impl IdentityProvider {
         policy: &SignaturePolicy,
         now: Timestamp,
     ) -> Result<String, Error> {
-        let template = self.build_response_template_at(params, now)?;
+        self.sign_authn_response_with_policy_at_with_rng(params, policy, now, &mut SystemRng)
+    }
+
+    /// Like [`Self::sign_authn_response_with_policy_at`], drawing identifier and signing
+    /// randomness from `rng` instead of [`SystemRng`].
+    pub fn sign_authn_response_with_policy_at_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        params: &AuthnResponseParams<'_>,
+        policy: &SignaturePolicy,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<String, Error> {
+        let template = self.build_response_template_at_with_rng(params, now, rng)?;
         let unsigned_xml = template.to_xml_document()?;
-        let signed_xml = sign_xml(&unsigned_xml, self.credentials.private_key(), policy)?;
+        let signed_xml =
+            sign_xml_with_rng(&unsigned_xml, self.credentials.private_key(), policy, rng)?;
         Ok(signed_xml)
     }
 }

@@ -1019,6 +1019,23 @@ fn test_response_params_validation_and_equality() {
         );
     }
 
+    for bad_irt in [
+        "123-starts-with-digit",
+        "foo:bar",
+        "req 1",
+        " req-1",
+        "req-1 ",
+    ] {
+        let params = valid.in_response_to(bad_irt);
+        assert!(
+            matches!(
+                idp.build_response_template_at(&params, now),
+                Err(Error::InvalidConfiguration(ref msg)) if msg.contains("NCName")
+            ),
+            "expected InvalidConfiguration mentioning NCName for in_response_to={bad_irt:?}"
+        );
+    }
+
     let signed = idp
         .sign_authn_response_with_policy(&valid, &SignaturePolicy::default())
         .unwrap();

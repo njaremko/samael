@@ -1,6 +1,5 @@
 //! Internal digest, constant-time equality, and asymmetric signing/verification primitives.
 
-use getrandom::SysRng;
 use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
 use signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
 use subtle::ConstantTimeEq as _;
@@ -9,6 +8,9 @@ use samael_core::algorithms::{DigestAlgorithm, SignatureAlgorithm};
 
 use crate::error::CryptoError;
 use crate::keys::{KeyAlgorithm, PrivateKey, PrivateKeyInner, PublicKey, PublicKeyInner};
+#[cfg(test)]
+use crate::rng::SystemRng;
+use crate::rng::{EntropySource, RandCoreAdapter};
 
 /// Stack-allocated digest output holding up to SHA-512 (64 bytes).
 #[derive(Clone, Copy)]
@@ -117,12 +119,20 @@ pub(crate) fn check_key_algorithm_matches(
     }
 }
 
-fn rsa_sign_prehash<D>(key: &rsa::PrivateKey, digest: &[u8]) -> Result<Vec<u8>, CryptoError>
+fn rsa_sign_prehash<D>(
+    key: &rsa::PrivateKey,
+    digest: &[u8],
+    rng: &mut dyn EntropySource,
+) -> Result<Vec<u8>, CryptoError>
 where
     D: sha2::digest::Digest + pkcs8::AssociatedOid,
 {
-    key.pkcs1v15_sign_prehash_with_rng::<D, _>(&mut SysRng, digest)
-        .map_err(|_| CryptoError::SigningFailed)
+    let mut adapter = RandCoreAdapter::new(rng);
+    key.pkcs1v15_sign_prehash_with_rng::<D, _>(&mut adapter, digest)
+        .map_err(|err| match err {
+            rsa::Error::Rng => adapter.take_error().into(),
+            _ => CryptoError::SigningFailed,
+        })
 }
 
 fn rsa_verify_prehash<D>(key: &rsa::PublicKey, digest: &[u8], sig: &[u8]) -> bool
@@ -177,7 +187,7 @@ pub(crate) fn sign(
     data: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let digest = hash_for_signature(key.key_algorithm(), alg, data)?;
-    sign_prehash(key, alg, digest.as_slice())
+    sign_prehash(key, alg, digest.as_slice(), &mut SystemRng)
 }
 
 /// Signs a precomputed message `digest` matching `alg.digest()` using RSA PKCS#1 v1.5
@@ -190,6 +200,7 @@ pub(crate) fn sign_prehash(
     key: &PrivateKey,
     alg: SignatureAlgorithm,
     digest: &[u8],
+    rng: &mut dyn EntropySource,
 ) -> Result<Vec<u8>, CryptoError> {
     assert_eq!(
         digest.len(),
@@ -198,20 +209,20 @@ pub(crate) fn sign_prehash(
     );
     match (key.inner(), alg) {
         (PrivateKeyInner::Rsa(k), SignatureAlgorithm::RsaSha256) => {
-            rsa_sign_prehash::<Sha256>(k, digest)
+            rsa_sign_prehash::<Sha256>(k, digest, rng)
         }
         (PrivateKeyInner::Rsa(k), SignatureAlgorithm::RsaSha384) => {
-            rsa_sign_prehash::<Sha384>(k, digest)
+            rsa_sign_prehash::<Sha384>(k, digest, rng)
         }
         (PrivateKeyInner::Rsa(k), SignatureAlgorithm::RsaSha512) => {
-            rsa_sign_prehash::<Sha512>(k, digest)
+            rsa_sign_prehash::<Sha512>(k, digest, rng)
         }
         (PrivateKeyInner::Rsa(k), SignatureAlgorithm::RsaSha224) => {
-            rsa_sign_prehash::<Sha224>(k, digest)
+            rsa_sign_prehash::<Sha224>(k, digest, rng)
         }
         #[cfg(feature = "sha1")]
         (PrivateKeyInner::Rsa(k), SignatureAlgorithm::RsaSha1) => {
-            rsa_sign_prehash::<sha1::Sha1>(k, digest)
+            rsa_sign_prehash::<sha1::Sha1>(k, digest, rng)
         }
         #[cfg(not(feature = "sha1"))]
         (_, SignatureAlgorithm::RsaSha1) => Err(CryptoError::SignatureAlgorithmNotAllowed {

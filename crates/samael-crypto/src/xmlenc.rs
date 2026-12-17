@@ -7,7 +7,6 @@ use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use cbc::cipher::block_padding::NoPadding;
 use cbc::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
-use getrandom::SysRng;
 use sha2::{Sha256, Sha384, Sha512};
 use subtle::{ConditionallySelectable as _, ConstantTimeEq as _, ConstantTimeLess as _};
 use zeroize::{Zeroize as _, Zeroizing};
@@ -26,6 +25,7 @@ use samael_core::ns::{
 use crate::KeyTransportParams;
 use crate::error::CryptoError;
 use crate::keys::PrivateKey;
+use crate::rng::{EntropySource, RandCoreAdapter, SystemRng};
 use crate::secrets::SecretBytes;
 
 type Aes192Gcm = AesGcm<Aes192, U12>;
@@ -108,41 +108,35 @@ fn parse_oaep_mgf(uri: Option<&str>, method: &str) -> Result<OaepHash, CryptoErr
 }
 
 macro_rules! decrypt_oaep_with_digest {
-    ($rsa_key:expr, $ct:expr, $D:ty, $mgf:expr) => {
+    ($rsa_key:expr, $rng:expr, $ct:expr, $D:ty, $mgf:expr) => {
         match $mgf {
             #[cfg(feature = "sha1")]
             OaepHash::Sha1 => $rsa_key.decrypt_blinded(
-                &mut SysRng,
+                $rng,
                 rsa::Oaep::<$D, sha1::Sha1>::new_with_mgf_hash(),
                 $ct,
             ),
-            OaepHash::Sha256 => $rsa_key.decrypt_blinded(
-                &mut SysRng,
-                rsa::Oaep::<$D, Sha256>::new_with_mgf_hash(),
-                $ct,
-            ),
-            OaepHash::Sha384 => $rsa_key.decrypt_blinded(
-                &mut SysRng,
-                rsa::Oaep::<$D, Sha384>::new_with_mgf_hash(),
-                $ct,
-            ),
-            OaepHash::Sha512 => $rsa_key.decrypt_blinded(
-                &mut SysRng,
-                rsa::Oaep::<$D, Sha512>::new_with_mgf_hash(),
-                $ct,
-            ),
+            OaepHash::Sha256 => {
+                $rsa_key.decrypt_blinded($rng, rsa::Oaep::<$D, Sha256>::new_with_mgf_hash(), $ct)
+            }
+            OaepHash::Sha384 => {
+                $rsa_key.decrypt_blinded($rng, rsa::Oaep::<$D, Sha384>::new_with_mgf_hash(), $ct)
+            }
+            OaepHash::Sha512 => {
+                $rsa_key.decrypt_blinded($rng, rsa::Oaep::<$D, Sha512>::new_with_mgf_hash(), $ct)
+            }
         }
     };
 }
 
 macro_rules! decrypt_oaep {
-    ($rsa_key:expr, $ct:expr, $digest:expr, $mgf:expr) => {
+    ($rsa_key:expr, $rng:expr, $ct:expr, $digest:expr, $mgf:expr) => {
         match $digest {
             #[cfg(feature = "sha1")]
-            OaepHash::Sha1 => decrypt_oaep_with_digest!($rsa_key, $ct, sha1::Sha1, $mgf),
-            OaepHash::Sha256 => decrypt_oaep_with_digest!($rsa_key, $ct, Sha256, $mgf),
-            OaepHash::Sha384 => decrypt_oaep_with_digest!($rsa_key, $ct, Sha384, $mgf),
-            OaepHash::Sha512 => decrypt_oaep_with_digest!($rsa_key, $ct, Sha512, $mgf),
+            OaepHash::Sha1 => decrypt_oaep_with_digest!($rsa_key, $rng, $ct, sha1::Sha1, $mgf),
+            OaepHash::Sha256 => decrypt_oaep_with_digest!($rsa_key, $rng, $ct, Sha256, $mgf),
+            OaepHash::Sha384 => decrypt_oaep_with_digest!($rsa_key, $rng, $ct, Sha384, $mgf),
+            OaepHash::Sha512 => decrypt_oaep_with_digest!($rsa_key, $rng, $ct, Sha512, $mgf),
         }
     };
 }
@@ -150,10 +144,11 @@ macro_rules! decrypt_oaep {
 /// Decrypts the wrapped symmetric content-encryption key from an `<xenc:EncryptedKey>`
 /// `CipherValue` text string.
 ///
-/// Always uses RSA blinding via `getrandom::SysRng`. Rejects `Some(_)` `oaep_params` (including empty).
-/// When the `sha1` feature is disabled, `rsa-oaep-mgf1p` and `rsa-oaep` with SHA-1
-/// (explicit or omitted default) fail closed with
-/// [`CryptoError::EncryptedAssertionKeyMethodUnsupported`].
+/// Always uses RSA blinding via [`SystemRng`]. Rejects `Some(_)` `oaep_params` (including empty).
+/// RSA-OAEP SHA-1 support (`rsa-oaep-mgf1p` / MGF1-SHA1, and `rsa-oaep` with an explicit or
+/// omitted default SHA-1 digest or MGF) is governed exclusively by the `sha1` Cargo feature, not by
+/// [`SignaturePolicy`](crate::SignaturePolicy). When the `sha1` feature is disabled, those
+/// combinations fail closed with [`CryptoError::EncryptedAssertionKeyMethodUnsupported`].
 ///
 /// # Upstream RSAES-OAEP caveat
 /// In `rsa` 0.10.0, `oaep::decrypt_inner` discards the leading `Y` octet of the encoded message
@@ -169,6 +164,30 @@ pub fn decrypt_assertion_key_info(
     cipher_value_b64: &str,
     params: &KeyTransportParams<'_>,
     key: &PrivateKey,
+) -> Result<SecretBytes, CryptoError> {
+    decrypt_assertion_key_info_inner(cipher_value_b64, params, key, &mut SystemRng)
+}
+
+/// Like [`decrypt_assertion_key_info`], supplying `rng` for RSA blinding.
+///
+/// If `rng` returns an error during RSA decryption, it is returned as
+/// [`CryptoError::RandomGenerationFailed`]. Production callers must pass a CSPRNG such as
+/// [`SystemRng`]; see [`EntropySource`].
+#[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
+pub fn decrypt_assertion_key_info_with_rng<R: EntropySource + ?Sized>(
+    cipher_value_b64: &str,
+    params: &KeyTransportParams<'_>,
+    key: &PrivateKey,
+    mut rng: &mut R,
+) -> Result<SecretBytes, CryptoError> {
+    decrypt_assertion_key_info_inner(cipher_value_b64, params, key, &mut rng)
+}
+
+fn decrypt_assertion_key_info_inner(
+    cipher_value_b64: &str,
+    params: &KeyTransportParams<'_>,
+    key: &PrivateKey,
+    rng: &mut dyn EntropySource,
 ) -> Result<SecretBytes, CryptoError> {
     let scheme = match KeyTransportAlgorithm::from_uri(params.method) {
         #[cfg(feature = "sha1")]
@@ -214,14 +233,20 @@ pub fn decrypt_assertion_key_info(
         decode_base64_xml_bounded(cipher_value_b64, MAX_ENCRYPTED_KEY_BASE64_BYTES / 2)
             .map_err(|_| CryptoError::DecryptionFailed)?;
 
+    let mut adapter = RandCoreAdapter::new(rng);
     let plaintext = match scheme {
         KeyTransportScheme::Oaep { digest, mgf } => {
-            decrypt_oaep!(rsa_key, &ciphertext, digest, mgf)
+            decrypt_oaep!(rsa_key, &mut adapter, &ciphertext, digest, mgf)
         }
         #[cfg(feature = "rsa-1-5")]
-        KeyTransportScheme::Pkcs1v15 => rsa_key.pkcs1v15_decrypt_with_rng(&mut SysRng, &ciphertext),
+        KeyTransportScheme::Pkcs1v15 => {
+            rsa_key.pkcs1v15_decrypt_with_rng(&mut adapter, &ciphertext)
+        }
     }
-    .map_err(|_| CryptoError::DecryptionFailed)?;
+    .map_err(|err| match err {
+        rsa::Error::Rng => adapter.take_error().into(),
+        _ => CryptoError::DecryptionFailed,
+    })?;
 
     Ok(SecretBytes::from(plaintext))
 }
@@ -285,6 +310,8 @@ where
     // XML-Enc §5.2 ISO 10126 padding: trailing random bytes ending with total pad length in 1..=16.
     let &pad_byte = out.last().ok_or(CryptoError::DecryptionFailed)?;
     let valid = pad_byte.wrapping_sub(1).ct_lt(&(CBC_BLOCK_SIZE as u8));
+    // `ct_lt` avoids a data-dependent branch inside the pad-range check itself, but alone does not
+    // mask downstream timing differences (such as UTF-8 validation or XML parsing).
     if !bool::from(valid) {
         return Err(CryptoError::DecryptionFailed);
     }
@@ -323,15 +350,45 @@ pub fn decrypt_assertion_value_bytes(
 /// does not match `alg.key_len()` by substituting an ephemeral random dummy key (mitigating
 /// timing oracles against `rsa-1_5` implicit rejection).
 ///
-/// # Residual `rsa-1_5` length exposure
+/// # Residual `rsa-1_5` length exposure and AES-CBC interaction
 /// `rsa` 0.10.0's `pkcs1v15_decrypt_with_rng` allocates a `Vec<u8>` sized to the selected
 /// (real or synthetic) message length, so `key.len()` remains exposed through that upstream
 /// allocation prior to entering this function.
+///
+/// When `rsa-1-5` is paired with unauthenticated AES-CBC (ISO 10126 padding), implicit rejection
+/// and constant-time key-length substitution do not eliminate chosen-ciphertext / Bleichenbacher
+/// oracles: downstream padding checks (which accept 16/256 last bytes under a synthetic key),
+/// UTF-8 decoding, and XML parsing still behave differently for valid versus synthetic keys.
+/// Prefer RSA-OAEP with AES-GCM, require an authenticated outer envelope when enabling `rsa-1-5`,
+/// and do not reuse RSA decryption keys across protocols.
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
 pub fn decrypt_assertion_value_bytes_ct(
     encoded: &[u8],
     alg: ContentEncryptionAlgorithm,
     key: &[u8],
+) -> Result<SecretBytes, CryptoError> {
+    decrypt_assertion_value_bytes_ct_inner(encoded, alg, key, &mut SystemRng)
+}
+
+/// Like [`decrypt_assertion_value_bytes_ct`], supplying `rng` for the ephemeral dummy key.
+///
+/// Any error from `rng` is mapped to an opaque [`CryptoError::DecryptionFailed`]. Production
+/// callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+#[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
+pub fn decrypt_assertion_value_bytes_ct_with_rng<R: EntropySource + ?Sized>(
+    encoded: &[u8],
+    alg: ContentEncryptionAlgorithm,
+    key: &[u8],
+    mut rng: &mut R,
+) -> Result<SecretBytes, CryptoError> {
+    decrypt_assertion_value_bytes_ct_inner(encoded, alg, key, &mut rng)
+}
+
+fn decrypt_assertion_value_bytes_ct_inner(
+    encoded: &[u8],
+    alg: ContentEncryptionAlgorithm,
+    key: &[u8],
+    rng: &mut dyn EntropySource,
 ) -> Result<SecretBytes, CryptoError> {
     if encoded.len() > MAX_ENCRYPTED_VALUE_BYTES {
         return Err(CryptoError::DecryptionFailed);
@@ -341,7 +398,8 @@ pub fn decrypt_assertion_value_bytes_ct(
     if expected_len > candidate.len() {
         return Err(CryptoError::DecryptionFailed);
     }
-    getrandom::fill(&mut candidate[..expected_len]).map_err(|_| CryptoError::DecryptionFailed)?;
+    rng.fill_bytes(&mut candidate[..expected_len])
+        .map_err(|_| CryptoError::DecryptionFailed)?;
 
     let len_ok = key.len().ct_eq(&expected_len);
     for (i, slot) in candidate.iter_mut().take(expected_len).enumerate() {
@@ -529,7 +587,7 @@ mod tests {
 
         // XML-Enc 1.1 OAEP with SHA-256 digest and MGF1-SHA256 (works with or without sha1).
         let oaep256_ct = rsa::oaep::EncryptingKey::<Sha256, Sha256>::new(rsa_pub.clone())
-            .encrypt_with_rng(&mut SysRng, &cek)
+            .encrypt_with_rng(&mut RandCoreAdapter::new(&mut SystemRng), &cek)
             .unwrap();
         let oaep256_b64 = encode_base64_compact(&oaep256_ct);
         let oaep256_params = KeyTransportParams::new(XMLENC_RSA_OAEP)
@@ -570,7 +628,7 @@ mod tests {
 
         // RSA-1_5 rejected by default.
         let pkcs1_ct = rsa_pub
-            .pkcs1v15_encrypt_with_rng(&mut SysRng, &cek)
+            .pkcs1v15_encrypt_with_rng(&mut RandCoreAdapter::new(&mut SystemRng), &cek)
             .unwrap();
         let pkcs1_b64 = encode_base64_compact(&pkcs1_ct);
         let pkcs1_denied = KeyTransportParams {
@@ -612,7 +670,7 @@ mod tests {
         #[cfg(feature = "sha1")]
         {
             let ct = rsa::oaep::EncryptingKey::<Sha512, sha1::Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, &cek)
+                .encrypt_with_rng(&mut RandCoreAdapter::new(&mut SystemRng), &cek)
                 .unwrap();
             let b64 = encode_base64_compact(&ct);
             assert_eq!(

@@ -11,7 +11,8 @@ use samael_core::url::{
     is_reserved_saml_param_ignore_ascii_case, rfc3986_percent_encode, validate_http_url,
 };
 use samael_crypto::{
-    PrivateKey, SignaturePolicy, SigningCredentials, default_policy, sign_url, sign_url_with,
+    EntropySource, PrivateKey, SignaturePolicy, SigningCredentials, SystemRng, default_policy,
+    sign_url, sign_url_with_rng,
 };
 use samael_schema::AuthnRequest;
 
@@ -112,6 +113,10 @@ fn render_post_form(binding: &PostBinding) -> String {
 
 /// Extension methods for encoding an [`AuthnRequest`] using SAML 2.0 HTTP-POST or
 /// HTTP-Redirect bindings.
+///
+/// Note that `RelayState` is not capped to the SAML 2.0 Bindings §3.4.3 / §3.5.3 80-byte
+/// recommendation; callers that require strict interoperability with size-limited peers should
+/// validate its length before encoding.
 pub trait AuthnRequestBindingExt: sealed::Sealed {
     /// Builds the structured HTTP-POST form payload for this request (serialized with a leading
     /// `<?xml ...?>` declaration).
@@ -149,6 +154,18 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
         policy: &SignaturePolicy,
     ) -> Result<PostBinding, Error>;
 
+    /// Like [`Self::signed_post_payload_with_policy`], drawing any required signing randomness
+    /// from `rng` instead of [`SystemRng`].
+    fn signed_post_payload_with_policy_and_rng<R: EntropySource + ?Sized>(
+        &self,
+        relay_state: &str,
+        credentials: &SigningCredentials,
+        policy: &SignaturePolicy,
+        rng: &mut R,
+    ) -> Result<PostBinding, Error>
+    where
+        Self: Sized;
+
     /// Renders an auto-submitting HTML `<form>` carrying this request via HTTP-POST (serialized
     /// with a leading `<?xml ...?>` declaration).
     ///
@@ -177,6 +194,18 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
         policy: &SignaturePolicy,
     ) -> Result<String, Error>;
 
+    /// Like [`Self::signed_post_with_policy`], drawing any required signing randomness from
+    /// `rng` instead of [`SystemRng`].
+    fn signed_post_with_policy_and_rng<R: EntropySource + ?Sized>(
+        &self,
+        relay_state: &str,
+        creds: &SigningCredentials,
+        policy: &SignaturePolicy,
+        rng: &mut R,
+    ) -> Result<String, Error>
+    where
+        Self: Sized;
+
     /// Builds a SAML 2.0 HTTP-Redirect URL by stripping any embedded `<ds:Signature>`,
     /// DEFLATE-compressing, Base64-encoding, and RFC 3986 percent-encoding the request.
     ///
@@ -204,6 +233,19 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
         alg: SignatureAlgorithm,
         policy: &SignaturePolicy,
     ) -> Result<String, Error>;
+
+    /// Like [`Self::signed_redirect_with`], drawing any required signing randomness from `rng`
+    /// instead of [`SystemRng`].
+    fn signed_redirect_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        relay_state: &str,
+        private_key: &PrivateKey,
+        alg: SignatureAlgorithm,
+        policy: &SignaturePolicy,
+        rng: &mut R,
+    ) -> Result<String, Error>
+    where
+        Self: Sized;
 }
 
 impl AuthnRequestBindingExt for AuthnRequest {
@@ -227,8 +269,24 @@ impl AuthnRequestBindingExt for AuthnRequest {
         credentials: &SigningCredentials,
         policy: &SignaturePolicy,
     ) -> Result<PostBinding, Error> {
+        self.signed_post_payload_with_policy_and_rng(
+            relay_state,
+            credentials,
+            policy,
+            &mut SystemRng,
+        )
+    }
+
+    fn signed_post_payload_with_policy_and_rng<R: EntropySource + ?Sized>(
+        &self,
+        relay_state: &str,
+        credentials: &SigningCredentials,
+        policy: &SignaturePolicy,
+        rng: &mut R,
+    ) -> Result<PostBinding, Error> {
         let (dest, _) = require_destination(self)?;
-        let signed = crate::ext::sign_authn_request_xml(self, credentials, policy, true)?;
+        let mut rng = rng;
+        let signed = crate::ext::sign_authn_request_xml(self, credentials, policy, true, &mut rng)?;
         Ok(build_post_payload(dest, &signed, relay_state))
     }
 
@@ -246,11 +304,19 @@ impl AuthnRequestBindingExt for AuthnRequest {
         creds: &SigningCredentials,
         policy: &SignaturePolicy,
     ) -> Result<String, Error> {
-        Ok(render_post_form(&self.signed_post_payload_with_policy(
-            relay_state,
-            creds,
-            policy,
-        )?))
+        self.signed_post_with_policy_and_rng(relay_state, creds, policy, &mut SystemRng)
+    }
+
+    fn signed_post_with_policy_and_rng<R: EntropySource + ?Sized>(
+        &self,
+        relay_state: &str,
+        creds: &SigningCredentials,
+        policy: &SignaturePolicy,
+        rng: &mut R,
+    ) -> Result<String, Error> {
+        Ok(render_post_form(
+            &self.signed_post_payload_with_policy_and_rng(relay_state, creds, policy, rng)?,
+        ))
     }
 
     fn redirect(&self, relay_state: &str) -> Result<String, Error> {
@@ -292,7 +358,18 @@ impl AuthnRequestBindingExt for AuthnRequest {
         alg: SignatureAlgorithm,
         policy: &SignaturePolicy,
     ) -> Result<String, Error> {
+        self.signed_redirect_with_rng(relay_state, private_key, alg, policy, &mut SystemRng)
+    }
+
+    fn signed_redirect_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        relay_state: &str,
+        private_key: &PrivateKey,
+        alg: SignatureAlgorithm,
+        policy: &SignaturePolicy,
+        rng: &mut R,
+    ) -> Result<String, Error> {
         let unsigned = self.redirect(relay_state)?;
-        Ok(sign_url_with(&unsigned, private_key, alg, policy)?)
+        Ok(sign_url_with_rng(&unsigned, private_key, alg, policy, rng)?)
     }
 }

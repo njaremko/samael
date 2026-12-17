@@ -53,7 +53,7 @@ pub struct Response {
     pub assertion: Option<Assertion>,
 }
 
-impl_xml_parse!(Response, "a `<Response>`");
+impl_xml_parse!(Response, "a `<Response>`", ["Response"], SAML_PROTOCOL_NS);
 
 impl ToXml for Response {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {

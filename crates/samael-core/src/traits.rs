@@ -466,14 +466,19 @@ macro_rules! impl_xml_struct_deserialize {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_xml_parse {
-    ($ty:ty, $doc_target:literal) => {
+    ($ty:ty, $doc_target:literal, [$($local:literal),+ $(,)?], $ns:expr $(,)?) => {
         impl $ty {
             #[doc = concat!("Parses ", $doc_target, " XML document, rejecting inputs whose UTF-8 byte length exceeds `max_bytes`.")]
             pub fn from_xml_with_max_bytes(
                 xml: &str,
                 max_bytes: usize,
             ) -> ::core::result::Result<Self, $crate::traits::ParseError> {
-                $crate::traits::deserialize_xml_bounded(xml, max_bytes)
+                $crate::traits::deserialize_xml_bounded_with_root(
+                    xml,
+                    max_bytes,
+                    &[$($local),+],
+                    $ns,
+                )
             }
         }
 
@@ -486,7 +491,7 @@ macro_rules! impl_xml_parse {
                 "(for example with [`DEFAULT_MAX_XML_BYTES`](crate::DEFAULT_MAX_XML_BYTES))."
             )]
             fn from_str(s: &str) -> ::core::result::Result<Self, Self::Err> {
-                $crate::traits::deserialize_xml(s)
+                $crate::traits::deserialize_xml_with_root(s, &[$($local),+], $ns)
             }
         }
     };
@@ -1335,16 +1340,13 @@ pub fn supports_saml2_protocol(enumeration: Option<&str>) -> bool {
     })
 }
 
-/// Deserializes a single XML root element in a single pass, stripping at most one leading
-/// UTF-8 BOM, rejecting disallowed XML 1.0 characters, validating the XML prolog, and
-/// rejecting `<!DOCTYPE>` declarations, misplaced XML declarations, invalid processing
-/// instructions or comments, invalid QNames/attributes/namespaces, exceeded nesting guards,
-/// and trailing content.
-#[doc(hidden)]
-pub fn deserialize_xml<T: DeserializeOwned>(xml: &str) -> Result<T, ParseError> {
+fn deserialize_xml_inner<T: DeserializeOwned>(
+    xml: &str,
+    parse: impl FnOnce(&str) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
     let input = prepare_xml_str(xml)?;
     let scope = DepthExceededScope::enter();
-    let parsed = crate::xml_de::deserialize_xml_str(input);
+    let parsed = parse(input);
     let exceeded = DepthExceededScope::take();
     drop(scope);
     match parsed {
@@ -1354,6 +1356,29 @@ pub fn deserialize_xml<T: DeserializeOwned>(xml: &str) -> Result<T, ParseError> 
             None => err,
         }),
     }
+}
+
+/// Deserializes a single XML root element in a single pass, stripping at most one leading
+/// UTF-8 BOM, rejecting disallowed XML 1.0 characters, validating the XML prolog, and
+/// rejecting `<!DOCTYPE>` declarations, misplaced XML declarations, invalid processing
+/// instructions or comments, invalid QNames/attributes/namespaces, exceeded nesting guards,
+/// and trailing content.
+#[doc(hidden)]
+pub fn deserialize_xml<T: DeserializeOwned>(xml: &str) -> Result<T, ParseError> {
+    deserialize_xml_inner(xml, crate::xml_de::deserialize_xml_str)
+}
+
+/// Like [`deserialize_xml`], additionally requiring the root element's local name to be in
+/// `expected_locals` and its namespace URI (when bound) to equal `expected_ns`.
+#[doc(hidden)]
+pub fn deserialize_xml_with_root<T: DeserializeOwned>(
+    xml: &str,
+    expected_locals: &[&str],
+    expected_ns: &str,
+) -> Result<T, ParseError> {
+    deserialize_xml_inner(xml, |input| {
+        crate::xml_de::deserialize_xml_str_with_root(input, expected_locals, expected_ns)
+    })
 }
 
 /// Like [`deserialize_xml`], rejecting inputs whose UTF-8 byte length exceeds `max_bytes`.
@@ -1369,6 +1394,24 @@ pub fn deserialize_xml_bounded<T: DeserializeOwned>(
         });
     }
     deserialize_xml(xml)
+}
+
+/// Like [`deserialize_xml_with_root`], rejecting inputs whose UTF-8 byte length exceeds
+/// `max_bytes` before parsing.
+#[doc(hidden)]
+pub fn deserialize_xml_bounded_with_root<T: DeserializeOwned>(
+    xml: &str,
+    max_bytes: usize,
+    expected_locals: &[&str],
+    expected_ns: &str,
+) -> Result<T, ParseError> {
+    if xml.len() > max_bytes {
+        return Err(ParseError::InputTooLarge {
+            actual: xml.len(),
+            max: max_bytes,
+        });
+    }
+    deserialize_xml_with_root(xml, expected_locals, expected_ns)
 }
 
 /// Test helper that panics if `xml` is malformed, has no root element, or contains
@@ -2753,6 +2796,166 @@ mod tests {
         let val_ref = &val;
         ToXml::write_xml_document(&val_ref, &mut xw).unwrap();
         assert_eq!(String::from_utf8(xw.into_inner()).unwrap(), doc);
+    }
+
+    #[test]
+    fn deserialize_xml_with_root_validates_local_and_bound_namespace() {
+        use crate::ns::{SAML_ASSERTION_NS, XML_DSIG_NS};
+
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        struct Req {
+            #[serde(rename = "@ID")]
+            id: Option<String>,
+        }
+
+        let locals = &["LogoutRequest"];
+        // Matching local with default or prefixed expected namespace.
+        for ok in [
+            format!(r#"<LogoutRequest xmlns="{SAML_PROTOCOL_NS}" ID="1"/>"#),
+            format!(r#"<LogoutRequest xmlns="{SAML_PROTOCOL_NS}" ID="1"></LogoutRequest>"#),
+            format!(r#"<saml2p:LogoutRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" ID="1"/>"#),
+            format!(
+                r#"<saml2p:LogoutRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns="urn:other" ID="1"/>"#
+            ),
+            // Unbound default namespace or unbound prefix are permitted.
+            r#"<LogoutRequest ID="1"/>"#.to_owned(),
+            r#"<LogoutRequest xmlns:other="urn:other" ID="1"/>"#.to_owned(),
+            r#"<saml2p:LogoutRequest ID="1"/>"#.to_owned(),
+            r#"<saml2p:LogoutRequest xmlns="" ID="1"/>"#.to_owned(),
+            // Leading whitespace, comment, and XML declaration.
+            format!(
+                "  <!-- prolog -->\n<samlp:LogoutRequest xmlns:samlp=\"{SAML_PROTOCOL_NS}\" ID=\"1\"/>"
+            ),
+        ] {
+            let parsed: Req = deserialize_xml_with_root(&ok, locals, SAML_PROTOCOL_NS)
+                .unwrap_or_else(|err| panic!("expected Ok for {ok:?}, got {err}"));
+            assert_eq!(parsed.id.as_deref(), Some("1"));
+        }
+
+        // Entity-escaped xmlns URI is normalized before comparison.
+        let escaped: Req =
+            deserialize_xml_with_root(r#"<LogoutRequest xmlns="urn:a&amp;b"/>"#, locals, "urn:a&b")
+                .unwrap();
+        assert_eq!(escaped, Req::default());
+
+        // Wrong local name.
+        for bad_local in [
+            "<AuthnRequest/>".to_owned(),
+            format!(r#"<saml2p:AuthnRequest xmlns:saml2p="{SAML_PROTOCOL_NS}"/>"#),
+            r#"<AuthnRequest xmlns="urn:evil"/>"#.to_owned(),
+        ] {
+            let err =
+                deserialize_xml_with_root::<Req>(&bad_local, locals, SAML_PROTOCOL_NS).unwrap_err();
+            assert!(
+                matches!(&err, ParseError::InvalidValue(msg) if msg == "unexpected root element `AuthnRequest`"),
+                "unexpected error for {bad_local:?}: {err:?}"
+            );
+        }
+
+        // Explicit empty namespace, wrong default/prefixed foreign namespace, and wrong known SAML namespace.
+        for bad_ns in [
+            r#"<LogoutRequest xmlns=""/>"#.to_owned(),
+            r#"<LogoutRequest xmlns=""></LogoutRequest>"#.to_owned(),
+            r#"<LogoutRequest xmlns="urn:evil"/>"#.to_owned(),
+            r#"<LogoutRequest xmlns="urn:evil"></LogoutRequest>"#.to_owned(),
+            r#"<p:LogoutRequest xmlns:p="urn:evil"/>"#.to_owned(),
+            format!(r#"<LogoutRequest xmlns="{XML_DSIG_NS}"/>"#),
+            format!(r#"<ds:LogoutRequest xmlns:ds="{XML_DSIG_NS}"/>"#),
+            format!(r#"<saml:LogoutRequest xmlns:saml="{SAML_ASSERTION_NS}"/>"#),
+            r#"<xml:LogoutRequest/>"#.to_owned(),
+        ] {
+            let err =
+                deserialize_xml_with_root::<Req>(&bad_ns, locals, SAML_PROTOCOL_NS).unwrap_err();
+            assert!(
+                matches!(&err, ParseError::InvalidValue(msg) if msg == "unexpected root namespace for `LogoutRequest`"),
+                "unexpected error for {bad_ns:?}: {err:?}"
+            );
+        }
+
+        // Empty root element with a dynamic foreign URI must not match `expected_ns = ""`
+        // (guards against resolving `ns_id` after `leave_element()` pops the root frame).
+        let err =
+            deserialize_xml_with_root::<Req>(r#"<LogoutRequest xmlns="urn:evil"/>"#, locals, "")
+                .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue(_)));
+        assert!(
+            deserialize_xml_with_root::<Req>(r#"<LogoutRequest xmlns=""/>"#, locals, "").is_ok()
+        );
+
+        // Root validation runs before deserializing `T` (so missing required fields don't mask it).
+        #[derive(Debug, Deserialize)]
+        struct StrictReq {
+            #[serde(rename = "@Required")]
+            _required: String,
+        }
+        let err = deserialize_xml_with_root::<StrictReq>("<Other/>", locals, SAML_PROTOCOL_NS)
+            .unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidValue(msg) if msg == "unexpected root element `Other`")
+        );
+        let err = deserialize_xml_with_root::<StrictReq>(
+            r#"<LogoutRequest xmlns="urn:evil"/>"#,
+            locals,
+            SAML_PROTOCOL_NS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidValue(msg) if msg == "unexpected root namespace for `LogoutRequest`")
+        );
+
+        // `expected_locals` with 2 entries.
+        let two = &["AuthnRequest", "LogoutRequest"];
+        assert!(deserialize_xml_with_root::<Req>("<AuthnRequest/>", two, SAML_PROTOCOL_NS).is_ok());
+        assert!(
+            deserialize_xml_with_root::<Req>("<LogoutRequest/>", two, SAML_PROTOCOL_NS).is_ok()
+        );
+        assert!(matches!(
+            deserialize_xml_with_root::<Req>("<Response/>", two, SAML_PROTOCOL_NS),
+            Err(ParseError::InvalidValue(_))
+        ));
+
+        // `max_bytes` is checked before root/namespace validation.
+        let oversized = "<Wrong/>";
+        assert!(matches!(
+            deserialize_xml_bounded_with_root::<Req>(oversized, 4, locals, SAML_PROTOCOL_NS),
+            Err(ParseError::InputTooLarge { actual: 8, max: 4 })
+        ));
+        assert!(matches!(
+            deserialize_xml_bounded_with_root::<Req>(oversized, 8, locals, SAML_PROTOCOL_NS),
+            Err(ParseError::InvalidValue(_))
+        ));
+
+        // `impl_xml_parse!` 4-arg form (single and multiple locals, with trailing commas).
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        struct OneRoot;
+        crate::impl_xml_parse!(OneRoot, "a one-root", ["One"], SAML_PROTOCOL_NS);
+        assert_eq!("<One/>".parse::<OneRoot>().unwrap(), OneRoot);
+        assert!(matches!(
+            OneRoot::from_xml_with_max_bytes("<Two/>", 2),
+            Err(ParseError::InputTooLarge { actual: 6, max: 2 })
+        ));
+        assert!(matches!(
+            "<Two/>".parse::<OneRoot>(),
+            Err(ParseError::InvalidValue(_))
+        ));
+
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        struct TwoRoot;
+        crate::impl_xml_parse!(
+            TwoRoot,
+            "a two-root",
+            ["First", "Second",],
+            SAML_PROTOCOL_NS,
+        );
+        assert_eq!("<First/>".parse::<TwoRoot>().unwrap(), TwoRoot);
+        assert_eq!(
+            TwoRoot::from_xml_with_max_bytes("<Second/>", 32).unwrap(),
+            TwoRoot
+        );
+        assert!(matches!(
+            r#"<First xmlns="urn:evil"/>"#.parse::<TwoRoot>(),
+            Err(ParseError::InvalidValue(_))
+        ));
     }
 
     mod props {

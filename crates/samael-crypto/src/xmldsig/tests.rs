@@ -20,9 +20,9 @@ use super::c14n::{
     BoundedVecSink, C14nBudget, C14nMode, C14nOptions, C14nWorkspace, PrefixList, canonicalize,
 };
 use super::parse::{
-    MAX_ATTRS_PER_ELEMENT, MAX_DISTINCT_XMLNS, MAX_EXPANDED_NS_REFS, MAX_XMLNS_IN_SCOPE,
-    MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, extract_root_signature_certs, parse_prepared_xml,
-    prepare_xml,
+    MAX_ATTRS_PER_ELEMENT, MAX_DISTINCT_XMLNS, MAX_EXPANDED_NS_REFS, MAX_TOTAL_XML_ATTRS,
+    MAX_XMLNS_IN_SCOPE, MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, extract_root_signature_certs,
+    parse_prepared_xml, prepare_xml,
 };
 use super::{
     VerifyResponseOutcome, sign_xml, verify_and_extract_self_signed, verify_and_extract_signed,
@@ -726,6 +726,24 @@ fn enforces_bounds_and_enveloped_structure_and_rejects_attack_vectors() {
     assert!(matches!(
         verify_and_extract_signed(&resp, &certs, &policy.clone().with_max_xml_nodes(3)),
         Err(CryptoError::TooManyXmlNodes { max: 3 })
+    ));
+    // Unsigned docs hitting max_xml_nodes still report TooManyXmlNodes (not MissingSignature
+    // or total-attribute errors when max_xml_nodes == 0).
+    assert!(matches!(
+        verify_and_extract_signed(
+            "<r><a/><b/><c/></r>",
+            &certs,
+            &policy.clone().with_max_xml_nodes(2)
+        ),
+        Err(CryptoError::TooManyXmlNodes { max: 2 })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(
+            "<r a=\"1\"/>",
+            &certs,
+            &policy.clone().with_max_xml_nodes(0)
+        ),
+        Err(CryptoError::TooManyXmlNodes { max: 0 })
     ));
 
     let non_enveloped_sig = standard_sig_template("#a1");
@@ -2189,6 +2207,86 @@ fn verify_and_extract_signed_or_unsigned_encrypted_outcomes() {
         verify_and_extract_signed_or_unsigned_encrypted(&deep_xml, &[cert], &deep_policy),
         Err(CryptoError::MissingSignature)
     ));
+}
+
+#[test]
+fn prescan_enforces_total_attribute_cap_and_fast_path_contracts() {
+    let default_bytes = SignaturePolicy::default().max_xml_bytes;
+
+    // Scaled cap: `(max_xml_nodes * 8)` -> 10 * 8 = 80 accepted, 81 rejected across elements.
+    let mut at_scaled = String::from("<r>");
+    for _ in 0..4 {
+        at_scaled.push_str("<e");
+        for i in 0..20 {
+            let _ = write!(&mut at_scaled, " a{i}=\"1\"");
+        }
+        at_scaled.push_str("/>");
+    }
+    let ok_scaled = format!("{at_scaled}</r>");
+    assert!(prepare_xml(&ok_scaled, default_bytes, 10, DEFAULT_MAX_XML_DEPTH).is_ok());
+
+    let over_scaled = format!("{at_scaled}<e extra=\"1\"/></r>");
+    assert!(matches!(
+        prepare_xml(&over_scaled, default_bytes, 10, DEFAULT_MAX_XML_DEPTH),
+        Err(CryptoError::InvalidXml(msg)) if msg.contains("total attribute")
+    ));
+
+    // Unclosed start tag exceeding total attribute cap is rejected immediately.
+    let unclosed = format!("{at_scaled}<e extra=\"1\"");
+    assert!(matches!(
+        prepare_xml(&unclosed, default_bytes, 10, DEFAULT_MAX_XML_DEPTH),
+        Err(CryptoError::InvalidXml(msg)) if msg.contains("total attribute")
+    ));
+
+    // Hard ceiling: `MAX_TOTAL_XML_ATTRS` (65_536) accepted, `+ 1` rejected even with u32::MAX nodes.
+    let elems = MAX_TOTAL_XML_ATTRS / 4;
+    let mut at_ceiling = String::with_capacity(elems * 27 + 64);
+    at_ceiling.push_str("<r>");
+    for _ in 0..elems {
+        at_ceiling.push_str(r#"<e a="1" b="2" c="3" d="4"/>"#);
+    }
+    let ok_ceiling = format!("{at_ceiling}</r>");
+    assert!(prepare_xml(&ok_ceiling, default_bytes, u32::MAX, DEFAULT_MAX_XML_DEPTH).is_ok());
+    let over_ceiling = format!("{at_ceiling}<e x=\"1\"/></r>");
+    assert!(matches!(
+        prepare_xml(&over_ceiling, default_bytes, u32::MAX, DEFAULT_MAX_XML_DEPTH),
+        Err(CryptoError::InvalidXml(msg)) if msg.contains("total attribute")
+    ));
+
+    // Unsigned fast-path preserves `MissingSignature` on cleanly closed unsigned docs and
+    // preserves `InvalidXml` / `XmlMissingRootElement` on malformed unsigned docs.
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+    assert!(matches!(
+        verify_and_extract_signed(
+            "<r><!--<Signature/>--><![CDATA[<Signature/>]]></r>",
+            &certs,
+            &policy
+        ),
+        Err(CryptoError::MissingSignature)
+    ));
+    assert!(matches!(
+        extract_root_signature_certs(
+            r#"<r ID="r1"><c ID="r1"/></r>"#,
+            default_bytes,
+            DEFAULT_MAX_XML_NODES,
+            8
+        ),
+        Err(CryptoError::MissingSignature)
+    ));
+    assert!(matches!(
+        verify_and_extract_signed("   ", &certs, &policy),
+        Err(CryptoError::XmlMissingRootElement)
+    ));
+    for malformed in ["<r></x>", "<r/><s/>", "<r/>trailing", "<r><!-- unclosed"] {
+        assert!(
+            matches!(
+                verify_and_extract_signed(malformed, &certs, &policy),
+                Err(CryptoError::InvalidXml(_))
+            ),
+            "expected InvalidXml for {malformed}"
+        );
+    }
 }
 
 mod prop_tests {

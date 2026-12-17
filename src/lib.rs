@@ -48,10 +48,11 @@ pub use samael_crypto as crypto;
 #[cfg(feature = "crypto")]
 #[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]
 pub use samael_crypto::{
-    Certificate, CryptoError, KeyAlgorithm, KeySpec, PrivateKey, PublicKey, SecretBytes,
-    SecretString, SignaturePolicy, SigningCredentials, UrlVerifier, UrlVerifierError,
-    VerifiedRedirectQuery, VerifiedXml, sign_url, sign_url_with, sign_xml,
-    verify_and_extract_self_signed, verify_and_extract_signed,
+    Certificate, CryptoError, EntropyError, EntropySource, KeyAlgorithm, KeySpec, PrivateKey,
+    PublicKey, SecretBytes, SecretString, SignaturePolicy, SigningCredentials, SystemRng,
+    UrlVerifier, UrlVerifierError, VerifiedRedirectQuery, VerifiedXml, sign_url, sign_url_with,
+    sign_url_with_rng, sign_xml, sign_xml_with_rng, verify_and_extract_self_signed,
+    verify_and_extract_signed,
 };
 
 #[cfg(feature = "cert-builder")]

@@ -97,7 +97,9 @@ impl<'a> IntoIterator for &'a EntityDescriptorType {
 
 impl_xml_parse!(
     EntityDescriptorType,
-    "an `<EntityDescriptor>` or `<EntitiesDescriptor>`"
+    "an `<EntityDescriptor>` or `<EntitiesDescriptor>`",
+    ["EntityDescriptor", "EntitiesDescriptor"],
+    SAML_METADATA_NS
 );
 
 impl ToXml for EntityDescriptorType {
@@ -313,7 +315,12 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
     }
 }
 
-impl_xml_parse!(EntitiesDescriptor, "an `<EntitiesDescriptor>`");
+impl_xml_parse!(
+    EntitiesDescriptor,
+    "an `<EntitiesDescriptor>`",
+    ["EntitiesDescriptor"],
+    SAML_METADATA_NS
+);
 
 impl ToXml for EntitiesDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
@@ -480,7 +487,12 @@ impl EntityDescriptor {
     }
 }
 
-impl_xml_parse!(EntityDescriptor, "an `<EntityDescriptor>`");
+impl_xml_parse!(
+    EntityDescriptor,
+    "an `<EntityDescriptor>`",
+    ["EntityDescriptor"],
+    SAML_METADATA_NS
+);
 
 impl ToXml for EntityDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
@@ -2026,5 +2038,46 @@ mod test {
             contacts[2].remd_contact_type.as_deref(),
             Some("http://refeds.org/metadata/contactType/security")
         );
+    }
+
+    #[test]
+    fn test_rejects_mismatched_root_element_and_namespace() {
+        for xml in [
+            "<Arbitrary/>",
+            "<EntitiesDescriptor/>",
+            r#"<EntityDescriptor xmlns="urn:wrong"/>"#,
+            r#"<EntityDescriptor xmlns=""/>"#,
+        ] {
+            let res = xml.parse::<EntityDescriptor>();
+            assert!(
+                matches!(res, Err(ParseError::InvalidValue(_))),
+                "expected InvalidValue parsing {xml} as EntityDescriptor, got {res:?}"
+            );
+        }
+
+        for xml in [
+            "<Arbitrary/>",
+            "<EntityDescriptor/>",
+            r#"<EntitiesDescriptor xmlns="urn:wrong"/>"#,
+            r#"<EntitiesDescriptor xmlns=""/>"#,
+        ] {
+            let res = xml.parse::<EntitiesDescriptor>();
+            assert!(
+                matches!(res, Err(ParseError::InvalidValue(_))),
+                "expected InvalidValue parsing {xml} as EntitiesDescriptor, got {res:?}"
+            );
+        }
+
+        for xml in [
+            "<Arbitrary/>",
+            r#"<EntityDescriptor xmlns="urn:wrong"/>"#,
+            r#"<EntityDescriptor xmlns=""/>"#,
+        ] {
+            let res = xml.parse::<EntityDescriptorType>();
+            assert!(
+                matches!(res, Err(ParseError::InvalidValue(_))),
+                "expected InvalidValue parsing {xml} as EntityDescriptorType, got {res:?}"
+            );
+        }
     }
 }

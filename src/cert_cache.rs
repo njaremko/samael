@@ -179,12 +179,16 @@ impl MetadataCertCache {
                     all_certs.push(cert);
                 }
                 if has_leaf && has_ca {
-                    let mut idx = 0;
-                    all_certs.retain(|cert| {
-                        let keep = idx < kd_start || !cert.is_ca();
-                        idx += 1;
-                        keep
-                    });
+                    let mut write = kd_start;
+                    for read in kd_start..all_certs.len() {
+                        if !all_certs[read].is_ca() {
+                            if write != read {
+                                all_certs.swap(write, read);
+                            }
+                            write += 1;
+                        }
+                    }
+                    all_certs.truncate(write);
                 }
             }
             let end = all_certs.len();

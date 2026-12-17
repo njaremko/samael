@@ -118,14 +118,19 @@ impl TimingPolicy {
     }
 }
 
+/// Truncates `ts` toward the Unix epoch to whole milliseconds, per SAML 2.0 Core §1.3.3.
+#[must_use]
+pub fn truncate_millis(ts: Timestamp) -> Timestamp {
+    let subsec_ms = ts.subsec_nanosecond() / 1_000_000;
+    Timestamp::new(ts.as_second(), subsec_ms * 1_000_000).unwrap_or(ts)
+}
+
 /// Returns the current UTC timestamp truncated toward the Unix epoch to whole milliseconds,
 /// per SAML 2.0 Core §1.3.3.
 #[doc(hidden)]
 #[must_use]
 pub fn now_millis() -> Timestamp {
-    let now = Timestamp::now();
-    let subsec_ms = now.subsec_nanosecond() / 1_000_000;
-    Timestamp::new(now.as_second(), subsec_ms * 1_000_000).unwrap_or(now)
+    truncate_millis(Timestamp::now())
 }
 
 #[cfg(test)]
@@ -213,5 +218,40 @@ mod tests {
         );
 
         assert_eq!(now_millis().subsec_nanosecond() % 1_000_000, 0);
+    }
+
+    #[test]
+    fn truncate_millis_handles_positive_negative_exact_and_extremes() {
+        assert_eq!(
+            truncate_millis(Timestamp::new(42, 123_999_999).unwrap()),
+            Timestamp::new(42, 123_000_000).unwrap()
+        );
+        assert_eq!(
+            truncate_millis(Timestamp::new(0, 999_999).unwrap()),
+            Timestamp::UNIX_EPOCH
+        );
+        // Truncates toward the Unix epoch for negative timestamps.
+        assert_eq!(
+            truncate_millis(Timestamp::new(0, -1).unwrap()),
+            Timestamp::UNIX_EPOCH
+        );
+        assert_eq!(
+            truncate_millis(Timestamp::new(-1, -999_999_999).unwrap()),
+            Timestamp::new(-1, -999_000_000).unwrap()
+        );
+        // Exact millisecond timestamps are unchanged.
+        for exact in [
+            Timestamp::UNIX_EPOCH,
+            Timestamp::new(5, 7_000_000).unwrap(),
+            Timestamp::new(-5, -7_000_000).unwrap(),
+        ] {
+            assert_eq!(truncate_millis(exact), exact);
+        }
+        // Extremes do not overflow or panic.
+        assert_eq!(truncate_millis(Timestamp::MIN), Timestamp::MIN);
+        assert_eq!(
+            truncate_millis(Timestamp::MAX),
+            Timestamp::new(Timestamp::MAX.as_second(), 999_000_000).unwrap()
+        );
     }
 }

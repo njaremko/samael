@@ -22,8 +22,8 @@ use samael_core::timing::{TimingPolicy, now_millis};
 use samael_core::traits::non_empty_trimmed;
 use samael_core::url::validate_http_url;
 use samael_crypto::{
-    Certificate, SUPPORTED_ENCRYPTION_METHODS, SignaturePolicy, SigningCredentials,
-    gen_saml_request_id,
+    Certificate, EntropySource, SUPPORTED_ENCRYPTION_METHODS, SignaturePolicy, SigningCredentials,
+    SystemRng, gen_saml_request_id_with_rng,
 };
 use samael_metadata::{
     Binding, ContactPerson, EncryptionMethod, Endpoint, EntityDescriptor, HTTP_POST_BINDING,
@@ -516,8 +516,19 @@ impl ServiceProvider {
         idp_sso_url: &str,
         now: Timestamp,
     ) -> Result<AuthnRequest, Error> {
+        self.make_authn_request_at_with_rng(idp_sso_url, now, &mut SystemRng)
+    }
+
+    /// Like [`Self::make_authn_request_at`], generating the request identifier from `rng`
+    /// instead of [`SystemRng`].
+    pub fn make_authn_request_at_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        idp_sso_url: &str,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<AuthnRequest, Error> {
         validate_http_url(idp_sso_url).map_err(Error::InvalidDestinationUrl)?;
-        let id = gen_saml_request_id()?;
+        let id = gen_saml_request_id_with_rng(rng)?;
         let cfg = &self.0.config.0;
 
         Ok(AuthnRequest {
