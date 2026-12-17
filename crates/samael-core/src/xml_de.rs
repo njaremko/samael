@@ -22,9 +22,8 @@ use crate::ns::{
     XML_EXC_C14N_NS, XML_NAMESPACE, XML_XS_NS, XML_XSI_NS, XMLNS_NAMESPACE,
 };
 use crate::traits::{
-    AttrScratch, ParseError, XmlnsKey, find_subslice, is_doctype_read_error,
-    is_invalid_xml_comment, is_xml_whitespace, resolve_xml_general_ref, validate_xml_pi,
-    visit_valid_start_tag_attrs,
+    AttrScratch, ParseError, find_subslice, is_doctype_read_error, is_invalid_xml_comment,
+    is_xml_whitespace, resolve_xml_general_ref, validate_xml_pi, visit_valid_start_tag_attrs,
 };
 
 const SMALL_NS_LIMIT: usize = 16;
@@ -327,7 +326,9 @@ struct XmlDeserializer<'de> {
     input: &'de str,
     reader: Reader<&'de [u8]>,
     saw_any_event: bool,
+    reject_unbound_prefixes: bool,
     depth: usize,
+    max_depth: usize,
     bound_ns_mask: u128,
     elem_count: u32,
     ns_scope: NsScope<'de>,
@@ -436,7 +437,9 @@ impl<'de> XmlDeserializer<'de> {
             input,
             reader,
             saw_any_event: false,
+            reject_unbound_prefixes: false,
             depth: 0,
+            max_depth: 0,
             bound_ns_mask: 0,
             elem_count: 0,
             ns_scope: NsScope::new(),
@@ -562,20 +565,18 @@ impl<'de> XmlDeserializer<'de> {
         let attr_arena = &mut self.attr_arena;
         let in_scope_xmlns = ns_scope.in_scope_len();
         let mut bound = 0usize;
-        let mut prefixed: Vec<(&str, &str, Attribute<'_>)> = Vec::new();
+        let mut first_prefixed = None;
+        let mut extra_prefixed = Vec::new();
 
         let ((elem_prefix, elem_local), _own_xmlns) = visit_valid_start_tag_attrs(
             tag,
             in_scope_xmlns,
             &mut self.attr_scratch,
-            |xmlns_key, uri| {
-                let prefix = match xmlns_key {
-                    XmlnsKey::Prefix(b"xml") => return Ok(()),
-                    XmlnsKey::Default => "",
-                    XmlnsKey::Prefix(p) => {
-                        let s = std::str::from_utf8(p).expect("validated UTF-8 xmlns prefix");
-                        borrow_input_str(input, s)
-                    }
+            |xmlns_prefix, uri| {
+                let prefix = match xmlns_prefix {
+                    Some("xml") => return Ok(()),
+                    None => "",
+                    Some(p) => borrow_input_str(input, p),
                 };
                 ns_scope.bind(prefix, uri)?;
                 bound += 1;
@@ -592,7 +593,13 @@ impl<'de> XmlDeserializer<'de> {
                         attrs_pool.push(ParsedAttr { key, value });
                     }
                     None | Some("xml") => {}
-                    Some(p) => prefixed.push((p, alocal, attr)),
+                    Some(p) => {
+                        if first_prefixed.is_none() {
+                            first_prefixed = Some((p, alocal, attr));
+                        } else {
+                            extra_prefixed.push((p, alocal, attr));
+                        }
+                    }
                 }
                 Ok(())
             },
@@ -602,7 +609,14 @@ impl<'de> XmlDeserializer<'de> {
         let (elem_ns, elem_ns_id) = match elem_prefix {
             Some(prefix) => match self.ns_scope.get(prefix) {
                 Some(b) => (ElemNs::from_kind(b.kind), Some(b.id)),
-                None => (ElemNs::UnboundPrefix, None),
+                None => {
+                    if self.reject_unbound_prefixes {
+                        return Err(ParseError::InvalidValue(format!(
+                            "unbound namespace prefix `{prefix}`"
+                        )));
+                    }
+                    (ElemNs::UnboundPrefix, None)
+                }
             },
             None => match self.ns_scope.get("") {
                 None => (ElemNs::None, None),
@@ -613,12 +627,17 @@ impl<'de> XmlDeserializer<'de> {
         let local = borrow_input_str(self.input, elem_local);
 
         let mut is_nil = false;
-        let check_expanded_dups = prefixed.len() >= 2;
+        let check_expanded_dups = !extra_prefixed.is_empty();
         if check_expanded_dups {
             self.attr_scratch.clear();
         }
-        for (aprefix, alocal, attr) in prefixed {
+        for (aprefix, alocal, attr) in first_prefixed.into_iter().chain(extra_prefixed) {
             let binding = self.ns_scope.get(aprefix);
+            if binding.is_none() && self.reject_unbound_prefixes {
+                return Err(ParseError::InvalidValue(format!(
+                    "unbound attribute namespace prefix `{aprefix}`"
+                )));
+            }
             if check_expanded_dups
                 && let Some(b) = binding
                 && !self.attr_scratch.insert_pair(b.id, alocal.as_bytes())
@@ -658,6 +677,7 @@ impl<'de> XmlDeserializer<'de> {
         }
         let attrs_end = self.attrs_pool.len();
         self.depth += 1;
+        self.max_depth = self.max_depth.max(self.depth);
         Ok((
             StartInfo {
                 local,
@@ -673,7 +693,7 @@ impl<'de> XmlDeserializer<'de> {
 
     fn read_root_start(
         &mut self,
-        expected_root: Option<(&[&str], &str)>,
+        expected_root: Option<(&[&str], &str, bool)>,
     ) -> Result<StartInfo<'de>, ParseError> {
         let (tag, is_empty) = loop {
             match self.read_content_event()? {
@@ -702,7 +722,7 @@ impl<'de> XmlDeserializer<'de> {
             }
         };
         let (info, bound_ns_id) = self.enter_start_tag_with_ns(&tag, true)?;
-        if let Some((expected_locals, expected_ns)) = expected_root {
+        if let Some((expected_locals, expected_ns, require_ns)) = expected_root {
             if !expected_locals.contains(&info.local) {
                 return Err(ParseError::InvalidValue(format!(
                     "unexpected root element `{}`",
@@ -712,7 +732,12 @@ impl<'de> XmlDeserializer<'de> {
             // Resolve while the root's namespace frame is still active (before leaving an
             // empty root element releases any dynamic URI entry).
             let bound_ns = bound_ns_id.map(|id| self.ns_scope.uri_of(id));
-            if bound_ns.is_some_and(|uri| uri != expected_ns) {
+            let ns_mismatch = if require_ns {
+                bound_ns != Some(expected_ns)
+            } else {
+                bound_ns.is_some_and(|uri| uri != expected_ns)
+            };
+            if ns_mismatch {
                 return Err(ParseError::InvalidValue(format!(
                     "unexpected root namespace for `{}`",
                     info.local
@@ -1564,7 +1589,7 @@ impl<'de> de::Deserializer<'de> for ScalarDeserializer<'_> {
 /// Deserializes a single XML root element from `input`, assuming the caller has already
 /// run `prepare_xml_str`.
 pub(crate) fn deserialize_xml_str<T: DeserializeOwned>(input: &str) -> Result<T, ParseError> {
-    deserialize_xml_str_inner(input, None)
+    deserialize_xml_str_inner(input, None).map(|(v, _, _)| v)
 }
 
 /// Like [`deserialize_xml_str`], additionally verifying the root element's local name
@@ -1574,14 +1599,29 @@ pub(crate) fn deserialize_xml_str_with_root<T: DeserializeOwned>(
     expected_locals: &[&str],
     expected_ns: &str,
 ) -> Result<T, ParseError> {
-    deserialize_xml_str_inner(input, Some((expected_locals, expected_ns)))
+    deserialize_xml_str_inner(input, Some((expected_locals, expected_ns, false))).map(|(v, _, _)| v)
+}
+
+/// Like [`deserialize_xml_str_with_root`], requiring the root element's namespace to be
+/// explicitly bound to `expected_ns` and rejecting unbound namespace prefixes on any element
+/// (including descendants) or prefixed attribute.
+///
+/// Returns `(value, node_count, max_depth)`, where `node_count` is `elem_count.saturating_add(1)`
+/// and `max_depth` is the peak element nesting depth.
+pub(crate) fn deserialize_xml_str_strict_root<T: DeserializeOwned>(
+    input: &str,
+    expected_locals: &[&str],
+    expected_ns: &str,
+) -> Result<(T, u32, usize), ParseError> {
+    deserialize_xml_str_inner(input, Some((expected_locals, expected_ns, true)))
 }
 
 fn deserialize_xml_str_inner<T: DeserializeOwned>(
     input: &str,
-    expected_root: Option<(&[&str], &str)>,
-) -> Result<T, ParseError> {
+    expected_root: Option<(&[&str], &str, bool)>,
+) -> Result<(T, u32, usize), ParseError> {
     let mut de = XmlDeserializer::new(input);
+    de.reject_unbound_prefixes = expected_root.is_some_and(|(_, _, require_ns)| require_ns);
     let root = de.read_root_start(expected_root)?;
     let foreign = is_foreign_element(root.ns, false, false);
     let value = T::deserialize(ElementDeserializer {
@@ -1595,7 +1635,7 @@ fn deserialize_xml_str_inner<T: DeserializeOwned>(
     })
     .map_err(|err| err.0)?;
     de.finish_epilogue()?;
-    Ok(value)
+    Ok((value, de.elem_count.saturating_add(1), de.max_depth))
 }
 
 #[cfg(test)]

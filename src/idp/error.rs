@@ -1,13 +1,14 @@
 use jiff::Timestamp;
 use samael_core::traits::{ParseError, XmlWriteError};
-use samael_crypto::CryptoError;
+use samael_crypto::{CryptoError, UrlVerifierError};
 use thiserror::Error;
 
 /// Error returned by Identity Provider operations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The SAML `AuthnRequest` does not contain an XML digital signature.
+    /// The SAML `AuthnRequest` does not contain a digital signature (either an enveloped XML
+    /// signature or HTTP-Redirect `SigAlg`/`Signature` query parameters).
     #[error("SAML AuthnRequest does not contain a digital signature")]
     NoSignature,
     /// No active signing X.509 certificate was available to verify the request.
@@ -89,6 +90,9 @@ pub enum Error {
     /// Serializing a SAML structure to XML failed.
     #[error("XML serialization error: {0}")]
     XmlWrite(#[from] XmlWriteError),
+    /// Verifying or parsing an HTTP-Redirect query failed.
+    #[error("HTTP-Redirect error: {0}")]
+    RedirectVerification(#[from] UrlVerifierError),
     /// A cryptographic operation failed.
     #[error("cryptographic error: {0}")]
     Crypto(#[from] CryptoError),

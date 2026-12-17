@@ -2406,3 +2406,779 @@ mod sp_tests {
         assert_eq!(conditions.not_on_or_after, Some(expected_expiry));
     }
 }
+
+fn encode_redirect_param(bytes: &[u8]) -> String {
+    use std::io::Write as _;
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let b64 = samael_core::cert_encoding::encode_base64_compact(&compressed);
+    samael_core::url::rfc3986_percent_encode(&b64)
+}
+
+fn sample_redirect_authn_request_xml(now: Timestamp) -> String {
+    format!(
+        r#"<saml2p:AuthnRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="_req_redirect_1" Version="2.0" IssueInstant="{now}" Destination="https://idp.example.com/sso" AssertionConsumerServiceURL="https://sp.example.com/acs" ProtocolBinding="{HTTP_POST_BINDING}"><saml2:Issuer>https://sp.example.com</saml2:Issuer></saml2p:AuthnRequest>"#
+    )
+}
+
+fn sp_metadata_with_certs(certs: &[&Certificate]) -> SpMetadata {
+    let key_descriptors: String = certs
+        .iter()
+        .map(|cert| {
+            format!(
+                r#"<md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>"#,
+                cert.to_base64()
+            )
+        })
+        .collect();
+    let xml = format!(
+        r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.com"><md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}">{key_descriptors}<md:AssertionConsumerService Binding="{HTTP_POST_BINDING}" Location="https://sp.example.com/acs" index="0"/></md:SPSSODescriptor></md:EntityDescriptor>"#
+    );
+    SpMetadata::from_xml(&xml).expect("valid SP metadata")
+}
+
+#[test]
+fn test_unverified_from_xml_and_post_enforce_root_element_and_namespace() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let wrong_root = format!(
+        r#"<saml2p:LogoutRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" ID="_lo1" Version="2.0" IssueInstant="{now}"/>"#
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_xml(&wrong_root),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+    let wrong_root_b64 = samael_core::cert_encoding::encode_base64_compact(wrong_root.as_bytes());
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_post(&wrong_root_b64),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+
+    let empty_ns =
+        format!(r#"<AuthnRequest xmlns="" ID="_r1" Version="2.0" IssueInstant="{now}"/>"#);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_xml(&empty_ns),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+
+    let wrong_ns = format!(
+        r#"<saml2p:AuthnRequest xmlns:saml2p="urn:example:wrong" ID="_r1" Version="2.0" IssueInstant="{now}"/>"#
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_xml(&wrong_ns),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+}
+
+#[test]
+fn test_redirect_url_and_query_round_trip_and_relay_state() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let ec_key = PrivateKey::from_pem(EC_KEY_PEM).unwrap();
+    let ec_cert = Certificate::from_der(EC_CERT_DER).unwrap();
+    let other_cert = Certificate::from_der(IDP_CERT_DER).unwrap();
+    // Put an unrelated cert at index 0 so we verify signing_cert_index() preserves index 1.
+    let sp = sp_metadata_with_certs(&[&other_cert, &ec_cert]);
+    let policy = SignaturePolicy::default();
+    let timing = samael_core::timing::TimingPolicy::default();
+    let dest = "https://idp.example.com/sso";
+
+    let xml = sample_redirect_authn_request_xml(now);
+    let encoded_req = encode_redirect_param(xml.as_bytes());
+    let unsigned_with_relay =
+        format!("{dest}?SAMLRequest={encoded_req}&RelayState=next%2Fpage#frag");
+    let signed_with_relay = samael_crypto::sign_url(&unsigned_with_relay, &ec_key).unwrap();
+
+    let unverified = UnverifiedAuthnRequest::from_redirect_url(&signed_with_relay).unwrap();
+    assert!(unverified.is_redirect());
+    assert_eq!(
+        unverified.unverified_issuer(),
+        Some("https://sp.example.com")
+    );
+    assert_eq!(unverified.unverified_raw_relay_state(), Some("next%2Fpage"));
+    let verified = unverified.verify_with_sp_at(&sp, &policy, now).unwrap();
+    assert!(verified.is_redirect());
+    assert_eq!(verified.signing_cert(), &ec_cert);
+    assert_eq!(verified.signing_cert_index(), Some(1));
+    assert_eq!(verified.raw_relay_state(), Some("next%2Fpage"));
+    let validated = verified.validate_at(&sp, dest, timing, now).unwrap();
+    assert!(validated.is_redirect());
+    assert_eq!(validated.raw_relay_state(), Some("next%2Fpage"));
+    assert_eq!(validated.signing_cert_index(), Some(1));
+    let params = AuthnResponseParams::for_request("https://idp.example.com", &validated, "alice");
+    assert_eq!(params.issuer, "https://idp.example.com");
+    assert_eq!(params.audience, "https://sp.example.com");
+    assert_eq!(params.acs_url, "https://sp.example.com/acs");
+    assert_eq!(params.in_response_to, Some("_req_redirect_1"));
+
+    // Raw query (without leading `?` or `#fragment`) + into_owned after dropping source.
+    let owned = {
+        let (_, query, _) = samael_core::url::split_uri_query_fragment(&signed_with_relay);
+        let q = query.unwrap().to_owned();
+        UnverifiedAuthnRequest::from_redirect_query(&q)
+            .unwrap()
+            .into_owned()
+    };
+    let verified_q = owned
+        .verify_with_certs(&[other_cert, ec_cert.clone()], &policy)
+        .unwrap();
+    assert_eq!(verified_q.signing_cert(), &ec_cert);
+    assert_eq!(verified_q.signing_cert_index(), Some(1));
+    assert_eq!(verified_q.raw_relay_state(), Some("next%2Fpage"));
+
+    // Without RelayState.
+    let unsigned_no_relay = format!("{dest}?SAMLRequest={encoded_req}");
+    let signed_no_relay = samael_crypto::sign_url(&unsigned_no_relay, &ec_key).unwrap();
+    let unverified_no_relay = UnverifiedAuthnRequest::from_redirect_url(&signed_no_relay).unwrap();
+    assert_eq!(unverified_no_relay.unverified_raw_relay_state(), None);
+    let validated_no_relay = unverified_no_relay
+        .verify_with_sp_at(&sp, &policy, now)
+        .unwrap()
+        .validate_at(&sp, dest, timing, now)
+        .unwrap();
+    assert_eq!(validated_no_relay.raw_relay_state(), None);
+
+    // Unsigned redirect returns NoSignature on verify_with_sp_at; signed returns NoSignature on verify_self_signed.
+    let err_unsigned = UnverifiedAuthnRequest::from_redirect_url(&unsigned_no_relay)
+        .unwrap()
+        .verify_with_sp_at(&sp, &policy, now);
+    assert!(matches!(err_unsigned, Err(Error::NoSignature)));
+
+    let err_self = UnverifiedAuthnRequest::from_redirect_url(&signed_no_relay)
+        .unwrap()
+        .verify_self_signed(&policy);
+    assert!(matches!(err_self, Err(Error::NoSignature)));
+
+    // Empty certs returns NoCertificate.
+    let err_no_cert = UnverifiedAuthnRequest::from_redirect_url(&signed_no_relay)
+        .unwrap()
+        .verify_with_certs(&[], &policy);
+    assert!(matches!(err_no_cert, Err(Error::NoCertificate)));
+}
+
+#[test]
+fn test_redirect_security_rejections() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let ec_key = PrivateKey::from_pem(EC_KEY_PEM).unwrap();
+    let ec_cert = Certificate::from_der(EC_CERT_DER).unwrap();
+    let dest = "https://idp.example.com/sso";
+
+    // DEFLATE zip bomb rejected at max_bytes + 1.
+    let bomb_plain = vec![b'A'; 4096];
+    let bomb_param = encode_redirect_param(&bomb_plain);
+    assert!(bomb_param.len() < 128);
+    let bomb_url = format!("{dest}?SAMLRequest={bomb_param}");
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url_with_max_bytes(&bomb_url, 128),
+        Err(Error::ParseAuthnRequest(ParseError::InputTooLarge {
+            actual: 129,
+            max: 128
+        }))
+    ));
+
+    // Compressed payload valid at parse max_bytes, rejected when verify policy.max_xml_bytes is smaller.
+    let xml = sample_redirect_authn_request_xml(now);
+    let encoded_req = encode_redirect_param(xml.as_bytes());
+    let signed =
+        samael_crypto::sign_url(&format!("{dest}?SAMLRequest={encoded_req}"), &ec_key).unwrap();
+    let tight_policy = SignaturePolicy::default().with_max_xml_bytes(xml.len() - 1);
+    let err_tight = UnverifiedAuthnRequest::from_redirect_url(&signed)
+        .unwrap()
+        .verify_with_cert(&ec_cert, &tight_policy);
+    assert!(matches!(
+        err_tight,
+        Err(Error::Crypto(CryptoError::InputTooLarge { actual, max }))
+            if actual == xml.len() && max == xml.len() - 1
+    ));
+
+    // Raw `+` and `%20` in SAMLRequest are rejected.
+    let with_plus = format!("{dest}?SAMLRequest=abc+def=");
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&with_plus),
+        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(_)))
+    ));
+    let with_space = format!("{dest}?SAMLRequest=abc%20def=");
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&with_space),
+        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(_)))
+    ));
+
+    // Embedded <ds:Signature> rejected per SAML Bindings §3.4.4.1 (use a real signed
+    // AuthnRequest so deserialization reaches the `request.signature.is_some()` check).
+    let ec_creds = SigningCredentials::new(ec_key.clone(), ec_cert.clone()).unwrap();
+    let embedded_sig_xml = crate::AuthnRequestSignExt::to_signed_xml(
+        &AuthnRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES).unwrap(),
+        &ec_creds,
+    )
+    .unwrap();
+    let embedded_url = format!(
+        "{dest}?SAMLRequest={}",
+        encode_redirect_param(embedded_sig_xml.as_bytes())
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&embedded_url),
+        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(msg)))
+            if msg.contains("embedded Signature")
+    ));
+
+    // Tampered RelayState fails signature verification with RedirectVerification(InvalidSignature).
+    let signed_rs = samael_crypto::sign_url(
+        &format!("{dest}?SAMLRequest={encoded_req}&RelayState=orig"),
+        &ec_key,
+    )
+    .unwrap();
+    let tampered_rs = signed_rs.replacen("RelayState=orig", "RelayState=evil", 1);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&tampered_rs)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &SignaturePolicy::default()),
+        Err(Error::RedirectVerification(
+            samael_crypto::UrlVerifierError::InvalidSignature
+        ))
+    ));
+
+    // Wrong root element and un-namespaced root element rejected.
+    let logout_xml = format!(
+        r#"<saml2p:LogoutRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" ID="_l1" Version="2.0" IssueInstant="{now}"/>"#
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={}",
+            encode_redirect_param(logout_xml.as_bytes())
+        )),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+    let no_ns_xml = format!(r#"<AuthnRequest ID="_r1" Version="2.0" IssueInstant="{now}"/>"#);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={}",
+            encode_redirect_param(no_ns_xml.as_bytes())
+        )),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+    let unbound_ns_xml =
+        format!(r#"<p:AuthnRequest ID="_r1" Version="2.0" IssueInstant="{now}"/>"#);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={}",
+            encode_redirect_param(unbound_ns_xml.as_bytes())
+        )),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+
+    // HPP, semicolon, encoded key, case-variant key, leading `?` and `#` on raw query.
+    for bad_query in [
+        format!("SAMLRequest={encoded_req}&SAMLRequest={encoded_req}"),
+        format!("SAMLRequest={encoded_req};foo=bar"),
+        format!("%53AMLRequest={encoded_req}"),
+        format!("samlrequest={encoded_req}"),
+        format!("?SAMLRequest={encoded_req}"),
+        format!("SAMLRequest={encoded_req}#frag"),
+    ] {
+        assert!(
+            matches!(
+                UnverifiedAuthnRequest::from_redirect_query(&bad_query),
+                Err(Error::RedirectVerification(_))
+            ),
+            "expected RedirectVerification for `{bad_query}`"
+        );
+    }
+
+    // Corrupt DEFLATE bytes rejected.
+    let corrupt_b64 = samael_core::url::rfc3986_percent_encode(
+        &samael_core::cert_encoding::encode_base64_compact(&[0xff, 0xff, 0x00, 0x12]),
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest={corrupt_b64}")),
+        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(_)))
+    ));
+
+    // Invalid base64 / invalid percent escape rejected.
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query("SAMLRequest=%ZZ"),
+        Err(Error::RedirectVerification(_))
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query("SAMLRequest=!!!notb64"),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+}
+
+#[test]
+fn test_redirect_edge_cases_and_bounds() {
+    use samael_crypto::UrlVerifierError;
+
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let ec_key = PrivateKey::from_pem(EC_KEY_PEM).unwrap();
+    let ec_cert = Certificate::from_der(EC_CERT_DER).unwrap();
+    let sp = sp_metadata_with_certs(&[&ec_cert]);
+    let policy = SignaturePolicy::default();
+    let timing = samael_core::timing::TimingPolicy::default();
+    let dest = "https://idp.example.com/sso";
+
+    let xml = sample_redirect_authn_request_xml(now);
+    let encoded_req = encode_redirect_param(xml.as_bytes());
+    let signed =
+        samael_crypto::sign_url(&format!("{dest}?SAMLRequest={encoded_req}"), &ec_key).unwrap();
+
+    // `??foo=1&SAMLRequest=...` signed by `sign_url` round-trips; unsigned returns `NoSignature`.
+    let dest_double_q = "https://idp.example.com/sso??foo=1";
+    let xml_double_q = xml.replacen(dest, dest_double_q, 1);
+    let req_double_q = encode_redirect_param(xml_double_q.as_bytes());
+    let unsigned_double_q = format!("{dest_double_q}&SAMLRequest={req_double_q}");
+    let signed_double_q = samael_crypto::sign_url(&unsigned_double_q, &ec_key).unwrap();
+    let validated_dq = UnverifiedAuthnRequest::from_redirect_url(&signed_double_q)
+        .unwrap()
+        .verify_with_sp_at(&sp, &policy, now)
+        .unwrap()
+        .validate_at(&sp, dest_double_q, timing, now)
+        .unwrap();
+    assert!(validated_dq.is_redirect());
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&unsigned_double_q)
+            .unwrap()
+            .verify_with_sp_at(&sp, &policy, now),
+        Err(Error::NoSignature)
+    ));
+
+    // Empty `RelayState=` -> `Some("")` across stages; stripping `&RelayState=` breaks signature.
+    let signed_empty_rs = samael_crypto::sign_url(
+        &format!("{dest}?SAMLRequest={encoded_req}&RelayState="),
+        &ec_key,
+    )
+    .unwrap();
+    let u_empty = UnverifiedAuthnRequest::from_redirect_url(&signed_empty_rs).unwrap();
+    assert!(u_empty.is_redirect());
+    assert_eq!(u_empty.unverified_raw_relay_state(), Some(""));
+    let v_empty = u_empty.verify_with_sp_at(&sp, &policy, now).unwrap();
+    assert!(v_empty.is_redirect());
+    assert_eq!(v_empty.raw_relay_state(), Some(""));
+    let val_empty = v_empty.validate_at(&sp, dest, timing, now).unwrap();
+    assert!(val_empty.is_redirect());
+    assert_eq!(val_empty.raw_relay_state(), Some(""));
+
+    let stripped_rs = signed_empty_rs.replacen("&RelayState=", "", 1);
+    assert_ne!(stripped_rs, signed_empty_rs);
+    let u_stripped = UnverifiedAuthnRequest::from_redirect_url(&stripped_rs).unwrap();
+    assert_eq!(u_stripped.unverified_raw_relay_state(), None);
+    assert!(matches!(
+        u_stripped.verify_with_sp_at(&sp, &policy, now),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidSignature
+        ))
+    ));
+
+    // XML and POST requests report `is_redirect() == false` and `raw_relay_state() == None`.
+    let ec_creds = SigningCredentials::new(ec_key.clone(), ec_cert.clone()).unwrap();
+    let signed_xml = crate::AuthnRequestSignExt::to_signed_xml(
+        &AuthnRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES).unwrap(),
+        &ec_creds,
+    )
+    .unwrap();
+    let signed_xml_b64 = samael_core::cert_encoding::encode_base64_compact(signed_xml.as_bytes());
+    for (label, req) in [
+        (
+            "xml",
+            UnverifiedAuthnRequest::from_xml(&signed_xml)
+                .unwrap()
+                .into_owned(),
+        ),
+        (
+            "post",
+            UnverifiedAuthnRequest::from_post(&signed_xml_b64).unwrap(),
+        ),
+    ] {
+        assert!(!req.is_redirect(), "{label} unverified");
+        assert_eq!(req.unverified_raw_relay_state(), None, "{label}");
+        let v = req.verify_with_sp_at(&sp, &policy, now).unwrap();
+        assert!(!v.is_redirect(), "{label} verified");
+        assert_eq!(v.raw_relay_state(), None, "{label}");
+        let val = v.validate_at(&sp, dest, timing, now).unwrap();
+        assert!(!val.is_redirect(), "{label} validated");
+        assert_eq!(val.raw_relay_state(), None, "{label}");
+    }
+
+    // `SigAlg`-only -> MissingParameter("Signature"); `Signature`-only -> MissingParameter("SigAlg").
+    let (_, signed_query, _) = samael_core::url::split_uri_query_fragment(&signed);
+    let signed_query = signed_query.unwrap();
+    let sig_alg_part = signed_query
+        .split('&')
+        .find(|p| p.starts_with("SigAlg="))
+        .unwrap();
+    let sig_part = signed_query
+        .split('&')
+        .find(|p| p.starts_with("Signature="))
+        .unwrap();
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={encoded_req}&{sig_alg_part}"
+        ))
+        .unwrap()
+        .verify_with_cert(&ec_cert, &policy),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::MissingParameter("Signature")
+        ))
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={encoded_req}&{sig_part}"
+        ))
+        .unwrap()
+        .verify_with_cert(&ec_cert, &policy),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::MissingParameter("SigAlg")
+        ))
+    ));
+
+    // Non-NCName `ID` on signed redirect rejected with `InvalidIdAttribute`.
+    for bad_id in ["123", "bad id", " _req1 "] {
+        let bad_xml = xml.replacen("_req_redirect_1", bad_id, 1);
+        let bad_signed = samael_crypto::sign_url(
+            &format!(
+                "{dest}?SAMLRequest={}",
+                encode_redirect_param(bad_xml.as_bytes())
+            ),
+            &ec_key,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                UnverifiedAuthnRequest::from_redirect_url(&bad_signed)
+                    .unwrap()
+                    .verify_with_cert(&ec_cert, &policy),
+                Err(Error::Crypto(CryptoError::InvalidIdAttribute { id })) if id == bad_id
+            ),
+            "expected InvalidIdAttribute for {bad_id:?}"
+        );
+    }
+
+    // `policy.max_xml_nodes` and `policy.max_xml_depth` enforced on redirect verification.
+    let node_policy = SignaturePolicy::default().with_max_xml_nodes(1);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&signed)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &node_policy),
+        Err(Error::Crypto(CryptoError::TooManyXmlNodes { max: 1 }))
+    ));
+    let depth_policy = SignaturePolicy::default().with_max_xml_depth(1);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&signed)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &depth_policy),
+        Err(Error::Crypto(CryptoError::XmlDepthExceeded { max: 1 }))
+    ));
+
+    // Trailing bytes appended after raw-DEFLATE stream rejected.
+    let mut trailing = {
+        use std::io::Write as _;
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(xml.as_bytes()).unwrap();
+        enc.finish().unwrap()
+    };
+    trailing.push(0x00);
+    let trailing_param = samael_core::url::rfc3986_percent_encode(
+        &samael_core::cert_encoding::encode_base64_compact(&trailing),
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest={trailing_param}")),
+        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(_)))
+    ));
+
+    // Unbound descendant prefix and unbound attribute prefix rejected.
+    for unbound_xml in [
+        format!(
+            r#"<saml2p:AuthnRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" ID="_r1" Version="2.0" IssueInstant="{now}"><bogus:Issuer>https://sp.example.com</bogus:Issuer></saml2p:AuthnRequest>"#
+        ),
+        format!(
+            r#"<saml2p:AuthnRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" bogus:a="1" ID="_r1" Version="2.0" IssueInstant="{now}"/>"#
+        ),
+    ] {
+        assert!(matches!(
+            UnverifiedAuthnRequest::from_redirect_query(&format!(
+                "SAMLRequest={}",
+                encode_redirect_param(unbound_xml.as_bytes())
+            )),
+            Err(Error::ParseAuthnRequest(_))
+        ));
+    }
+
+    // Exact `max_bytes == xml.len()` vs `xml.len() - 1`, `max_bytes == 0`, `policy.max_xml_bytes == xml.len()`,
+    // and `raw_payload + raw_relay_state > max_bytes`.
+    let pad = " ".repeat(512);
+    let padded_xml = xml.replacen(" Version=", &format!("{pad} Version="), 1);
+    let padded_param = encode_redirect_param(padded_xml.as_bytes());
+    assert!(padded_param.len() < padded_xml.len());
+    let padded_query = format!("SAMLRequest={padded_param}");
+    let padded_url = format!("{dest}?{padded_query}");
+    let padded_signed = samael_crypto::sign_url(&padded_url, &ec_key).unwrap();
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_url_with_max_bytes(&padded_url, padded_xml.len())
+            .is_ok()
+    );
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(&padded_query, padded_xml.len())
+            .is_ok()
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url_with_max_bytes(&padded_url, padded_xml.len() - 1),
+        Err(Error::ParseAuthnRequest(ParseError::InputTooLarge { actual, max }))
+            if actual == padded_xml.len() && max == padded_xml.len() - 1
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(
+            &padded_query,
+            padded_xml.len() - 1,
+        ),
+        Err(Error::ParseAuthnRequest(ParseError::InputTooLarge { actual, max }))
+            if actual == padded_xml.len() && max == padded_xml.len() - 1
+    ));
+    let exact_policy = SignaturePolicy::default().with_max_xml_bytes(padded_xml.len());
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_url(&padded_signed)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &exact_policy)
+            .is_ok()
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url_with_max_bytes(&padded_url, 0),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidRedirectUrl(_)
+        ))
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(&padded_query, 0),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidRedirectUrl(_)
+        ))
+    ));
+    let relay_overflow = "r".repeat(padded_xml.len() - padded_param.len() + 1);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(
+            &format!("{padded_query}&RelayState={relay_overflow}"),
+            padded_xml.len(),
+        ),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidRedirectUrl(_)
+        ))
+    ));
+
+    // Empty `SAMLRequest=`, URL with no `?query`, conflicting `SAMLRequest` + `SAMLResponse`.
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query("SAMLRequest="),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidRedirectUrl(_)
+        ))
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(dest),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::MissingParameter("SAMLRequest")
+        ))
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={encoded_req}&SAMLResponse={encoded_req}"
+        )),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidRedirectUrl(_)
+        ))
+    ));
+
+    // Percent-encoded ASCII whitespace -> `ParseAuthnRequest`; literal control/whitespace -> `RedirectVerification`.
+    for pct in ["%09", "%0A", "%0D", "%0C"] {
+        assert!(
+            matches!(
+                UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest=abc{pct}def=")),
+                Err(Error::ParseAuthnRequest(_))
+            ),
+            "expected ParseAuthnRequest for {pct}"
+        );
+    }
+    for lit in ['\x0c', '\t', '\n', '\r'] {
+        assert!(
+            matches!(
+                UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest=abc{lit}def=")),
+                Err(Error::RedirectVerification(_))
+            ),
+            "expected RedirectVerification for {lit:?}"
+        );
+    }
+
+    // Wrong signing key and disallowed algorithm on redirect.
+    let p256_signer = PrivateKey::generate(KeySpec::EcP256).unwrap();
+    let p256_other = PrivateKey::generate(KeySpec::EcP256).unwrap();
+    let p256_other_cert =
+        Certificate::self_signed_at(&p256_other, &self_signed_params("other"), now).unwrap();
+    let signed_p256 =
+        samael_crypto::sign_url(&format!("{dest}?SAMLRequest={encoded_req}"), &p256_signer)
+            .unwrap();
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&signed_p256)
+            .unwrap()
+            .verify_with_cert(&p256_other_cert, &policy),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidSignature
+        ))
+    ));
+    let no_algs_policy = SignaturePolicy::default().with_signature_algorithms(Vec::new());
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&signed)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &no_algs_policy),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidSignatureAlgorithm(_)
+        ))
+    ));
+
+    // Invalid UTF-8 in inflated DEFLATE rejected.
+    let invalid_utf8_param = encode_redirect_param(&[0xff, 0xfe]);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest={invalid_utf8_param}")),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+
+    // Namespace contrast: `from_xml`/`from_post` accept un-namespaced root (rejected on verify),
+    // while `from_redirect_*` rejects it immediately, rejects `xmlns=""` and wrong `xmlns:saml2p`,
+    // accepts default `xmlns="{SAML_PROTOCOL_NS}"`, and accepts relative URI `/sso?SAMLRequest=...`.
+    let no_ns_xml = format!(r#"<AuthnRequest ID="_r1" Version="2.0" IssueInstant="{now}"/>"#);
+    assert!(
+        UnverifiedAuthnRequest::from_xml(&no_ns_xml)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &policy)
+            .is_err()
+    );
+    let no_ns_b64 = samael_core::cert_encoding::encode_base64_compact(no_ns_xml.as_bytes());
+    assert!(
+        UnverifiedAuthnRequest::from_post(&no_ns_b64)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &policy)
+            .is_err()
+    );
+    let no_ns_param = encode_redirect_param(no_ns_xml.as_bytes());
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest={no_ns_param}")),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&format!("{dest}?SAMLRequest={no_ns_param}")),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+    let empty_ns_xml =
+        format!(r#"<AuthnRequest xmlns="" ID="_r1" Version="2.0" IssueInstant="{now}"/>"#);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={}",
+            encode_redirect_param(empty_ns_xml.as_bytes())
+        )),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+    let wrong_ns_xml = format!(
+        r#"<saml2p:AuthnRequest xmlns:saml2p="urn:example:wrong" ID="_r1" Version="2.0" IssueInstant="{now}"/>"#
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!(
+            "SAMLRequest={}",
+            encode_redirect_param(wrong_ns_xml.as_bytes())
+        )),
+        Err(Error::ParseAuthnRequest(_))
+    ));
+    let default_ns_xml = format!(
+        r#"<AuthnRequest xmlns="{SAML_PROTOCOL_NS}" ID="_r1" Version="2.0" IssueInstant="{now}"/>"#
+    );
+    let default_ns_param = encode_redirect_param(default_ns_xml.as_bytes());
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest={default_ns_param}"))
+            .is_ok()
+    );
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_url(&format!("/sso?SAMLRequest={default_ns_param}"))
+            .is_ok()
+    );
+
+    // Expired cert at index 0 + active cert at index 1 with validity enforcement preserves index 1.
+    let expired_start: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+    let expired_cert = Certificate::self_signed_at(
+        &ec_key,
+        &CertificateParams::new("expired-sp", "expired-sp", 30),
+        expired_start,
+    )
+    .unwrap();
+    let active_start: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let active_cert = Certificate::self_signed_at(
+        &ec_key,
+        &CertificateParams::new("active-sp", "active-sp", 365),
+        active_start,
+    )
+    .unwrap();
+    let sp_enforced = sp_metadata_with_certs(&[&expired_cert, &active_cert])
+        .with_enforce_certificate_validity(true);
+    let verified_idx = UnverifiedAuthnRequest::from_redirect_url(&signed)
+        .unwrap()
+        .verify_with_sp_at(&sp_enforced, &policy, now)
+        .unwrap();
+    assert_eq!(verified_idx.signing_cert_index(), Some(1));
+    assert_eq!(verified_idx.signing_cert(), &active_cert);
+}
+
+#[cfg(feature = "sp")]
+#[test]
+fn test_sp_signed_redirect_into_idp_typestate() {
+    use crate::service_provider::AuthnRequestBindingExt as _;
+
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let sp_key = PrivateKey::from_pem(EC_KEY_PEM).unwrap();
+    let sp_cert = Certificate::from_der(EC_CERT_DER).unwrap();
+    let sp_meta = sp_metadata_with_certs(&[&sp_cert]);
+    let dest = "https://idp.example.com/sso";
+
+    let req = AuthnRequest {
+        id: "_sp_req_1".to_owned(),
+        version: "2.0".to_owned(),
+        issue_instant: now,
+        destination: Some(dest.to_owned()),
+        assertion_consumer_service_url: Some("https://sp.example.com/acs".to_owned()),
+        protocol_binding: Some(HTTP_POST_BINDING.to_owned()),
+        issuer: Some(samael_schema::Issuer {
+            value: Some("https://sp.example.com".to_owned()),
+            ..samael_schema::Issuer::default()
+        }),
+        ..AuthnRequest::default()
+    };
+    let signed_url = req.signed_redirect("a/b?c=1", &sp_key).unwrap();
+    let validated = UnverifiedAuthnRequest::from_redirect_url(&signed_url)
+        .unwrap()
+        .verify_with_sp_at(&sp_meta, &SignaturePolicy::default(), now)
+        .unwrap()
+        .validate_at(
+            &sp_meta,
+            dest,
+            samael_core::timing::TimingPolicy::default(),
+            now,
+        )
+        .unwrap();
+    assert_eq!(validated.id, "_sp_req_1");
+    assert_eq!(validated.raw_relay_state(), Some("a%2Fb%3Fc%3D1"));
+    assert!(validated.is_redirect());
+
+    let dest_double_q = "https://idp.example.com/sso??foo=1";
+    let req_dq = AuthnRequest {
+        destination: Some(dest_double_q.to_owned()),
+        ..req
+    };
+    let signed_dq_url = req_dq.signed_redirect("r", &sp_key).unwrap();
+    let validated_dq = UnverifiedAuthnRequest::from_redirect_url(&signed_dq_url)
+        .unwrap()
+        .verify_with_sp_at(&sp_meta, &SignaturePolicy::default(), now)
+        .unwrap()
+        .validate_at(
+            &sp_meta,
+            dest_double_q,
+            samael_core::timing::TimingPolicy::default(),
+            now,
+        )
+        .unwrap();
+    assert_eq!(validated_dq.id, "_sp_req_1");
+    assert_eq!(validated_dq.raw_relay_state(), Some("r"));
+    assert!(validated_dq.is_redirect());
+}

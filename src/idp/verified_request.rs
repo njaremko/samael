@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::io::Write;
-use std::ops::Deref;
+use std::io::{Read, Write};
+use std::ops::{Deref, Range};
 
+use flate2::bufread::DeflateDecoder;
 use jiff::Timestamp;
 use samael_core::cert_encoding::{Base64DecodeError, decode_base64_xml_bounded};
 use samael_core::ns::{
@@ -9,11 +10,14 @@ use samael_core::ns::{
 };
 use samael_core::timing::{IssueInstantStatus, TimingPolicy};
 use samael_core::traits::{
-    ParseError, ToXml, XmlWriteError, XmlWriter, deserialize_xml_bounded, non_empty_trimmed,
+    ParseError, ToXml, XmlWriteError, XmlWriter, deserialize_xml_bounded,
+    deserialize_xml_bounded_strict_root, is_valid_ncname, non_empty_trimmed,
 };
+use samael_core::url::percent_decode_form_strict;
 use samael_crypto::{
-    Certificate, CryptoError, SignaturePolicy, VerifiedXml, verify_and_extract_self_signed,
-    verify_and_extract_signed,
+    Certificate, CryptoError, RedirectRequestParts, SignaturePolicy, UrlVerifierError, VerifiedXml,
+    extract_redirect_request_query, extract_redirect_request_url, verify_and_extract_self_signed,
+    verify_and_extract_signed, verify_redirect_request_parts,
 };
 use samael_schema::AuthnRequest;
 
@@ -25,7 +29,24 @@ use super::sp_metadata::SpMetadata;
 /// against untrusted `KeyInfo` payloads.
 const MAX_SELF_SIGNED_CERTIFICATES: usize = DEFAULT_MAX_SIGNATURES;
 
-/// A parsed `AuthnRequest` whose XML digital signature has NOT yet been verified.
+#[derive(Clone, Debug)]
+enum RequestSource<'a> {
+    Xml(Cow<'a, str>),
+    RedirectQuery {
+        raw_query: Cow<'a, str>,
+        input_len: usize,
+        payload_range: Range<usize>,
+        relay_state_range: Option<Range<usize>>,
+        sig_alg_range: Option<Range<usize>>,
+        signature_range: Option<Range<usize>>,
+        xml_len: usize,
+        xml_nodes: u32,
+        xml_depth: usize,
+    },
+}
+
+/// A parsed `AuthnRequest` whose digital signature (enveloped XML or HTTP-Redirect query)
+/// has NOT yet been verified.
 ///
 /// The parsed struct is only intended for routing (for example, looking up SP
 /// metadata by `Issuer` to obtain trusted verification certificates). Never make
@@ -33,7 +54,7 @@ const MAX_SELF_SIGNED_CERTIFICATES: usize = DEFAULT_MAX_SIGNATURES;
 #[derive(Clone, Debug)]
 pub struct UnverifiedAuthnRequest<'a> {
     request: AuthnRequest,
-    xml: Cow<'a, str>,
+    source: RequestSource<'a>,
 }
 
 /// An `AuthnRequest` whose signature verified against a certificate carried inside
@@ -43,28 +64,33 @@ pub struct UnverifiedAuthnRequest<'a> {
 /// intentionally distinct from [`VerifiedAuthnRequest`]. Callers must independently
 /// establish trust in [`Self::signing_cert`] via [`Self::trust_with`] before acting on
 /// [`Self::request`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SelfSignedAuthnRequest {
     request: AuthnRequest,
     signing_cert: Certificate,
 }
 
-/// A cryptographically verified `AuthnRequest` deserialized strictly from the
-/// verified pre-digest XML bytes of a root-signed document.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A cryptographically verified `AuthnRequest`, deserialized strictly from either the
+/// verified pre-digest XML bytes of a root-signed document or an HTTP-Redirect query whose
+/// detached signature verified.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VerifiedAuthnRequest {
     request: AuthnRequest,
     signing_cert: Certificate,
     signing_cert_index: Option<usize>,
+    raw_relay_state: Option<String>,
+    is_redirect: bool,
 }
 
 /// A cryptographically verified `AuthnRequest` that has also passed SAML 2.0
 /// semantic validation against trusted SP metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ValidatedAuthnRequest {
     request: AuthnRequest,
     signing_cert: Certificate,
     signing_cert_index: Option<usize>,
+    raw_relay_state: Option<String>,
+    is_redirect: bool,
     sp_entity_id: String,
     acs_url: String,
     acs_binding: String,
@@ -100,10 +126,134 @@ fn verify_authn_request_xml(
     Ok((request, verified.matched_cert_index()))
 }
 
+fn decode_saml_request_b64(b64: &str, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    decode_base64_xml_bounded(b64, max_bytes).map_err(|err| match err {
+        Base64DecodeError::TooLarge { actual, max } => {
+            Error::ParseAuthnRequest(ParseError::InputTooLarge { actual, max })
+        }
+        other => {
+            Error::ParseAuthnRequest(ParseError::InvalidValue(format!("SAMLRequest: {other}")))
+        }
+    })
+}
+
+fn utf8_saml_request(bytes: Vec<u8>) -> Result<String, Error> {
+    String::from_utf8(bytes).map_err(|err| {
+        Error::ParseAuthnRequest(ParseError::InvalidValue(format!(
+            "invalid UTF-8 in SAMLRequest: {err}"
+        )))
+    })
+}
+
+fn subslice_range(parent: &str, child: &str) -> Range<usize> {
+    let parent_start = parent.as_ptr() as usize;
+    let child_start = child.as_ptr() as usize;
+    debug_assert!(child_start >= parent_start);
+    let start = child_start - parent_start;
+    let end = start + child.len();
+    debug_assert!(end <= parent.len());
+    start..end
+}
+
+fn map_redirect_verifier_error(err: UrlVerifierError) -> Error {
+    match err {
+        UrlVerifierError::Crypto(CryptoError::EmptyCertificates) => Error::NoCertificate,
+        other => Error::RedirectVerification(other),
+    }
+}
+
+fn verify_authn_request_source(
+    source: RequestSource<'_>,
+    parsed: AuthnRequest,
+    certs: &[Certificate],
+    policy: &SignaturePolicy,
+) -> Result<(AuthnRequest, usize, Option<String>, bool), Error> {
+    match source {
+        RequestSource::Xml(xml) => {
+            let (request, idx) = verify_authn_request_xml(&xml, certs, policy)?;
+            Ok((request, idx, None, false))
+        }
+        RequestSource::RedirectQuery {
+            raw_query,
+            input_len,
+            payload_range,
+            relay_state_range,
+            sig_alg_range,
+            signature_range,
+            xml_len,
+            xml_nodes,
+            xml_depth,
+        } => {
+            if xml_len > policy.max_xml_bytes {
+                return Err(Error::Crypto(CryptoError::InputTooLarge {
+                    actual: xml_len,
+                    max: policy.max_xml_bytes,
+                }));
+            }
+            if certs.is_empty() {
+                return Err(Error::NoCertificate);
+            }
+            if xml_nodes > policy.max_xml_nodes {
+                return Err(Error::Crypto(CryptoError::TooManyXmlNodes {
+                    max: policy.max_xml_nodes,
+                }));
+            }
+            if xml_depth > policy.max_xml_depth {
+                return Err(Error::Crypto(CryptoError::XmlDepthExceeded {
+                    max: policy.max_xml_depth,
+                }));
+            }
+            let (sa_range, sig_range) = match (sig_alg_range, signature_range) {
+                (None, None) => return Err(Error::NoSignature),
+                (Some(_), None) => {
+                    return Err(Error::RedirectVerification(
+                        UrlVerifierError::MissingParameter("Signature"),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(Error::RedirectVerification(
+                        UrlVerifierError::MissingParameter("SigAlg"),
+                    ));
+                }
+                (Some(sa), Some(sig)) => (sa, sig),
+            };
+            if !is_valid_ncname(&parsed.id) {
+                return Err(Error::Crypto(CryptoError::InvalidIdAttribute {
+                    id: parsed.id,
+                }));
+            }
+            let raw_payload = &raw_query[payload_range];
+            let raw_relay_state = relay_state_range.map(|r| &raw_query[r]);
+            let raw_sig_alg = &raw_query[sa_range];
+            let raw_signature = &raw_query[sig_range];
+            let matched_idx = verify_redirect_request_parts(
+                input_len,
+                raw_payload,
+                raw_relay_state,
+                raw_sig_alg,
+                raw_signature,
+                certs,
+                policy,
+            )
+            .map_err(map_redirect_verifier_error)?;
+            Ok((
+                parsed,
+                matched_idx,
+                raw_relay_state.map(str::to_owned),
+                true,
+            ))
+        }
+    }
+}
+
 impl UnverifiedAuthnRequest<'static> {
     /// Decodes a Base64-encoded HTTP-POST `SAMLRequest` (allowing XML 1.0 / MIME
     /// whitespace) bounded by [`DEFAULT_MAX_XML_BYTES`] and parses it as an unverified
     /// `AuthnRequest`.
+    ///
+    /// A wrong bound root namespace is rejected during parsing, whereas an un-namespaced
+    /// `<AuthnRequest>` is accepted during unverified parsing and rejected during `verify_*`
+    /// (unlike `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`] immediately).
     ///
     /// The returned value owns the decoded XML and does not borrow `saml_request_b64`.
     pub fn from_post(saml_request_b64: &str) -> Result<Self, Error> {
@@ -115,65 +265,215 @@ impl UnverifiedAuthnRequest<'static> {
     /// raw whitespace) with [`Error::ParseAuthnRequest`], and parses it as an unverified
     /// `AuthnRequest`.
     ///
+    /// A wrong bound root namespace is rejected during parsing, whereas an un-namespaced
+    /// `<AuthnRequest>` is accepted during unverified parsing and rejected during `verify_*`
+    /// (unlike `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`] immediately).
+    ///
     /// The returned value owns the decoded XML and does not borrow `saml_request_b64`.
     pub fn from_post_with_max_bytes(
         saml_request_b64: &str,
         max_bytes: usize,
     ) -> Result<Self, Error> {
-        let bytes =
-            decode_base64_xml_bounded(saml_request_b64, max_bytes).map_err(|err| match err {
-                Base64DecodeError::TooLarge { actual, max } => {
-                    Error::ParseAuthnRequest(ParseError::InputTooLarge { actual, max })
-                }
-                other => Error::ParseAuthnRequest(ParseError::InvalidValue(format!(
-                    "SAMLRequest: {other}"
-                ))),
-            })?;
-        let xml = String::from_utf8(bytes).map_err(|err| {
-            Error::ParseAuthnRequest(ParseError::InvalidValue(format!(
-                "invalid UTF-8 in SAMLRequest: {err}"
-            )))
-        })?;
+        let bytes = decode_saml_request_b64(saml_request_b64, max_bytes)?;
+        let xml = utf8_saml_request(bytes)?;
         Self::from_xml_cow(Cow::Owned(xml), max_bytes)
     }
 }
 
 impl<'a> UnverifiedAuthnRequest<'a> {
     fn from_xml_cow(xml: Cow<'a, str>, max_bytes: usize) -> Result<Self, Error> {
-        let request: AuthnRequest =
-            deserialize_xml_bounded(&xml, max_bytes).map_err(Error::ParseAuthnRequest)?;
-        Ok(Self { request, xml })
+        let request = AuthnRequest::from_xml_with_max_bytes(&xml, max_bytes)
+            .map_err(Error::ParseAuthnRequest)?;
+        Ok(Self {
+            request,
+            source: RequestSource::Xml(xml),
+        })
+    }
+
+    fn from_redirect_parts(
+        parts: RedirectRequestParts<'a>,
+        input_len: usize,
+        max_bytes: usize,
+    ) -> Result<Self, Error> {
+        let decoded_b64 = percent_decode_form_strict(parts.payload)
+            .map_err(|err| Error::RedirectVerification(UrlVerifierError::InvalidUrl(err)))?;
+        if decoded_b64.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(Error::ParseAuthnRequest(ParseError::InvalidValue(
+                "SAMLRequest: unexpected whitespace or unencoded '+' in Base64 payload".to_owned(),
+            )));
+        }
+        let compressed = decode_saml_request_b64(&decoded_b64, max_bytes)?;
+        let read_limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut inflated = Vec::with_capacity(compressed.len().saturating_mul(2).min(max_bytes));
+        let mut decoder = DeflateDecoder::new(compressed.as_slice());
+        decoder
+            .by_ref()
+            .take(read_limit)
+            .read_to_end(&mut inflated)
+            .map_err(|err| {
+                Error::ParseAuthnRequest(ParseError::InvalidValue(format!(
+                    "failed to decompress SAMLRequest: {err}"
+                )))
+            })?;
+        if inflated.len() > max_bytes {
+            return Err(Error::ParseAuthnRequest(ParseError::InputTooLarge {
+                actual: inflated.len(),
+                max: max_bytes,
+            }));
+        }
+        if !decoder.into_inner().is_empty() {
+            return Err(Error::ParseAuthnRequest(ParseError::InvalidValue(
+                "SAMLRequest contains trailing data after DEFLATE stream".to_owned(),
+            )));
+        }
+        let xml = utf8_saml_request(inflated)?;
+        let xml_len = xml.len();
+        let (request, xml_nodes, xml_depth) = deserialize_xml_bounded_strict_root::<AuthnRequest>(
+            &xml,
+            max_bytes,
+            &["AuthnRequest"],
+            SAML_PROTOCOL_NS,
+        )
+        .map_err(Error::ParseAuthnRequest)?;
+        if request.signature.is_some() {
+            return Err(Error::ParseAuthnRequest(ParseError::InvalidValue(
+                "HTTP-Redirect AuthnRequest must not contain an embedded Signature element"
+                    .to_owned(),
+            )));
+        }
+        let raw_query = parts.raw_query;
+        Ok(Self {
+            request,
+            source: RequestSource::RedirectQuery {
+                raw_query: Cow::Borrowed(raw_query),
+                input_len,
+                payload_range: subslice_range(raw_query, parts.payload),
+                relay_state_range: parts.relay_state.map(|rs| subslice_range(raw_query, rs)),
+                sig_alg_range: parts.sig_alg.map(|sa| subslice_range(raw_query, sa)),
+                signature_range: parts.signature.map(|sig| subslice_range(raw_query, sig)),
+                xml_len,
+                xml_nodes,
+                xml_depth,
+            },
+        })
+    }
+
+    /// Parses an HTTP-Redirect `AuthnRequest` from a full URL or URI reference (for example,
+    /// `https://idp.example.com/sso?SAMLRequest=...&SigAlg=...&Signature=...`, ignoring any
+    /// trailing `#fragment`), bounding both the query payload and raw-DEFLATE decompression by
+    /// [`DEFAULT_MAX_XML_BYTES`].
+    ///
+    /// Applies the same strict query validation as [`samael_crypto::UrlVerifier`] (rejecting
+    /// control/whitespace characters, `;`, duplicate or conflicting `SAMLRequest`/`SAMLResponse`
+    /// parameters, and percent-encoded or non-canonical-case reserved SAML parameter names),
+    /// rejects raw `+` or whitespace inside `SAMLRequest`, rejects trailing bytes after the
+    /// DEFLATE stream, requires the inflated root element to be explicitly bound to
+    /// [`SAML_PROTOCOL_NS`], rejects unbound namespace prefixes on elements and attributes, and
+    /// rejects embedded `<ds:Signature>` elements per SAML 2.0 Bindings §3.4.4.1.
+    ///
+    /// `SigAlg` and `Signature` are not required or verified here; call [`Self::verify_with_sp`]
+    /// (or [`Self::verify_with_cert`] / [`Self::verify_with_certs`]) to verify the query
+    /// signature. Verification also enforces `policy.max_xml_bytes`, `policy.max_xml_nodes`, and
+    /// `policy.max_xml_depth`, and validates `ID` as an XML `NCName`.
+    pub fn from_redirect_url(url: &'a str) -> Result<Self, Error> {
+        Self::from_redirect_url_with_max_bytes(url, DEFAULT_MAX_XML_BYTES)
+    }
+
+    /// Like [`Self::from_redirect_url`], enforcing `max_bytes` on the combined raw
+    /// `SAMLRequest` + `RelayState` length and on the inflated UTF-8 XML size (returning
+    /// [`Error::ParseAuthnRequest`] with [`ParseError::InputTooLarge`] if decompression exceeds
+    /// `max_bytes`). Rejects trailing bytes after the DEFLATE stream and unbound namespace
+    /// prefixes on elements and attributes; XML nesting depth and element count are additionally
+    /// bounded by `DEFAULT_MAX_XML_DEPTH` and `DEFAULT_MAX_XML_NODES` here, and `verify_with_*`
+    /// also enforces `policy.max_xml_bytes`, `policy.max_xml_nodes`, and `policy.max_xml_depth`
+    /// (and validates `ID` as an XML `NCName`).
+    pub fn from_redirect_url_with_max_bytes(url: &'a str, max_bytes: usize) -> Result<Self, Error> {
+        let parts = extract_redirect_request_url(url, max_bytes)?;
+        Self::from_redirect_parts(parts, url.len(), max_bytes)
+    }
+
+    /// Parses an HTTP-Redirect `AuthnRequest` from a raw percent-encoded query string (without a
+    /// leading `?` or any `#fragment`), bounding both the query payload and raw-DEFLATE
+    /// decompression by [`DEFAULT_MAX_XML_BYTES`].
+    ///
+    /// See [`Self::from_redirect_url`] for validation details.
+    pub fn from_redirect_query(raw_query: &'a str) -> Result<Self, Error> {
+        Self::from_redirect_query_with_max_bytes(raw_query, DEFAULT_MAX_XML_BYTES)
+    }
+
+    /// Like [`Self::from_redirect_query`], enforcing `max_bytes` on the combined raw
+    /// `SAMLRequest` + `RelayState` length and on the inflated UTF-8 XML size.
+    pub fn from_redirect_query_with_max_bytes(
+        raw_query: &'a str,
+        max_bytes: usize,
+    ) -> Result<Self, Error> {
+        let parts = extract_redirect_request_query(raw_query, max_bytes)?;
+        Self::from_redirect_parts(parts, raw_query.len(), max_bytes)
     }
 
     /// Parses an unverified `AuthnRequest` XML document bounded by [`DEFAULT_MAX_XML_BYTES`],
-    /// rejecting documents whose root element is not a SAML 2.0 `AuthnRequest`.
+    /// rejecting documents whose root element is not a SAML 2.0 `AuthnRequest`. A wrong bound
+    /// root namespace is rejected during parsing, whereas an un-namespaced `<AuthnRequest>` is
+    /// accepted during unverified parsing and rejected during `verify_*` (unlike
+    /// `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`] immediately).
     ///
-    /// Callers inflating HTTP-Redirect `SAMLRequest` payloads **must** bound raw-DEFLATE
-    /// decompression (for example via `DeflateDecoder::take(DEFAULT_MAX_XML_BYTES as u64 + 1)`)
-    /// before calling this method.
+    /// For HTTP-Redirect `SAMLRequest` inputs, prefer [`Self::from_redirect_url`] or
+    /// [`Self::from_redirect_query`]. Callers inflating HTTP-Redirect `SAMLRequest` payloads
+    /// manually **must** bound raw-DEFLATE decompression (for example via
+    /// `DeflateDecoder::take(DEFAULT_MAX_XML_BYTES as u64 + 1)`) before calling this method.
     pub fn from_xml(xml: &'a str) -> Result<Self, Error> {
         Self::from_xml_with_max_bytes(xml, DEFAULT_MAX_XML_BYTES)
     }
 
     /// Parses an unverified `AuthnRequest` XML document, rejecting inputs larger than
     /// `max_bytes` bytes or documents whose root element is not a SAML 2.0 `AuthnRequest` with
-    /// [`Error::ParseAuthnRequest`].
+    /// [`Error::ParseAuthnRequest`]. A wrong bound root namespace is rejected during parsing,
+    /// whereas an un-namespaced `<AuthnRequest>` is accepted during unverified parsing and
+    /// rejected during `verify_*` (unlike `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`]
+    /// immediately).
     ///
-    /// Callers inflating HTTP-Redirect `SAMLRequest` payloads **must** bound raw-DEFLATE
-    /// decompression (for example via `DeflateDecoder::take(max_bytes as u64 + 1)`) before
-    /// calling this method.
+    /// For HTTP-Redirect `SAMLRequest` inputs, prefer [`Self::from_redirect_url_with_max_bytes`]
+    /// or [`Self::from_redirect_query_with_max_bytes`]. Callers inflating HTTP-Redirect
+    /// `SAMLRequest` payloads manually **must** bound raw-DEFLATE decompression (for example via
+    /// `DeflateDecoder::take(max_bytes as u64 + 1)`) before calling this method.
     pub fn from_xml_with_max_bytes(xml: &'a str, max_bytes: usize) -> Result<Self, Error> {
         Self::from_xml_cow(Cow::Borrowed(xml), max_bytes)
     }
 
     /// Converts this unverified request into an owned value that does not borrow from its
-    /// input XML string, avoiding allocation when the XML is already owned (such as from
+    /// input string, avoiding allocation when already owned (such as from
     /// [`UnverifiedAuthnRequest::from_post`]).
     #[must_use]
     pub fn into_owned(self) -> UnverifiedAuthnRequest<'static> {
+        let source = match self.source {
+            RequestSource::Xml(xml) => RequestSource::Xml(Cow::Owned(xml.into_owned())),
+            RequestSource::RedirectQuery {
+                raw_query,
+                input_len,
+                payload_range,
+                relay_state_range,
+                sig_alg_range,
+                signature_range,
+                xml_len,
+                xml_nodes,
+                xml_depth,
+            } => RequestSource::RedirectQuery {
+                raw_query: Cow::Owned(raw_query.into_owned()),
+                input_len,
+                payload_range,
+                relay_state_range,
+                sig_alg_range,
+                signature_range,
+                xml_len,
+                xml_nodes,
+                xml_depth,
+            },
+        };
         UnverifiedAuthnRequest {
             request: self.request,
-            xml: Cow::Owned(self.xml.into_owned()),
+            source,
         }
     }
 
@@ -187,6 +487,37 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     #[must_use]
     pub fn unverified_issuer(&self) -> Option<&str> {
         non_empty_trimmed(self.request.issuer_value())
+    }
+
+    /// Returns `true` if this request was parsed from an HTTP-Redirect URL or query string.
+    #[must_use]
+    pub const fn is_redirect(&self) -> bool {
+        matches!(self.source, RequestSource::RedirectQuery { .. })
+    }
+
+    /// Returns the raw percent-encoded `RelayState` query parameter if this request was parsed
+    /// from an HTTP-Redirect URL or query string and included `RelayState`, or `None` otherwise.
+    ///
+    /// The returned slice is raw and percent-encoded without validating its escapes (for example,
+    /// `RelayState=%ZZ` yields `Some("%ZZ")`). An empty `RelayState=` parameter yields `Some("")`,
+    /// distinct from `None` when absent, matching
+    /// [`samael_crypto::VerifiedRedirectQuery::relay_state`]. Callers needing a decoded string
+    /// should use [`percent_decode_form_strict`] (also re-exported as
+    /// `crate::crypto::percent_decode_form_strict`).
+    ///
+    /// For signed requests, this value is **not** yet verified; read
+    /// [`VerifiedAuthnRequest::raw_relay_state`] or [`ValidatedAuthnRequest::raw_relay_state`]
+    /// after verification.
+    #[must_use]
+    pub fn unverified_raw_relay_state(&self) -> Option<&str> {
+        match &self.source {
+            RequestSource::Xml(_) => None,
+            RequestSource::RedirectQuery {
+                raw_query,
+                relay_state_range,
+                ..
+            } => relay_state_range.as_ref().map(|r| &raw_query[r.clone()]),
+        }
     }
 
     /// Verifies the request against the active signing certificates of `sp` at the
@@ -209,13 +540,15 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         now: Timestamp,
     ) -> Result<VerifiedAuthnRequest, Error> {
         let active = sp.active_signing_certs_at(now)?;
-        let (request, local_index) =
-            verify_authn_request_xml(&self.xml, active.as_slice(), policy)?;
+        let (request, local_index, raw_relay_state, is_redirect) =
+            verify_authn_request_source(self.source, self.request, active.as_slice(), policy)?;
         let (global_index, signing_cert) = active.cert_with_global_index(local_index);
         Ok(VerifiedAuthnRequest {
             request,
             signing_cert,
             signing_cert_index: Some(global_index),
+            raw_relay_state,
+            is_redirect,
         })
     }
 
@@ -233,9 +566,17 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         self.verify_with_certs(std::slice::from_ref(cert), policy)
     }
 
-    /// Verifies the request against one or more trusted X.509 certificates, requiring a
-    /// root-enveloped signature over a SAML 2.0 `AuthnRequest`, and deserializes the
-    /// returned request strictly from the verified pre-digest XML.
+    /// Verifies the request against one or more trusted X.509 certificates.
+    ///
+    /// For XML / HTTP-POST inputs, requires a root-enveloped signature over a SAML 2.0
+    /// `AuthnRequest` and deserializes the returned request strictly from the verified pre-digest
+    /// XML. For HTTP-Redirect inputs, verifies the detached query signature via
+    /// [`samael_crypto::UrlVerifier`] semantics and enforces `policy.max_xml_bytes`,
+    /// `policy.max_xml_nodes`, and `policy.max_xml_depth` (and validates `ID` as an XML
+    /// `NCName`). Inflated XML exceeding `policy.max_xml_bytes` returns
+    /// [`Error::Crypto`]`(`[`CryptoError::InputTooLarge`]` { .. })` (matching XML/POST), while
+    /// raw `SAMLRequest` + `RelayState` exceeding `policy.max_xml_bytes` returns
+    /// [`Error::RedirectVerification`]`(`[`UrlVerifierError::InvalidRedirectUrl`]`(..))`.
     ///
     /// Unlike [`Self::verify_with_sp`], this method does not associate `certs` with any
     /// [`SpMetadata`]; callers must bind [`VerifiedAuthnRequest::signing_cert`] to
@@ -245,12 +586,15 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         certs: &[Certificate],
         policy: &SignaturePolicy,
     ) -> Result<VerifiedAuthnRequest, Error> {
-        let (request, signing_cert_index) = verify_authn_request_xml(&self.xml, certs, policy)?;
+        let (request, signing_cert_index, raw_relay_state, is_redirect) =
+            verify_authn_request_source(self.source, self.request, certs, policy)?;
         let signing_cert = certs[signing_cert_index].clone();
         Ok(VerifiedAuthnRequest {
             request,
             signing_cert,
             signing_cert_index: Some(signing_cert_index),
+            raw_relay_state,
+            is_redirect,
         })
     }
 
@@ -259,14 +603,19 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     /// returning the matching certificate.
     ///
     /// Returns [`SelfSignedAuthnRequest`] rather than [`VerifiedAuthnRequest`] because
-    /// the certificate is extracted from the untrusted XML itself.
+    /// the certificate is extracted from the untrusted XML itself. Always returns
+    /// [`Error::NoSignature`] for HTTP-Redirect inputs, which carry no embedded XML
+    /// `<ds:Signature>` or `<ds:KeyInfo>`.
     pub fn verify_self_signed(
         self,
         policy: &SignaturePolicy,
     ) -> Result<SelfSignedAuthnRequest, Error> {
+        let RequestSource::Xml(xml) = self.source else {
+            return Err(Error::NoSignature);
+        };
         let (verified, signing_cert) =
-            verify_and_extract_self_signed(&self.xml, MAX_SELF_SIGNED_CERTIFICATES, policy)
-                .map_err(|err| match err {
+            verify_and_extract_self_signed(&xml, MAX_SELF_SIGNED_CERTIFICATES, policy).map_err(
+                |err| match err {
                     CryptoError::MissingSignature => Error::NoSignature,
                     CryptoError::EmptyCertificates => Error::NoCertificate,
                     CryptoError::TooManyCertificates { actual, max } => {
@@ -274,7 +623,8 @@ impl<'a> UnverifiedAuthnRequest<'a> {
                     }
                     CryptoError::InvalidCertificate { .. } => Error::InvalidCertificateEncoding,
                     other => Error::Crypto(other),
-                })?;
+                },
+            )?;
         let request = deserialize_verified_authn_request(&verified, policy)?;
         Ok(SelfSignedAuthnRequest {
             request,
@@ -319,6 +669,8 @@ impl SelfSignedAuthnRequest {
             request: self.request,
             signing_cert: self.signing_cert,
             signing_cert_index: None,
+            raw_relay_state: None,
+            is_redirect: false,
         })
     }
 }
@@ -367,6 +719,27 @@ impl VerifiedAuthnRequest {
         self.signing_cert_index
     }
 
+    /// Returns `true` if this request arrived via the HTTP-Redirect binding.
+    #[must_use]
+    pub const fn is_redirect(&self) -> bool {
+        self.is_redirect
+    }
+
+    /// Returns the verified raw percent-encoded `RelayState` query parameter for HTTP-Redirect
+    /// requests that included `RelayState`, or `None` otherwise (including XML / HTTP-POST
+    /// requests).
+    ///
+    /// The returned slice is raw and percent-encoded without validating its escapes (for example,
+    /// `RelayState=%ZZ` yields `Some("%ZZ")`). An empty `RelayState=` parameter yields `Some("")`,
+    /// distinct from `None` when absent, matching
+    /// [`samael_crypto::VerifiedRedirectQuery::relay_state`]. Callers needing a decoded string
+    /// should use [`percent_decode_form_strict`] (also re-exported as
+    /// `crate::crypto::percent_decode_form_strict`).
+    #[must_use]
+    pub fn raw_relay_state(&self) -> Option<&str> {
+        self.raw_relay_state.as_deref()
+    }
+
     /// Performs SAML 2.0 semantic validation against trusted `sp` metadata at the current
     /// system timestamp.
     ///
@@ -399,6 +772,8 @@ impl VerifiedAuthnRequest {
     ) -> Result<ValidatedAuthnRequest, Error> {
         let signing_cert = self.signing_cert;
         let signing_cert_index = self.signing_cert_index;
+        let raw_relay_state = self.raw_relay_state;
+        let is_redirect = self.is_redirect;
         let req = self.request;
 
         if req.version.trim() != "2.0" {
@@ -439,6 +814,8 @@ impl VerifiedAuthnRequest {
             request: req,
             signing_cert,
             signing_cert_index,
+            raw_relay_state,
+            is_redirect,
             sp_entity_id: sp_entity_id.to_owned(),
             acs_url,
             acs_binding,
@@ -485,6 +862,20 @@ impl ValidatedAuthnRequest {
     #[must_use]
     pub fn signing_cert_index(&self) -> Option<usize> {
         self.signing_cert_index
+    }
+
+    /// Returns `true` if this request arrived via the HTTP-Redirect binding, matching
+    /// [`VerifiedAuthnRequest::is_redirect`].
+    #[must_use]
+    pub const fn is_redirect(&self) -> bool {
+        self.is_redirect
+    }
+
+    /// Returns the verified raw percent-encoded `RelayState` query parameter, matching
+    /// [`VerifiedAuthnRequest::raw_relay_state`].
+    #[must_use]
+    pub fn raw_relay_state(&self) -> Option<&str> {
+        self.raw_relay_state.as_deref()
     }
 
     /// Returns the validated SP `entityID`.
@@ -548,6 +939,8 @@ mod test {
             request,
             signing_cert,
             signing_cert_index: Some(0),
+            raw_relay_state: None,
+            is_redirect: false,
         }
     }
 

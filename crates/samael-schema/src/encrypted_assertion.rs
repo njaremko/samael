@@ -11,10 +11,10 @@ use samael_core::ns::{
 };
 use samael_core::signature::DigestMethod;
 use samael_core::traits::{
-    AttrScratch, ParseError, ToXml, XmlWriteError, XmlWriter, XmlnsKey, find_subslice,
-    is_doctype_read_error, is_invalid_xml_comment, is_xml_whitespace, prepare_xml_str,
-    push_opt_attr, validate_xml_general_ref, validate_xml_pi, visit_valid_start_tag_attrs,
-    write_all, write_opt, write_text_element, write_text_elements,
+    AttrScratch, ParseError, ToXml, XmlWriteError, XmlWriter, find_subslice, is_doctype_read_error,
+    is_invalid_xml_comment, is_xml_whitespace, prepare_xml_str, push_opt_attr,
+    validate_xml_general_ref, validate_xml_pi, visit_valid_start_tag_attrs, write_all, write_opt,
+    write_text_element, write_text_elements,
 };
 use serde::Deserialize;
 
@@ -48,13 +48,6 @@ fn split_qname(name: &[u8]) -> (Option<&[u8]>, &[u8]) {
     match name.iter().position(|&b| b == b':') {
         Some(idx) => (Some(&name[..idx]), &name[idx + 1..]),
         None => (None, name),
-    }
-}
-
-fn xmlns_key_bytes(key: XmlnsKey<'_>) -> &[u8] {
-    match key {
-        XmlnsKey::Default => b"",
-        XmlnsKey::Prefix(prefix) => prefix,
     }
 }
 
@@ -151,16 +144,16 @@ pub fn inspect_single_assertion_root_with_limits(
                     &tag,
                     in_scope_xmlns,
                     &mut scratch,
-                    |xmlns_key, uri| {
+                    |xmlns_prefix, uri| {
+                        let key = xmlns_prefix.unwrap_or("").as_bytes();
                         if is_assertion_local {
-                            let key = xmlns_key_bytes(xmlns_key);
                             if key == prefix_key && uri == SAML_ASSERTION_NS {
                                 is_saml_assertion = true;
                             }
                             if !is_empty && uri == XML_DSIG_NS {
                                 dsig_prefixes.insert(key.to_vec());
                             }
-                        } else if check_sig && xmlns_key_bytes(xmlns_key) == prefix_key {
+                        } else if check_sig && key == prefix_key {
                             own_sig_binding = Some(uri == XML_DSIG_NS);
                         }
                         Ok(())

@@ -81,6 +81,12 @@ pub enum ParseError {
 /// Opaque streaming XML writer wrapping the crate's internal serializer.
 pub struct XmlWriter<W>(Writer<W>);
 
+impl<W> fmt::Debug for XmlWriter<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XmlWriter").finish_non_exhaustive()
+    }
+}
+
 impl<W> XmlWriter<W> {
     /// Creates a new XML writer targeting `inner`.
     #[must_use]
@@ -114,6 +120,7 @@ pub trait ToXml {
 
     /// Returns an initial buffer-capacity hint in bytes for serialized XML (excluding any
     /// XML declaration).
+    #[must_use]
     fn xml_size_hint(&self) -> usize {
         256
     }
@@ -146,7 +153,7 @@ pub trait ToXml {
     }
 
     /// Serializes this value into `writer` (without an XML declaration).
-    fn to_writer(&self, writer: impl Write) -> Result<(), XmlWriteError> {
+    fn to_writer<W: Write>(&self, writer: W) -> Result<(), XmlWriteError> {
         let mut xml_writer = XmlWriter::new(writer);
         self.write_xml(&mut xml_writer)
     }
@@ -865,14 +872,15 @@ impl AttrScratch {
 /// Validates start/empty tag attributes in a single pass (QNames, whitespace separation,
 /// literal uniqueness via `scratch`, attribute/namespace bounds, reserved `xmlns` rules,
 /// literal `<` rejection, and entity/character references), invoking `on_xmlns` for each
-/// `xmlns`/`xmlns:*` declaration (with its normalized URI) and `on_attr` for each remaining
-/// attribute. Returns `((elem_prefix, elem_local), own_xmlns)`.
+/// `xmlns`/`xmlns:*` declaration (passing `None` for the default `xmlns` declaration or
+/// `Some(prefix)` for `xmlns:prefix`, along with its normalized URI) and `on_attr` for each
+/// remaining attribute. Returns `((elem_prefix, elem_local), own_xmlns)`.
 #[doc(hidden)]
 pub fn visit_valid_start_tag_attrs<'t>(
     tag: &'t BytesStart<'_>,
     in_scope_xmlns: usize,
     scratch: &mut AttrScratch,
-    mut on_xmlns: impl FnMut(XmlnsKey<'t>, &str) -> Result<(), ParseError>,
+    mut on_xmlns: impl FnMut(Option<&'t str>, &str) -> Result<(), ParseError>,
     mut on_attr: impl FnMut(Option<&'t str>, &'t str, Attribute<'t>) -> Result<(), ParseError>,
 ) -> Result<((Option<&'t str>, &'t str), usize), ParseError> {
     scratch.clear();
@@ -922,7 +930,12 @@ pub fn visit_valid_start_tag_attrs<'t>(
             ));
         }
 
-        if let Some(xmlns_key) = parse_xmlns_prefix(key) {
+        let xmlns_prefix = match (prefix, local) {
+            (None, "xmlns") => Some(None),
+            (Some("xmlns"), p) => Some(Some(p)),
+            _ => None,
+        };
+        if let Some(xmlns_prefix) = xmlns_prefix {
             own_xmlns += 1;
             if own_xmlns > MAX_XML_NS_PER_ELEMENT {
                 return Err(ParseError::InvalidValue(format!(
@@ -944,14 +957,14 @@ pub fn visit_valid_start_tag_attrs<'t>(
             let uri = attr
                 .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
-            match (xmlns_key, uri.as_ref()) {
-                (XmlnsKey::Prefix(_), "") => {
+            match (xmlns_prefix, uri.as_ref()) {
+                (Some(_), "") => {
                     return Err(ParseError::InvalidValue(
                         "cannot bind non-empty namespace prefix to empty URI".to_owned(),
                     ));
                 }
-                (XmlnsKey::Prefix(b"xml"), XML_NAMESPACE) => {}
-                (XmlnsKey::Prefix(b"xml"), _) => {
+                (Some("xml"), XML_NAMESPACE) => {}
+                (Some("xml"), _) => {
                     return Err(ParseError::InvalidValue(
                         "the 'xml' prefix may only be bound to the XML namespace".to_owned(),
                     ));
@@ -963,7 +976,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
                 }
                 _ => {}
             }
-            on_xmlns(xmlns_key, &uri)?;
+            on_xmlns(xmlns_prefix, &uri)?;
         } else {
             validate_xml_attr_value_refs(&attr.value)?;
             on_attr(prefix, local, attr)?;
@@ -1381,18 +1394,23 @@ pub fn deserialize_xml_with_root<T: DeserializeOwned>(
     })
 }
 
-/// Like [`deserialize_xml`], rejecting inputs whose UTF-8 byte length exceeds `max_bytes`.
-#[doc(hidden)]
-pub fn deserialize_xml_bounded<T: DeserializeOwned>(
-    xml: &str,
-    max_bytes: usize,
-) -> Result<T, ParseError> {
+fn check_xml_len(xml: &str, max_bytes: usize) -> Result<(), ParseError> {
     if xml.len() > max_bytes {
         return Err(ParseError::InputTooLarge {
             actual: xml.len(),
             max: max_bytes,
         });
     }
+    Ok(())
+}
+
+/// Like [`deserialize_xml`], rejecting inputs whose UTF-8 byte length exceeds `max_bytes`.
+#[doc(hidden)]
+pub fn deserialize_xml_bounded<T: DeserializeOwned>(
+    xml: &str,
+    max_bytes: usize,
+) -> Result<T, ParseError> {
+    check_xml_len(xml, max_bytes)?;
     deserialize_xml(xml)
 }
 
@@ -1405,13 +1423,28 @@ pub fn deserialize_xml_bounded_with_root<T: DeserializeOwned>(
     expected_locals: &[&str],
     expected_ns: &str,
 ) -> Result<T, ParseError> {
-    if xml.len() > max_bytes {
-        return Err(ParseError::InputTooLarge {
-            actual: xml.len(),
-            max: max_bytes,
-        });
-    }
+    check_xml_len(xml, max_bytes)?;
     deserialize_xml_with_root(xml, expected_locals, expected_ns)
+}
+
+/// Like [`deserialize_xml_bounded_with_root`], requiring the root element's namespace to be
+/// explicitly bound to `expected_ns` and rejecting unbound namespace prefixes on any element or
+/// prefixed attribute.
+///
+/// Returns `(value, node_count, max_depth)`, where `node_count` is `elem_count.saturating_add(1)`
+/// (matching `roxmltree`'s synthetic `Root` node) and `max_depth` is the peak element nesting
+/// depth.
+#[doc(hidden)]
+pub fn deserialize_xml_bounded_strict_root<T: DeserializeOwned>(
+    xml: &str,
+    max_bytes: usize,
+    expected_locals: &[&str],
+    expected_ns: &str,
+) -> Result<(T, u32, usize), ParseError> {
+    check_xml_len(xml, max_bytes)?;
+    deserialize_xml_inner(xml, |input| {
+        crate::xml_de::deserialize_xml_str_strict_root(input, expected_locals, expected_ns)
+    })
 }
 
 /// Test helper that panics if `xml` is malformed, has no root element, or contains
@@ -1446,9 +1479,9 @@ pub fn assert_strict_namespaces(xml: &str) {
                     &e,
                     0,
                     &mut scratch,
-                    |xmlns_key, _| {
-                        if let XmlnsKey::Prefix(p) = xmlns_key {
-                            prefixes.push(p.to_vec());
+                    |xmlns_prefix, _| {
+                        if let Some(p) = xmlns_prefix {
+                            prefixes.push(p.as_bytes().to_vec());
                         }
                         Ok(())
                     },
@@ -2955,6 +2988,173 @@ mod tests {
         assert!(matches!(
             r#"<First xmlns="urn:evil"/>"#.parse::<TwoRoot>(),
             Err(ParseError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn deserialize_xml_bounded_strict_root_enforces_ns_prefixes_metrics_and_bounds() {
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        struct Req {
+            #[serde(rename = "@ID")]
+            id: Option<String>,
+        }
+
+        let locals = &["Req"];
+        let limit = 4096;
+
+        // Explicit default and prefixed namespaces (empty and non-empty roots, bound/xml attrs).
+        for ok in [
+            format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}" ID="1"/>"#),
+            format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}" ID="1"></Req>"#),
+            format!(r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}" ID="1"/>"#),
+            format!(r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}" xmlns="urn:other" ID="1"></p:Req>"#),
+            format!(r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}" xml:lang="en" p:a="1" ID="1"/>"#),
+            format!(
+                r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}" xmlns:q="urn:q" p:a="1" q:b="2" ID="1"/>"#
+            ),
+        ] {
+            let (parsed, node_count, max_depth) =
+                deserialize_xml_bounded_strict_root::<Req>(&ok, limit, locals, SAML_PROTOCOL_NS)
+                    .unwrap_or_else(|err| panic!("expected Ok for {ok:?}, got {err}"));
+            assert_eq!(parsed.id.as_deref(), Some("1"));
+            assert_eq!((node_count, max_depth), (2, 1));
+        }
+
+        // Entity-escaped xmlns URI is normalized before matching `expected_ns`.
+        let (escaped, node_count, max_depth) = deserialize_xml_bounded_strict_root::<Req>(
+            r#"<Req xmlns="urn:a&amp;b" ID="e"/>"#,
+            limit,
+            locals,
+            "urn:a&b",
+        )
+        .unwrap();
+        assert_eq!(escaped.id.as_deref(), Some("e"));
+        assert_eq!((node_count, max_depth), (2, 1));
+
+        // Nested children report accurate `node_count` (`elem_count + 1`) and `max_depth`.
+        let nested = format!(
+            r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}" ID="n"><p:A/><p:B><p:C/></p:B><p:D><p:E><p:F/></p:E></p:D></p:Req>"#
+        );
+        let (parsed, node_count, max_depth) =
+            deserialize_xml_bounded_strict_root::<Req>(&nested, limit, locals, SAML_PROTOCOL_NS)
+                .unwrap();
+        assert_eq!(parsed.id.as_deref(), Some("n"));
+        assert_eq!((node_count, max_depth), (8, 4));
+
+        // Empty root vs nested single child and sibling empty elements.
+        let flat_children = format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}"><A/><B></B></Req>"#);
+        let (_, node_count, max_depth) = deserialize_xml_bounded_strict_root::<Req>(
+            &flat_children,
+            limit,
+            locals,
+            SAML_PROTOCOL_NS,
+        )
+        .unwrap();
+        assert_eq!((node_count, max_depth), (4, 2));
+
+        // Reject missing/wrong root namespace (including `xmlns=""` and `xml:`).
+        for bad_ns in [
+            "<Req/>",
+            r#"<Req xmlns:other="urn:other"/>"#,
+            r#"<Req xmlns=""/>"#,
+            r#"<Req xmlns="urn:evil"/>"#,
+            r#"<p:Req xmlns:p="urn:evil"/>"#,
+            "<xml:Req/>",
+        ] {
+            let err =
+                deserialize_xml_bounded_strict_root::<Req>(bad_ns, limit, locals, SAML_PROTOCOL_NS)
+                    .unwrap_err();
+            assert!(
+                matches!(&err, ParseError::InvalidValue(msg) if msg == "unexpected root namespace for `Req`"),
+                "unexpected error for {bad_ns:?}: {err:?}"
+            );
+        }
+
+        // When `expected_ns == ""`, `<Req/>` is rejected while `<Req xmlns=""/>` is accepted.
+        let err =
+            deserialize_xml_bounded_strict_root::<Req>("<Req/>", limit, locals, "").unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidValue(msg) if msg == "unexpected root namespace for `Req`"),
+            "unexpected error for un-namespaced root with empty expected_ns: {err:?}"
+        );
+        let (empty_ns, node_count, max_depth) =
+            deserialize_xml_bounded_strict_root::<Req>(r#"<Req xmlns=""/>"#, limit, locals, "")
+                .unwrap();
+        assert_eq!(empty_ns, Req::default());
+        assert_eq!((node_count, max_depth), (2, 1));
+
+        // Reject wrong root local name even with the expected namespace.
+        let wrong_local = format!(r#"<Other xmlns="{SAML_PROTOCOL_NS}"/>"#);
+        let err = deserialize_xml_bounded_strict_root::<Req>(
+            &wrong_local,
+            limit,
+            locals,
+            SAML_PROTOCOL_NS,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidValue(msg) if msg == "unexpected root element `Other`"),
+            "unexpected error for wrong local name: {err:?}"
+        );
+
+        // Reject unbound element prefixes on root and descendants.
+        for bad_elem_prefix in [
+            "<p:Req/>".to_owned(),
+            format!(r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}"><bogus:Child/></p:Req>"#),
+            format!(
+                r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}"><p:A><bogus:B></bogus:B></p:A></p:Req>"#
+            ),
+        ] {
+            let err = deserialize_xml_bounded_strict_root::<Req>(
+                &bad_elem_prefix,
+                limit,
+                locals,
+                SAML_PROTOCOL_NS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, ParseError::InvalidValue(msg) if msg.contains("unbound namespace prefix")),
+                "unexpected error for {bad_elem_prefix:?}: {err:?}"
+            );
+        }
+
+        // Reject unbound attribute prefixes on root (1st and 2nd) and descendants.
+        for bad_attr_prefix in [
+            format!(r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}" bogus:a="1"/>"#),
+            format!(r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}" p:a="1" bogus:b="2"/>"#),
+            format!(r#"<p:Req xmlns:p="{SAML_PROTOCOL_NS}"><p:Child bogus:a="1"/></p:Req>"#),
+        ] {
+            let err = deserialize_xml_bounded_strict_root::<Req>(
+                &bad_attr_prefix,
+                limit,
+                locals,
+                SAML_PROTOCOL_NS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, ParseError::InvalidValue(msg) if msg.contains("unbound attribute namespace prefix")),
+                "unexpected error for {bad_attr_prefix:?}: {err:?}"
+            );
+        }
+
+        // `max_bytes` is enforced before root/namespace/prefix validation (`len`, `len - 1`, `0`).
+        let bad = "<Other/>";
+        assert!(matches!(
+            deserialize_xml_bounded_strict_root::<Req>(bad, 0, locals, SAML_PROTOCOL_NS),
+            Err(ParseError::InputTooLarge { actual: 8, max: 0 })
+        ));
+        assert!(matches!(
+            deserialize_xml_bounded_strict_root::<Req>(
+                bad,
+                bad.len() - 1,
+                locals,
+                SAML_PROTOCOL_NS
+            ),
+            Err(ParseError::InputTooLarge { actual: 8, max: 7 })
+        ));
+        assert!(matches!(
+            deserialize_xml_bounded_strict_root::<Req>(bad, bad.len(), locals, SAML_PROTOCOL_NS),
+            Err(ParseError::InvalidValue(msg)) if msg == "unexpected root element `Other`"
         ));
     }
 

@@ -46,6 +46,11 @@ pub use crate::ids::{
 pub use crate::keys::{KeyAlgorithm, KeySpec, PrivateKey, PublicKey};
 pub use crate::rng::{EntropyError, EntropySource, SystemRng};
 pub use crate::secrets::{SecretBytes, SecretString};
+#[doc(hidden)]
+pub use crate::url_verification::{
+    RedirectRequestParts, extract_redirect_request_query, extract_redirect_request_url,
+    verify_redirect_request_parts,
+};
 pub use crate::url_verification::{
     UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with, sign_url_with_rng,
 };
@@ -92,8 +97,9 @@ pub struct SignaturePolicy {
     /// caps actual attributes at `(max_xml_nodes * 8).min(65_536)` and skips `roxmltree` for
     /// structurally balanced unsigned inputs that contain no `Signature` element (or
     /// `EncryptedAssertion` where permitted; `MissingSignature` may therefore preempt
-    /// `InvalidXml` on lexically malformed unsigned XML without an `ID`/`xml:id`), but memory
-    /// budgets must still account for `~14.4×` on inputs that enter `roxmltree`.
+    /// `InvalidXml` or `TooManyXmlNodes` (for non-element nodes such as text, comments, or
+    /// processing instructions) on lexically malformed unsigned XML without an `ID`/`xml:id`),
+    /// but memory budgets must still account for `~14.4×` on inputs that enter `roxmltree`.
     pub max_xml_bytes: usize,
     /// Maximum number of XML nodes parsed from a single document.
     pub max_xml_nodes: u32,
