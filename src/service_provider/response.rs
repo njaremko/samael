@@ -1,255 +1,476 @@
-use super::{Error, ServiceProvider, NAMEID_FORMAT_ENTITY};
-use crate::crypto::{
-    self, is_unauthenticated_cbc_method, CertificateDer, Crypto, CryptoError, CryptoProvider,
-    VerifiedXml, SAML_ASSERTION_NS, SAML_PROTOCOL_NS,
-};
-use crate::schema::encrypted_assertion::inspect_single_assertion_root;
-use crate::schema::{Assertion, EncryptedAssertion, Issuer, Response};
-use crate::traits::{
-    deserialize_xml, element_is, format_timestamp_secs, non_empty_trimmed, saml_root_element,
-    SamlRootElement,
-};
+//! SAML 2.0 `Response` decoding, signature verification, decryption, and validation.
+
 use jiff::{SignedDuration, Timestamp};
-use quick_xml::{de::DeError, events::Event as XmlEvent, NsReader};
+use samael_core::algorithms::ContentEncryptionAlgorithm;
+use samael_core::attribute::Attribute;
+use samael_core::cert_encoding::{Base64DecodeError, decode_base64_xml_bounded};
+use samael_core::ns::{
+    NAMEID_FORMAT_ENTITY, SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS,
+    SUBJECT_CONFIRMATION_METHOD_BEARER,
+};
+use samael_core::timing::IssueInstantStatus;
+use samael_core::traits::{
+    ParseError, deserialize_xml_bounded, is_valid_ncname, non_empty_trimmed,
+};
+use samael_crypto::{
+    Certificate, CryptoError, SecretString, VerifiedXml, VerifyResponseOutcome,
+    verify_and_extract_signed, verify_and_extract_signed_or_unsigned_encrypted,
+};
+use samael_schema::{Assertion, EncryptedAssertion, Issuer, Response, SubjectConfirmationData};
 
-const SUBJECT_CONFIRMATION_METHOD_BEARER: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
-const SAML_STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
+use crate::cert_cache::ActiveCerts;
+use crate::ext::{
+    decrypt_prepared_assertion_xml, prepare_encrypted_assertion, record_decrypted_candidate,
+};
 
-pub(super) struct ValidatedSpConfig<'a> {
-    acs_url: &'a str,
-    audience: &'a str,
-    idp_entity_id: &'a str,
+use super::{Error, ServiceProvider};
+
+/// Expected `InResponseTo` correlation policy when validating a SAML 2.0 response.
+///
+/// Empty or whitespace-only strings never match. `AnyOf(&[])` fails closed and rejects every
+/// response. `SpOrIdpInitiated { allowed_ids: &[] }` accepts absent `InResponseTo` and rejects
+/// any present `InResponseTo`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedRequest<'a> {
+    /// Accepts only `Some(id)` matching the given non-empty request ID.
+    One(&'a str),
+    /// Accepts `Some(id)` matching any non-empty request ID in the slice.
+    /// An empty slice fails closed.
+    AnyOf(&'a [&'a str]),
+    /// Accepts only unsolicited (IdP-initiated) responses where `InResponseTo` is absent.
+    IdpInitiated,
+    /// Accepts either an unsolicited response (`InResponseTo` absent) or `Some(id)` matching
+    /// any non-empty request ID in `allowed_ids`.
+    SpOrIdpInitiated {
+        /// Allowed non-empty request IDs when `InResponseTo` is present; an empty slice
+        /// accepts only absent `InResponseTo`.
+        allowed_ids: &'a [&'a str],
+    },
+}
+
+impl ExpectedRequest<'_> {
+    /// Returns `true` if `received` satisfies this correlation policy.
+    #[must_use]
+    pub fn matches(self, received: Option<&str>) -> bool {
+        match (self, received) {
+            (_, Some(id)) if id.trim().is_empty() => false,
+            (Self::One(expected), Some(id)) => !expected.trim().is_empty() && expected == id,
+            (
+                Self::AnyOf(allowed)
+                | Self::SpOrIdpInitiated {
+                    allowed_ids: allowed,
+                },
+                Some(id),
+            ) => allowed
+                .iter()
+                .any(|&item| !item.trim().is_empty() && item == id),
+            (Self::IdpInitiated | Self::SpOrIdpInitiated { .. }, None) => true,
+            (Self::One(_) | Self::AnyOf(_) | Self::IdpInitiated, _) => false,
+        }
+    }
+}
+
+/// A cryptographically verified and validated SAML 2.0 [`Assertion`] together with
+/// verification metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedAssertion {
+    assertion: Assertion,
+    matched_confirmation_index: usize,
+    not_on_or_after: Timestamp,
+    replay_until: Timestamp,
+    response_id: Option<String>,
+    response_was_signed: bool,
+    assertion_was_signed: bool,
+    was_encrypted: bool,
+    signing_cert_index: usize,
+    signing_cert: Certificate,
+}
+
+impl std::ops::Deref for VerifiedAssertion {
+    type Target = Assertion;
+
+    fn deref(&self) -> &Self::Target {
+        &self.assertion
+    }
+}
+
+impl VerifiedAssertion {
+    fn new(
+        assertion: Assertion,
+        info: ValidatedAssertionInfo,
+        response_id: Option<String>,
+        response_was_signed: bool,
+        assertion_was_signed: bool,
+        was_encrypted: bool,
+        (signing_cert_index, signing_cert): (usize, Certificate),
+    ) -> Self {
+        Self {
+            assertion,
+            matched_confirmation_index: info.matched_confirmation_index,
+            not_on_or_after: info.not_on_or_after,
+            replay_until: info.replay_until,
+            response_id,
+            response_was_signed,
+            assertion_was_signed,
+            was_encrypted,
+            signing_cert_index,
+            signing_cert,
+        }
+    }
+    fn matched_confirmation_data(&self) -> &SubjectConfirmationData {
+        self.assertion
+            .subject
+            .as_ref()
+            .and_then(|subject| {
+                subject
+                    .subject_confirmations
+                    .get(self.matched_confirmation_index)
+            })
+            .and_then(|confirmation| confirmation.subject_confirmation_data.as_ref())
+            .expect("validated VerifiedAssertion always stores a valid confirmation index")
+    }
+
+    /// Returns a reference to the verified [`Assertion`].
+    #[must_use]
+    pub fn assertion(&self) -> &Assertion {
+        &self.assertion
+    }
+
+    /// Consumes this wrapper and returns the verified [`Assertion`].
+    #[must_use]
+    pub fn into_assertion(self) -> Assertion {
+        self.assertion
+    }
+
+    /// Returns the assertion's `ID` attribute.
+    #[must_use]
+    pub fn assertion_id(&self) -> &str {
+        &self.assertion.id
+    }
+
+    /// Returns the `<saml2:Subject>/<saml2:NameID>` text value, if present.
+    ///
+    /// `<saml2:EncryptedID>` elements are unsupported and ignored.
+    #[must_use]
+    pub fn subject_name_id(&self) -> Option<&str> {
+        self.assertion
+            .subject
+            .as_ref()
+            .and_then(|subject| subject.name_id.as_ref())
+            .map(|name_id| name_id.value.as_str())
+    }
+
+    /// Returns the `<saml2:Subject>/<saml2:NameID>` `Format` attribute, if present.
+    #[must_use]
+    pub fn subject_name_id_format(&self) -> Option<&str> {
+        self.assertion
+            .subject
+            .as_ref()?
+            .name_id
+            .as_ref()?
+            .format
+            .as_deref()
+    }
+
+    /// Returns an iterator over all attributes across every `<saml2:AttributeStatement>`.
+    pub fn attributes(&self) -> impl std::iter::FusedIterator<Item = &Attribute> {
+        self.assertion.attributes()
+    }
+
+    /// Returns an iterator over all present values for attributes named `name`.
+    pub fn attribute_values<'a>(
+        &'a self,
+        name: &str,
+    ) -> impl std::iter::FusedIterator<Item = &'a str> {
+        self.assertion.attribute_values(name)
+    }
+
+    /// Returns the first present value for attributes named `name`, if any.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.assertion.attribute(name)
+    }
+
+    /// Returns the `InResponseTo` attribute from the matched bearer `SubjectConfirmationData`.
+    #[must_use]
+    pub fn in_response_to(&self) -> Option<&str> {
+        self.matched_confirmation_data().in_response_to.as_deref()
+    }
+
+    /// Returns the `NotOnOrAfter` timestamp from the matched bearer `SubjectConfirmationData`.
+    #[must_use]
+    pub fn not_on_or_after(&self) -> Timestamp {
+        self.not_on_or_after
+    }
+
+    /// Returns the earliest timestamp after which this assertion's `ID` can be safely evicted
+    /// from a replay cache.
+    ///
+    /// Computed as `max(SubjectConfirmationData/@NotOnOrAfter)` across all structurally valid
+    /// bearer confirmations with no `NotBefore` and `Recipient == acs_url`, clamped to
+    /// `min(..., Conditions/@NotOnOrAfter)` when present, plus `max_clock_skew` (saturating at
+    /// [`Timestamp::MAX`]).
+    #[must_use]
+    pub fn replay_until(&self) -> Timestamp {
+        self.replay_until
+    }
+
+    /// Returns the first `SessionIndex` across all `<saml2:AuthnStatement>`s, if any.
+    #[must_use]
+    pub fn session_index(&self) -> Option<&str> {
+        self.assertion
+            .authn_statements
+            .iter()
+            .find_map(|stmt| stmt.session_index.as_deref())
+    }
+
+    /// Returns the first `AuthnInstant` across all `<saml2:AuthnStatement>`s, if any.
+    #[must_use]
+    pub fn authn_instant(&self) -> Option<Timestamp> {
+        self.assertion
+            .authn_statements
+            .iter()
+            .find_map(|stmt| stmt.authn_instant)
+    }
+
+    /// Returns the first `AuthnContextClassRef` URI across all `<saml2:AuthnStatement>`s,
+    /// if any.
+    #[must_use]
+    pub fn authn_context_class_ref(&self) -> Option<&str> {
+        self.assertion.authn_statements.iter().find_map(|stmt| {
+            stmt.authn_context
+                .as_ref()?
+                .value
+                .as_ref()?
+                .value
+                .as_deref()
+        })
+    }
+
+    /// Returns the earliest `SessionNotOnOrAfter` across all `<saml2:AuthnStatement>`s, if any.
+    #[must_use]
+    pub fn session_not_on_or_after(&self) -> Option<Timestamp> {
+        self.assertion
+            .authn_statements
+            .iter()
+            .filter_map(|stmt| stmt.session_not_on_or_after)
+            .min()
+    }
+
+    /// Returns the outer `Response/@ID` when the outer `Response` was signed, or `None` when
+    /// the outer `Response` was unsigned.
+    #[must_use]
+    pub fn response_id(&self) -> Option<&str> {
+        self.response_id.as_deref()
+    }
+
+    /// Returns `true` if the outer `Response` itself carried a verified IdP signature.
+    #[must_use]
+    pub fn response_was_signed(&self) -> bool {
+        self.response_was_signed
+    }
+
+    /// Returns `true` if the `Assertion` itself carried a verified IdP signature.
+    #[must_use]
+    pub fn assertion_was_signed(&self) -> bool {
+        self.assertion_was_signed
+    }
+
+    /// Returns `true` if the assertion was delivered inside an `<saml2:EncryptedAssertion>`.
+    #[must_use]
+    pub fn was_encrypted(&self) -> bool {
+        self.was_encrypted
+    }
+
+    /// Returns the stable global index in the IdP metadata's signing certificate list (lookup
+    /// via [`ServiceProvider::idp_signing_cert`]) for the outermost verifying signature
+    /// (`Response` when signed, otherwise the inner `Assertion`).
+    #[must_use]
+    pub fn signing_cert_index(&self) -> usize {
+        self.signing_cert_index
+    }
+
+    /// Returns the IdP certificate that verified the outermost signature.
+    #[must_use]
+    pub fn signing_cert(&self) -> &Certificate {
+        &self.signing_cert
+    }
+}
+
+pub(super) struct ValidatedAssertionInfo {
+    pub(super) matched_confirmation_index: usize,
+    pub(super) not_on_or_after: Timestamp,
+    pub(super) replay_until: Timestamp,
 }
 
 impl ServiceProvider {
-    /// Decodes a Base64-encoded SAML 2.0 `Response` (allowing MIME whitespace) and
+    /// Decodes a Base64-encoded HTTP-POST `SAMLResponse` (allowing MIME whitespace) and
     /// verifies it against the current system timestamp.
     ///
     /// # Replay protection
     ///
-    /// This method is stateless and does not persist previously accepted assertions or
-    /// consume request IDs. Callers must enforce replay protection by tracking each
-    /// accepted `(Assertion.id, NotOnOrAfter)` pair until expiry (plus
-    /// [`Self::max_clock_skew`]) and by treating each `InResponseTo` request ID in
-    /// `possible_request_ids` as single-use.
-    ///
-    /// # Unsigned-wrapper boundary
-    ///
-    /// See [`Self::parse_xml_response_at`] for how signed assertions inside unsigned outer
-    /// `Response` wrappers and sign-then-encrypt responses are validated.
-    pub fn parse_base64_response(
+    /// This method is stateless and does not persist previously accepted assertions or consume
+    /// request IDs. Callers must record each accepted
+    /// ([`VerifiedAssertion::assertion_id`], [`VerifiedAssertion::replay_until`]) pair
+    /// until `replay_until` and treat each expected `InResponseTo` request ID as single-use.
+    pub fn parse_post_response(
         &self,
-        encoded_resp: &str,
-        possible_request_ids: Option<&[&str]>,
-    ) -> Result<Assertion, Error> {
-        self.parse_base64_response_at(encoded_resp, possible_request_ids, Timestamp::now())
+        saml_response_b64: &str,
+        expected: ExpectedRequest<'_>,
+    ) -> Result<VerifiedAssertion, Error> {
+        self.parse_post_response_at(saml_response_b64, expected, Timestamp::now())
     }
 
-    /// Decodes a Base64-encoded SAML 2.0 `Response` (allowing MIME whitespace) and
+    /// Decodes a Base64-encoded HTTP-POST `SAMLResponse` (allowing MIME whitespace) and
     /// verifies it at `now`.
     ///
-    /// See [`Self::parse_xml_response_at`] for the replay-protection contract and the
-    /// unsigned-wrapper validation boundary.
-    pub fn parse_base64_response_at(
+    /// Rejects oversized payloads prior to full allocation using
+    /// [`samael_crypto::SignaturePolicy::max_xml_bytes`]. See [`Self::parse_xml_response_at`]
+    /// for the unsigned-wrapper validation boundary.
+    pub fn parse_post_response_at(
         &self,
-        encoded_resp: &str,
-        possible_request_ids: Option<&[&str]>,
+        saml_response_b64: &str,
+        expected: ExpectedRequest<'_>,
         now: Timestamp,
-    ) -> Result<Assertion, Error> {
-        let max_encoded_bytes = self.signature_policy.max_xml_bytes.saturating_mul(2);
-        if encoded_resp.len() > max_encoded_bytes {
-            return Err(Error::CryptoXmlError(CryptoError::InputTooLarge {
-                actual: encoded_resp.len(),
-                max: max_encoded_bytes,
-            }));
-        }
-        let bytes = crypto::decode_base64_xml(encoded_resp)?;
+    ) -> Result<VerifiedAssertion, Error> {
+        let active_certs = self.active_idp_certs_at(now)?;
+        let max_xml_bytes = self.signature_policy().max_xml_bytes;
+        let bytes =
+            decode_base64_xml_bounded(saml_response_b64, max_xml_bytes).map_err(
+                |err| match err {
+                    Base64DecodeError::TooLarge { actual, max } => {
+                        Error::ParseSamlResponse(ParseError::InputTooLarge { actual, max })
+                    }
+                    Base64DecodeError::Invalid(error) => {
+                        Error::Crypto(CryptoError::Base64Error { error })
+                    }
+                    other => Error::ParseSamlResponse(ParseError::InvalidValue(other.to_string())),
+                },
+            )?;
         let decoded = std::str::from_utf8(&bytes)?;
-        self.parse_xml_response_at(decoded, possible_request_ids, now)
+        self.parse_xml_response_with_certs_at(decoded, &active_certs, expected, now)
     }
 
     /// Verifies, decrypts (if encrypted), and validates a SAML 2.0 `Response` XML document
     /// against the current system timestamp.
-    ///
-    /// # Replay protection
-    ///
-    /// This method is stateless and does not persist previously accepted assertions or
-    /// consume request IDs. Callers must enforce replay protection by tracking each
-    /// accepted `(Assertion.id, NotOnOrAfter)` pair until expiry (plus
-    /// [`Self::max_clock_skew`]) and by treating each `InResponseTo` request ID in
-    /// `possible_request_ids` as single-use.
-    ///
-    /// # Unsigned-wrapper boundary
-    ///
-    /// See [`Self::parse_xml_response_at`] for how signed assertions inside unsigned outer
-    /// `Response` wrappers and sign-then-encrypt responses are validated.
     pub fn parse_xml_response(
         &self,
         response_xml: &str,
-        possible_request_ids: Option<&[&str]>,
-    ) -> Result<Assertion, Error> {
-        self.parse_xml_response_at(response_xml, possible_request_ids, Timestamp::now())
+        expected: ExpectedRequest<'_>,
+    ) -> Result<VerifiedAssertion, Error> {
+        self.parse_xml_response_at(response_xml, expected, Timestamp::now())
     }
 
     /// Verifies, decrypts (if encrypted), and validates a SAML 2.0 `Response` XML document
     /// at `now`.
     ///
-    /// # Replay protection
-    ///
-    /// This method is stateless and does not persist previously accepted assertions or
-    /// consume request IDs. Callers must enforce replay protection by tracking each
-    /// accepted `(Assertion.id, NotOnOrAfter)` pair until expiry (plus
-    /// [`Self::max_clock_skew`]) and by treating each `InResponseTo` request ID in
-    /// `possible_request_ids` as single-use.
-    ///
     /// # Unsigned-wrapper boundary
     ///
-    /// - When the outer `Response` is unsigned and wraps a single plaintext signed
-    ///   `Assertion`, only the verified pre-digest `Assertion` is parsed and validated;
-    ///   fields on the unsigned outer `Response` wrapper are ignored so they cannot be
-    ///   spoofed to influence validation.
-    /// - When the outer `Response` is unsigned and wraps an `EncryptedAssertion`
-    ///   (sign-then-encrypt), outer `Response` fields are validated as a structural
-    ///   pre-check (and decryption is refused unless the inner plaintext `Assertion` carries
-    ///   a valid IdP signature covering its root). All decryption and inner-verification
-    ///   failures collapse into [`Error::FailedToDecryptAssertion`] to avoid padding and
-    ///   content oracles.
+    /// - **Case 1 (signed outer `Response`):** Full outer validation, optional inner
+    ///   signature (verified if present), and `response_id()` populated.
+    /// - **Case 2 (unsigned outer `Response` + signed plaintext `Assertion`):** The outer
+    ///   wrapper is never deserialized; `response_id()` is `None`. Rejected if the outer
+    ///   `Response` also contains a direct-child `EncryptedAssertion`.
+    /// - **Case 3 (unsigned outer `Response` + `EncryptedAssertion`, sign-then-encrypt):**
+    ///   Outer fields are checked as a structural pre-decryption gate. `rsa-1_5` is always
+    ///   refused, and all errors from `allow_unsigned_cbc` through decryption, UTF-8, root
+    ///   inspection, inner signature verification, and inner XML parsing collapse into opaque
+    ///   [`Error::DecryptionFailed`]. `response_id()` is `None`.
     pub fn parse_xml_response_at(
         &self,
         response_xml: &str,
-        possible_request_ids: Option<&[&str]>,
+        expected: ExpectedRequest<'_>,
         now: Timestamp,
-    ) -> Result<Assertion, Error> {
-        self.validate_timing_config()?;
+    ) -> Result<VerifiedAssertion, Error> {
+        let active_certs = self.active_idp_certs_at(now)?;
+        self.parse_xml_response_with_certs_at(response_xml, &active_certs, expected, now)
+    }
 
-        let sign_certs = self.idp_signing_certs_at(now)?;
-        if sign_certs.is_empty() {
-            return Err(Error::MissingIdpSigningCertificates);
-        }
+    fn parse_xml_response_with_certs_at(
+        &self,
+        response_xml: &str,
+        active_certs: &ActiveCerts<'_>,
+        expected: ExpectedRequest<'_>,
+        now: Timestamp,
+    ) -> Result<VerifiedAssertion, Error> {
+        match verify_and_extract_signed_or_unsigned_encrypted(
+            response_xml,
+            active_certs.as_slice(),
+            self.signature_policy(),
+        ) {
+            Ok(VerifyResponseOutcome::Verified(verified)) => {
+                let signing_cert =
+                    active_certs.cert_with_global_index(verified.matched_cert_index());
 
-        let config = self.validated_config()?;
-
-        match Crypto::verify_and_extract_signed(response_xml, &sign_certs, &self.signature_policy) {
-            Ok(verified) => {
-                if verified.root_was_signed {
+                if verified.root_was_signed() {
                     if !verified_is_element(&verified, SAML_PROTOCOL_NS, "Response") {
-                        return Err(Error::FailedToParseSamlResponse(DeError::Custom(
-                            "unexpected SAML root element".to_string(),
+                        return Err(Error::ParseSamlResponse(ParseError::InvalidValue(
+                            "unexpected SAML root element".to_owned(),
                         )));
                     }
-                    let response: Response =
-                        deserialize_xml(&verified.xml).map_err(Error::FailedToParseSamlResponse)?;
+                    let response: Response = deserialize_xml_bounded(
+                        verified.xml(),
+                        self.signature_policy().max_canonical_bytes,
+                    )
+                    .map_err(Error::ParseSamlResponse)?;
                     self.validate_parsed_response_at(
                         response,
-                        true,
-                        &config,
-                        &sign_certs,
-                        possible_request_ids,
+                        Some(signing_cert),
+                        verified.has_signed_direct_assertion(),
+                        active_certs,
+                        expected,
                         now,
                     )
                 } else {
-                    if verified.has_encrypted_assertion {
+                    if verified.has_encrypted_assertion() {
                         return Err(Error::ResponseContainsMultipleAssertions);
                     }
-                    // `verify_and_extract_signed` sets `root_was_signed = false` only when an
-                    // unsigned `samlp:Response` wraps a single direct-child signed
-                    // `saml:Assertion`.
                     if !verified_is_element(&verified, SAML_ASSERTION_NS, "Assertion") {
-                        return Err(Error::FailedToParseSamlResponse(DeError::Custom(
-                            "unexpected SAML root element".to_string(),
+                        return Err(Error::ParseSamlResponse(ParseError::InvalidValue(
+                            "unexpected SAML root element".to_owned(),
                         )));
                     }
-                    let assertion: Assertion = deserialize_xml(&verified.xml)
-                        .map_err(Error::FailedToParseSamlAssertion)?;
-                    self.validate_assertion_at(
-                        &assertion,
-                        &config,
-                        possible_request_ids,
+                    let assertion: Assertion = deserialize_xml_bounded(
+                        verified.xml(),
+                        self.signature_policy().max_canonical_bytes,
+                    )
+                    .map_err(Error::ParseSamlAssertion)?;
+                    let info = self.validate_assertion_at(&assertion, expected, None, now)?;
+                    Ok(VerifiedAssertion::new(
+                        assertion,
+                        info,
                         None,
-                        now,
-                    )?;
-                    Ok(assertion)
+                        false,
+                        true,
+                        false,
+                        signing_cert,
+                    ))
                 }
             }
-            Err(CryptoError::MissingSignature) => {
-                // Sign-then-encrypt: an unsigned outer Response is allowed only when it carries
-                // an EncryptedAssertion (no plaintext Assertion) whose decrypted XML carries a
-                // valid signature covering the Assertion root. `verify_and_extract_signed` has
-                // already enforced `max_xml_bytes` and rejected DTD declarations before
-                // returning `MissingSignature`.
-                let root = saml_root_element(response_xml).ok().flatten();
-                if root != Some(SamlRootElement::ProtocolResponse) {
-                    return Err(Error::FailedToValidateSignature(
-                        CryptoError::MissingSignature,
-                    ));
-                }
-                let response: Response = match deserialize_xml(response_xml) {
-                    Ok(response) => response,
-                    Err(err) => {
-                        return if has_direct_encrypted_assertion(response_xml) {
-                            Err(Error::FailedToParseSamlResponse(err))
-                        } else {
-                            Err(Error::FailedToValidateSignature(
-                                CryptoError::MissingSignature,
-                            ))
-                        };
-                    }
-                };
+            Ok(VerifyResponseOutcome::UnsignedEncryptedResponse) => {
+                let response: Response =
+                    deserialize_xml_bounded(response_xml, self.signature_policy().max_xml_bytes)
+                        .map_err(Error::ParseSamlResponse)?;
                 if response.encrypted_assertion.is_none() || response.assertion.is_some() {
-                    return Err(Error::FailedToValidateSignature(
-                        CryptoError::MissingSignature,
-                    ));
+                    return Err(Error::SignatureValidation(CryptoError::MissingSignature));
                 }
-                self.validate_parsed_response_at(
-                    response,
-                    false,
-                    &config,
-                    &sign_certs,
-                    possible_request_ids,
-                    now,
-                )
+                self.validate_parsed_response_at(response, None, false, active_certs, expected, now)
             }
-            Err(err) => Err(Error::FailedToValidateSignature(err)),
+            Err(err) => Err(Error::SignatureValidation(err)),
         }
-    }
-
-    fn validate_timing_config(&self) -> Result<(), Error> {
-        if self.max_issue_delay < SignedDuration::ZERO {
-            return Err(Error::InvalidConfiguration(
-                "max_issue_delay must not be negative".to_string(),
-            ));
-        }
-        if self.max_clock_skew < SignedDuration::ZERO {
-            return Err(Error::InvalidConfiguration(
-                "max_clock_skew must not be negative".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn validated_config(&self) -> Result<ValidatedSpConfig<'_>, Error> {
-        let acs_url = non_empty_trimmed(self.acs_url.as_deref()).ok_or(Error::MissingAcsUrl)?;
-        let audience = self
-            .configured_entity_id()
-            .ok_or(Error::MissingSpAudience)?;
-        let idp_entity_id = non_empty_trimmed(self.idp_metadata.entity_id.as_deref())
-            .ok_or(Error::MissingIdpEntityId)?;
-        Ok(ValidatedSpConfig {
-            acs_url,
-            audience,
-            idp_entity_id,
-        })
     }
 
     pub(super) fn validate_parsed_response_at(
         &self,
         response: Response,
-        response_was_signed: bool,
-        config: &ValidatedSpConfig<'_>,
-        sign_certs: &[CertificateDer],
-        possible_request_ids: Option<&[&str]>,
+        outer_cert: Option<(usize, Certificate)>,
+        has_signed_direct_assertion: bool,
+        active_certs: &ActiveCerts<'_>,
+        expected: ExpectedRequest<'_>,
         now: Timestamp,
-    ) -> Result<Assertion, Error> {
+    ) -> Result<VerifiedAssertion, Error> {
+        let response_was_signed = outer_cert.is_some();
+
         if response.version.trim() != "2.0" {
             return Err(Error::InvalidProtocolVersion {
                 version: response.version,
@@ -259,181 +480,233 @@ impl ServiceProvider {
             return Err(Error::MissingElementId);
         }
 
-        validate_destination(&response, response_was_signed, config.acs_url)?;
+        validate_destination(&response, response_was_signed, self.acs_url())?;
 
-        if !validate_in_response_to(
-            response.in_response_to.as_deref(),
-            self.allow_idp_initiated,
-            possible_request_ids,
-        ) {
+        if !expected.matches(response.in_response_to.as_deref()) {
             return Err(Error::ResponseInResponseToInvalid {
                 received: response.in_response_to,
             });
         }
 
-        if let Some(deadline) = issue_instant_expired_at(
-            response.issue_instant,
-            self.max_issue_delay,
-            self.max_clock_skew,
-            now,
-        ) {
-            return Err(Error::ResponseExpired {
-                time: format_timestamp_secs(deadline),
-            });
-        }
-        if issue_instant_in_future_at(response.issue_instant, self.max_clock_skew, now).is_some() {
-            return Err(Error::ResponseIssuedInFuture {
-                time: format_timestamp_secs(response.issue_instant),
-            });
-        }
-
-        if let Some(issuer) = &response.issuer {
-            validate_issuer_format(issuer)?;
-            if non_empty_trimmed(issuer.value.as_deref()) != Some(config.idp_entity_id) {
-                return Err(Error::ResponseIssuerMismatch {
-                    issuer: issuer.value.clone(),
-                    entity_id: Some(config.idp_entity_id.to_string()),
+        match self
+            .timing_policy()
+            .check_issue_instant(response.issue_instant, now)
+        {
+            IssueInstantStatus::Valid => {}
+            IssueInstantStatus::Expired { deadline } => {
+                return Err(Error::ResponseExpired { time: deadline });
+            }
+            IssueInstantStatus::InFuture => {
+                return Err(Error::ResponseIssuedInFuture {
+                    time: response.issue_instant,
                 });
             }
         }
 
-        let status_value = response
+        if let Some(issuer) = &response.issuer {
+            validate_issuer_format(issuer)?;
+            if non_empty_trimmed(issuer.value.as_deref()) != Some(self.idp_entity_id()) {
+                return Err(Error::ResponseIssuerMismatch {
+                    issuer: issuer.value.clone(),
+                    entity_id: self.idp_entity_id().to_owned(),
+                });
+            }
+        }
+
+        let status = response
             .status
             .as_ref()
-            .and_then(|status| status.status_code.value.as_deref())
-            .and_then(|value| non_empty_trimmed(Some(value)))
+            .ok_or(Error::ResponseMissingStatus)?;
+        let status_value = non_empty_trimmed(status.status_code.value.as_deref())
             .ok_or(Error::ResponseMissingStatus)?;
         if status_value != SAML_STATUS_SUCCESS {
             return Err(Error::ResponseBadStatusCode {
-                code: status_value.to_string(),
+                code: status_value.to_owned(),
+                sub_code: status
+                    .status_code
+                    .nested
+                    .as_deref()
+                    .and_then(|nested| non_empty_trimmed(nested.value.as_deref()))
+                    .map(str::to_owned),
+                message: status
+                    .status_message
+                    .as_ref()
+                    .and_then(|msg| msg.value.clone()),
             });
         }
 
-        let response_in_response_to = response.in_response_to.as_deref();
-        match (response.encrypted_assertion, response.assertion) {
-            (Some(_), Some(_)) => Err(Error::ResponseContainsMultipleAssertions),
-            (None, None) => Err(Error::ResponseMissingAssertion),
-            (Some(encrypted_assertion), None) => {
-                let assertion = self.decrypt_and_parse_assertion(
-                    &encrypted_assertion,
-                    response_was_signed,
-                    sign_certs,
-                )?;
-                self.validate_assertion_at(
-                    &assertion,
-                    config,
-                    possible_request_ids,
-                    response_in_response_to,
-                    now,
-                )?;
-                Ok(assertion)
-            }
-            (None, Some(assertion)) => {
-                self.validate_assertion_at(
-                    &assertion,
-                    config,
-                    possible_request_ids,
-                    response_in_response_to,
-                    now,
-                )?;
-                Ok(assertion)
-            }
+        let response_id = response_was_signed.then_some(response.id);
+        let response_in_response_to =
+            response_was_signed.then_some(response.in_response_to.as_deref());
+
+        let (assertion, assertion_was_signed, was_encrypted, signing_cert) =
+            match (response.encrypted_assertion, response.assertion) {
+                (Some(_), Some(_)) => return Err(Error::ResponseContainsMultipleAssertions),
+                (None, None) => return Err(Error::ResponseMissingAssertion),
+                (Some(encrypted_assertion), None) => {
+                    let (assertion, inner_cert) = self.decrypt_and_parse_assertion(
+                        &encrypted_assertion,
+                        response_was_signed,
+                        active_certs,
+                    )?;
+                    let assertion_was_signed = inner_cert.is_some();
+                    let signing_cert = outer_cert
+                        .or(inner_cert)
+                        .expect("unsigned encrypted response requires a verified inner signature");
+                    (assertion, assertion_was_signed, true, signing_cert)
+                }
+                (None, Some(assertion)) => {
+                    let signing_cert = outer_cert
+                        .ok_or(Error::SignatureValidation(CryptoError::MissingSignature))?;
+                    (assertion, has_signed_direct_assertion, false, signing_cert)
+                }
+            };
+
+        if self.requires_assertions_signed() && !assertion_was_signed {
+            return Err(Error::AssertionNotSigned);
         }
+        let info =
+            self.validate_assertion_at(&assertion, expected, response_in_response_to, now)?;
+        Ok(VerifiedAssertion::new(
+            assertion,
+            info,
+            response_id,
+            response_was_signed,
+            assertion_was_signed,
+            was_encrypted,
+            signing_cert,
+        ))
     }
 
     fn decrypt_and_parse_assertion(
         &self,
         encrypted_assertion: &EncryptedAssertion,
         response_was_signed: bool,
-        sign_certs: &[CertificateDer],
-    ) -> Result<Assertion, Error> {
-        let key = self.key.as_ref().ok_or(Error::MissingPrivateKeySP)?;
+        active_certs: &ActiveCerts<'_>,
+    ) -> Result<(Assertion, Option<(usize, Certificate)>), Error> {
+        let decryption = self.decryption().ok_or(Error::MissingDecryptionKey)?;
 
-        if !response_was_signed {
-            if !self.allow_unsigned_cbc
+        let verify_inner =
+            |decrypted_xml: &str| -> Result<(Assertion, (usize, Certificate)), Error> {
+                let verified = verify_and_extract_signed(
+                    decrypted_xml,
+                    active_certs.as_slice(),
+                    self.signature_policy(),
+                )
+                .map_err(Error::SignatureValidation)?;
+                if !verified.root_was_signed()
+                    || !verified_is_element(&verified, SAML_ASSERTION_NS, "Assertion")
+                {
+                    return Err(Error::ParseSamlAssertion(ParseError::InvalidValue(
+                        "decrypted SAML payload is not a signed Assertion".to_owned(),
+                    )));
+                }
+                let assertion: Assertion = deserialize_xml_bounded(
+                    verified.xml(),
+                    self.signature_policy().max_canonical_bytes,
+                )
+                .map_err(Error::ParseSamlAssertion)?;
+                let cert = active_certs.cert_with_global_index(verified.matched_cert_index());
+                Ok((assertion, cert))
+            };
+
+        let allow_rsa_1_5 = response_was_signed && decryption.allows_rsa_1_5();
+        let constant_candidate_count = !response_was_signed;
+        let prefer_signed = !response_was_signed || self.requires_assertions_signed();
+
+        let result: Result<_, Error> = (|| {
+            if !response_was_signed
+                && !decryption.allow_unsigned_cbc
                 && encrypted_assertion
                     .value_encryption_method()
-                    .is_some_and(is_unauthenticated_cbc_method)
+                    .and_then(ContentEncryptionAlgorithm::from_uri)
+                    .is_some_and(ContentEncryptionAlgorithm::is_cbc)
             {
-                return Err(Error::FailedToDecryptAssertion);
+                return Err(Error::DecryptionFailed);
             }
 
-            let decrypted_xml = encrypted_assertion
-                .decrypt_to_xml(key, self.allow_rsa_1_5)
-                .map_err(|err| match err {
-                    CryptoError::CryptoDisabled => Error::CryptoDisabled,
-                    _ => Error::FailedToDecryptAssertion,
-                })?;
-
-            let has_signature = inspect_single_assertion_root(&decrypted_xml)
-                .map_err(|_| Error::FailedToDecryptAssertion)?;
-            if !has_signature {
-                return Err(Error::FailedToDecryptAssertion);
-            }
-
-            let verified = Crypto::verify_and_extract_signed(
-                &decrypted_xml,
-                sign_certs,
-                &self.signature_policy,
-            )
-            .map_err(|err| match err {
-                CryptoError::CryptoDisabled => Error::CryptoDisabled,
-                _ => Error::FailedToDecryptAssertion,
-            })?;
-
-            if !verified.root_was_signed
-                || !verified_is_element(&verified, SAML_ASSERTION_NS, "Assertion")
-            {
-                return Err(Error::FailedToDecryptAssertion);
-            }
-
-            return deserialize_xml(&verified.xml).map_err(|_| Error::FailedToDecryptAssertion);
-        }
-
-        let decrypted_xml = encrypted_assertion
-            .decrypt_to_xml(key, self.allow_rsa_1_5)
-            .map_err(|err| match err {
-                CryptoError::CryptoDisabled => Error::CryptoDisabled,
-                CryptoError::EncryptedAssertionKeyMethodUnsupported { method } => {
-                    Error::EncryptedAssertionKeyMethodUnsupported { method }
+            let prepared = prepare_encrypted_assertion(encrypted_assertion)?;
+            // On unsigned outer responses, `allow_rsa_1_5` is always `false` and
+            // `constant_candidate_count` is `true`, so every (key, candidate) pair is evaluated
+            // without breaking early on a match.
+            let mut saw_other_error = false;
+            let mut unsupported_key_method: Option<String> = None;
+            let mut decrypted: Option<(SecretString, bool)> = None;
+            for entry in &decryption.keys {
+                match decrypt_prepared_assertion_xml(
+                    &prepared,
+                    &entry.private_key,
+                    allow_rsa_1_5,
+                    constant_candidate_count,
+                    prefer_signed,
+                ) {
+                    Ok(ok) => {
+                        let is_signed = ok.1;
+                        record_decrypted_candidate(&mut decrypted, ok, prefer_signed);
+                        if !constant_candidate_count && (!prefer_signed || is_signed) {
+                            break;
+                        }
+                    }
+                    Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
+                        unsupported_key_method.get_or_insert(method);
+                    }
+                    Err(_) => {
+                        saw_other_error = true;
+                    }
                 }
-                CryptoError::EncryptedAssertionValueMethodUnsupported { method } => {
-                    Error::EncryptedAssertionValueMethodUnsupported { method }
-                }
-                _ => Error::FailedToDecryptAssertion,
-            })?;
-
-        let has_signature = inspect_single_assertion_root(&decrypted_xml)
-            .map_err(|err| Error::FailedToParseSamlAssertion(DeError::Custom(err.to_string())))?;
-
-        if has_signature {
-            let verified = Crypto::verify_and_extract_signed(
-                &decrypted_xml,
-                sign_certs,
-                &self.signature_policy,
-            )
-            .map_err(Error::FailedToValidateSignature)?;
-            if !verified.root_was_signed
-                || !verified_is_element(&verified, SAML_ASSERTION_NS, "Assertion")
-            {
-                return Err(Error::FailedToParseSamlAssertion(DeError::Custom(
-                    "decrypted SAML payload is not a signed Assertion".to_string(),
-                )));
             }
-            deserialize_xml(&verified.xml).map_err(Error::FailedToParseSamlAssertion)
+            let (decrypted_xml, has_signature) = match decrypted {
+                Some(ok) => ok,
+                None => {
+                    if !saw_other_error && let Some(method) = unsupported_key_method {
+                        return Err(Error::EncryptedAssertionKeyMethodUnsupported { method });
+                    }
+                    return Err(Error::DecryptionFailed);
+                }
+            };
+
+            if has_signature {
+                let (assertion, cert) = verify_inner(&decrypted_xml)?;
+                Ok((assertion, Some(cert)))
+            } else {
+                if !response_was_signed || self.requires_assertions_signed() {
+                    return Err(Error::AssertionNotSigned);
+                }
+                let assertion: Assertion =
+                    deserialize_xml_bounded(&decrypted_xml, self.signature_policy().max_xml_bytes)
+                        .map_err(Error::ParseSamlAssertion)?;
+                if assertion.signature.is_some() {
+                    return Err(Error::SignatureValidation(CryptoError::InvalidSignature));
+                }
+                if assertion.id.trim().is_empty() {
+                    return Err(Error::MissingElementId);
+                }
+                if !is_valid_ncname(&assertion.id) {
+                    return Err(Error::SignatureValidation(
+                        CryptoError::InvalidIdAttribute { id: assertion.id },
+                    ));
+                }
+                Ok((assertion, None))
+            }
+        })();
+
+        if response_was_signed {
+            result
         } else {
-            deserialize_xml(&decrypted_xml).map_err(Error::FailedToParseSamlAssertion)
+            result.map_err(|_| Error::DecryptionFailed)
         }
     }
 
     pub(super) fn validate_assertion_at(
         &self,
         assertion: &Assertion,
-        config: &ValidatedSpConfig<'_>,
-        possible_request_ids: Option<&[&str]>,
-        response_in_response_to: Option<&str>,
+        expected: ExpectedRequest<'_>,
+        response_in_response_to: Option<Option<&str>>,
         now: Timestamp,
-    ) -> Result<(), Error> {
+    ) -> Result<ValidatedAssertionInfo, Error> {
+        let timing = self.timing_policy();
+        let max_clock_skew = timing.max_clock_skew();
+
         if assertion.version.trim() != "2.0" {
             return Err(Error::InvalidProtocolVersion {
                 version: assertion.version.clone(),
@@ -443,27 +716,23 @@ impl ServiceProvider {
             return Err(Error::MissingElementId);
         }
 
-        if let Some(deadline) = issue_instant_expired_at(
-            assertion.issue_instant,
-            self.max_issue_delay,
-            self.max_clock_skew,
-            now,
-        ) {
-            return Err(Error::AssertionExpired {
-                time: format_timestamp_secs(deadline),
-            });
-        }
-        if issue_instant_in_future_at(assertion.issue_instant, self.max_clock_skew, now).is_some() {
-            return Err(Error::AssertionIssuedInFuture {
-                time: format_timestamp_secs(assertion.issue_instant),
-            });
+        match timing.check_issue_instant(assertion.issue_instant, now) {
+            IssueInstantStatus::Valid => {}
+            IssueInstantStatus::Expired { deadline } => {
+                return Err(Error::AssertionExpired { time: deadline });
+            }
+            IssueInstantStatus::InFuture => {
+                return Err(Error::AssertionIssuedInFuture {
+                    time: assertion.issue_instant,
+                });
+            }
         }
 
         validate_issuer_format(&assertion.issuer)?;
-        if non_empty_trimmed(assertion.issuer.value.as_deref()) != Some(config.idp_entity_id) {
+        if non_empty_trimmed(assertion.issuer.value.as_deref()) != Some(self.idp_entity_id()) {
             return Err(Error::AssertionIssuerMismatch {
                 issuer: assertion.issuer.value.clone(),
-                entity_id: Some(config.idp_entity_id.to_string()),
+                entity_id: self.idp_entity_id().to_owned(),
             });
         }
 
@@ -476,98 +745,109 @@ impl ServiceProvider {
         }
         if let (Some(not_before), Some(not_on_or_after)) =
             (conditions.not_before, conditions.not_on_or_after)
+            && not_before >= not_on_or_after
         {
-            if not_before >= not_on_or_after {
-                return Err(Error::AssertionInvalidValidityWindow);
-            }
+            return Err(Error::AssertionInvalidValidityWindow);
         }
-        if let Some(not_before) = conditions.not_before {
-            if let Some(earliest) = before_not_before_at(not_before, self.max_clock_skew, now) {
-                return Err(Error::AssertionConditionExpiredBefore {
-                    time: format_timestamp_secs(earliest),
-                });
-            }
+        if let Some(not_before) = conditions.not_before
+            && let Some(earliest) = before_not_before_at(not_before, max_clock_skew, now)
+        {
+            return Err(Error::AssertionConditionExpiredBefore { time: earliest });
         }
-        if let Some(not_on_or_after) = conditions.not_on_or_after {
-            if let Some(expiry) = on_or_after_expired_at(not_on_or_after, self.max_clock_skew, now)
-            {
-                return Err(Error::AssertionConditionExpired {
-                    time: format_timestamp_secs(expiry),
-                });
-            }
+        if let Some(not_on_or_after) = conditions.not_on_or_after
+            && let Some(expiry) = on_or_after_expired_at(not_on_or_after, max_clock_skew, now)
+        {
+            return Err(Error::AssertionConditionExpired { time: expiry });
         }
 
-        let audience_restrictions = conditions
-            .audience_restrictions
-            .as_deref()
-            .filter(|restrictions| !restrictions.is_empty())
-            .ok_or(Error::AssertionMissingAudienceRestriction)?;
-        let all_restrictions_satisfied = audience_restrictions.iter().all(|restriction| {
-            restriction
-                .audience
-                .iter()
-                .any(|audience| audience.trim() == config.audience)
-        });
+        if conditions.audience_restrictions.is_empty() {
+            return Err(Error::AssertionMissingAudienceRestriction);
+        }
+        let all_restrictions_satisfied =
+            conditions.audience_restrictions.iter().all(|restriction| {
+                restriction
+                    .audience
+                    .iter()
+                    .any(|audience| audience.trim() == self.entity_id())
+            });
         if !all_restrictions_satisfied {
             return Err(Error::AssertionConditionAudienceRestrictionFailed {
-                requirement: config.audience.to_string(),
+                requirement: self.entity_id().to_owned(),
             });
         }
 
-        self.validate_assertion_subject_confirmation(
-            assertion,
-            config.acs_url,
-            possible_request_ids,
-            response_in_response_to,
-            now,
-        )?;
+        let (matched_confirmation_index, matched_not_on_or_after, max_bearer_not_on_or_after) =
+            self.validate_assertion_subject_confirmation(
+                assertion,
+                expected,
+                response_in_response_to,
+                now,
+            )?;
 
-        let authn_statements = assertion
-            .authn_statements
-            .as_deref()
-            .filter(|statements| !statements.is_empty())
-            .ok_or(Error::AssertionMissingAuthnStatement)?;
-        for statement in authn_statements {
-            if let Some(session_not_on_or_after) = statement.session_not_on_or_after {
-                if let Some(expiry) =
-                    on_or_after_expired_at(session_not_on_or_after, self.max_clock_skew, now)
-                {
-                    return Err(Error::AssertionSessionExpired {
-                        time: format_timestamp_secs(expiry),
-                    });
-                }
+        if assertion.authn_statements.is_empty() {
+            return Err(Error::AssertionMissingAuthnStatement);
+        }
+        for statement in &assertion.authn_statements {
+            let authn_instant = statement
+                .authn_instant
+                .ok_or(Error::AssertionMissingAuthnInstant)?;
+            if authn_instant > now && authn_instant.duration_since(now) > max_clock_skew {
+                return Err(Error::AssertionAuthnInstantInFuture {
+                    time: authn_instant,
+                });
+            }
+            if let Some(session_not_on_or_after) = statement.session_not_on_or_after
+                && let Some(expiry) =
+                    on_or_after_expired_at(session_not_on_or_after, max_clock_skew, now)
+            {
+                return Err(Error::AssertionSessionExpired { time: expiry });
             }
         }
 
-        Ok(())
+        let base_replay = conditions
+            .not_on_or_after
+            .map_or(max_bearer_not_on_or_after, |cond| {
+                max_bearer_not_on_or_after.min(cond)
+            });
+        let replay_until = base_replay
+            .checked_add(max_clock_skew)
+            .unwrap_or(Timestamp::MAX);
+
+        Ok(ValidatedAssertionInfo {
+            matched_confirmation_index,
+            not_on_or_after: matched_not_on_or_after,
+            replay_until,
+        })
     }
 
     fn validate_assertion_subject_confirmation(
         &self,
         assertion: &Assertion,
-        acs_url: &str,
-        possible_request_ids: Option<&[&str]>,
-        response_in_response_to: Option<&str>,
+        expected: ExpectedRequest<'_>,
+        response_in_response_to: Option<Option<&str>>,
         now: Timestamp,
-    ) -> Result<(), Error> {
-        let bearer_confirmations: Vec<_> = assertion
+    ) -> Result<(usize, Timestamp, Timestamp), Error> {
+        let confirmations = assertion
             .subject
             .as_ref()
-            .and_then(|subject| subject.subject_confirmations.as_ref())
-            .into_iter()
-            .flatten()
-            .filter(|confirmation| {
-                confirmation.method.as_deref().map(str::trim)
-                    == Some(SUBJECT_CONFIRMATION_METHOD_BEARER)
-            })
-            .collect();
+            .map_or(&[][..], |subject| subject.subject_confirmations.as_slice());
 
-        if bearer_confirmations.is_empty() {
-            return Err(Error::AssertionBearerSubjectConfirmationMissing);
-        }
+        let acs_url = self.acs_url();
+        let max_clock_skew = self.timing_policy().max_clock_skew();
 
+        let mut saw_bearer = false;
         let mut first_error = None;
-        for confirmation in bearer_confirmations {
+        let mut matched: Option<(usize, Timestamp)> = None;
+        let mut max_bearer_not_on_or_after: Option<Timestamp> = None;
+
+        for (idx, confirmation) in confirmations.iter().enumerate() {
+            if confirmation.method.as_deref().map(str::trim)
+                != Some(SUBJECT_CONFIRMATION_METHOD_BEARER)
+            {
+                continue;
+            }
+            saw_bearer = true;
+
             let Some(data) = confirmation.subject_confirmation_data.as_ref() else {
                 first_error.get_or_insert(Error::AssertionSubjectConfirmationMissing);
                 continue;
@@ -584,103 +864,68 @@ impl ServiceProvider {
                 continue;
             };
 
-            if let Some(expiry) = on_or_after_expired_at(not_on_or_after, self.max_clock_skew, now)
-            {
-                first_error.get_or_insert(Error::AssertionSubjectConfirmationExpired {
-                    time: format_timestamp_secs(expiry),
-                });
+            let recipient_matches = data.recipient.as_deref().map(str::trim) == Some(acs_url);
+            if recipient_matches {
+                max_bearer_not_on_or_after = Some(
+                    max_bearer_not_on_or_after
+                        .map_or(not_on_or_after, |prev| prev.max(not_on_or_after)),
+                );
+            }
+
+            if matched.is_some() {
                 continue;
             }
 
-            if data.recipient.as_deref().map(str::trim) != Some(acs_url) {
+            if let Some(expiry) = on_or_after_expired_at(not_on_or_after, max_clock_skew, now) {
+                first_error
+                    .get_or_insert(Error::AssertionSubjectConfirmationExpired { time: expiry });
+                continue;
+            }
+
+            if !recipient_matches {
                 first_error.get_or_insert(Error::AssertionRecipientMismatch {
                     assertion_recipient: data.recipient.clone(),
-                    sp_acs_url: Some(acs_url.to_string()),
+                    sp_acs_url: acs_url.to_owned(),
                 });
                 continue;
             }
 
             let received_irt = data.in_response_to.as_deref();
-            if !validate_in_response_to(
-                received_irt,
-                self.allow_idp_initiated,
-                possible_request_ids,
-            ) {
+            if !expected.matches(received_irt)
+                || response_in_response_to.is_some_and(|resp_irt| resp_irt != received_irt)
+            {
                 first_error.get_or_insert(Error::AssertionInResponseToInvalid {
                     received: data.in_response_to.clone(),
                 });
                 continue;
             }
 
-            if let (Some(resp_irt), Some(assert_irt)) = (response_in_response_to, received_irt) {
-                if resp_irt != assert_irt {
-                    first_error.get_or_insert(Error::AssertionInResponseToInvalid {
-                        received: data.in_response_to.clone(),
-                    });
-                    continue;
-                }
-            }
-
-            return Ok(());
+            matched = Some((idx, not_on_or_after));
         }
 
-        Err(first_error.unwrap_or(Error::AssertionSubjectConfirmationMissing))
+        if !saw_bearer {
+            return Err(Error::AssertionBearerSubjectConfirmationMissing);
+        }
+
+        let (matched_idx, matched_noa) = matched
+            .ok_or_else(|| first_error.unwrap_or(Error::AssertionSubjectConfirmationMissing))?;
+        let max_noa = max_bearer_not_on_or_after
+            .expect("matched bearer confirmation always contributes to max NotOnOrAfter");
+        Ok((matched_idx, matched_noa, max_noa))
     }
 }
 
 fn verified_is_element(verified: &VerifiedXml, namespace: &str, local_name: &str) -> bool {
-    verified.root_namespace.as_deref() == Some(namespace) && verified.root_local_name == local_name
-}
-
-fn has_direct_encrypted_assertion(xml: &str) -> bool {
-    let mut reader = NsReader::from_str(xml);
-    let mut depth = 0usize;
-    loop {
-        let Ok((namespace, event)) = reader.read_resolved_event() else {
-            return false;
-        };
-        match event {
-            XmlEvent::Start(start) => {
-                if depth == 1
-                    && element_is(
-                        &namespace,
-                        start.local_name().as_ref(),
-                        SAML_ASSERTION_NS,
-                        "EncryptedAssertion",
-                    )
-                {
-                    return true;
-                }
-                depth += 1;
-            }
-            XmlEvent::Empty(empty) => {
-                if depth == 1
-                    && element_is(
-                        &namespace,
-                        empty.local_name().as_ref(),
-                        SAML_ASSERTION_NS,
-                        "EncryptedAssertion",
-                    )
-                {
-                    return true;
-                }
-            }
-            XmlEvent::End(_) => {
-                depth = depth.saturating_sub(1);
-            }
-            XmlEvent::Eof => return false,
-            _ => {}
-        }
-    }
+    verified.root_namespace() == Some(namespace) && verified.root_local_name() == local_name
 }
 
 fn validate_issuer_format(issuer: &Issuer) -> Result<(), Error> {
-    if let Some(format) = issuer.format.as_deref() {
-        if format.trim() != NAMEID_FORMAT_ENTITY {
-            return Err(Error::AssertionInvalidIssuerFormat {
-                format: format.to_string(),
-            });
-        }
+    if let Some(format) = issuer.format.as_deref()
+        && format.trim() != NAMEID_FORMAT_ENTITY
+    {
+        return Err(Error::InvalidIssuerFormat {
+            format: format.to_owned(),
+        });
     }
     Ok(())
 }
@@ -695,48 +940,10 @@ fn validate_destination(
     {
         return Err(Error::DestinationValidationError {
             response_destination: response.destination.clone(),
-            sp_acs_url: Some(acs_url.to_string()),
+            sp_acs_url: acs_url.to_owned(),
         });
     }
     Ok(())
-}
-
-pub(super) fn validate_in_response_to(
-    received: Option<&str>,
-    allow_idp_initiated: bool,
-    possible_request_ids: Option<&[&str]>,
-) -> bool {
-    match received {
-        Some("") => false,
-        Some(id) => possible_request_ids.is_some_and(|ids| {
-            ids.iter()
-                .any(|possible| !possible.is_empty() && *possible == id)
-        }),
-        None => allow_idp_initiated && possible_request_ids.is_none_or(<[&str]>::is_empty),
-    }
-}
-
-fn issue_instant_expired_at(
-    instant: Timestamp,
-    max_delay: SignedDuration,
-    max_skew: SignedDuration,
-    now: Timestamp,
-) -> Option<Timestamp> {
-    instant
-        .checked_add(max_delay)
-        .and_then(|deadline| deadline.checked_add(max_skew))
-        .ok()
-        .filter(|deadline| *deadline < now)
-}
-
-fn issue_instant_in_future_at(
-    instant: Timestamp,
-    max_skew: SignedDuration,
-    now: Timestamp,
-) -> Option<Timestamp> {
-    now.checked_add(max_skew)
-        .ok()
-        .filter(|latest| *latest < instant)
 }
 
 fn before_not_before_at(

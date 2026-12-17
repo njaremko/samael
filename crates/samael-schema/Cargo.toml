@@ -1,0 +1,26 @@
+[package]
+name = "samael-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+description = "SAML 2.0 core and protocol XML schema types for samael"
+keywords.workspace = true
+categories.workspace = true
+exclude = ["/tests/"]
+
+[dependencies]
+samael-core = { workspace = true }
+jiff = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+samael-core = { workspace = true, features = ["__test-utils"] }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

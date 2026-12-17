@@ -1,0 +1,181 @@
+use std::io::Write;
+
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use samael_core::impl_xml_struct_deserialize;
+use samael_core::ns::XML_DSIG_NS;
+use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_opt_attr, write_all};
+use serde::Deserialize;
+
+use crate::EncryptedKey;
+
+const NAME: &str = "ds:KeyInfo";
+const SCHEMA: (&str, &str) = ("xmlns:ds", XML_DSIG_NS);
+const RETRIEVAL_METHOD_NAME: &str = "ds:RetrievalMethod";
+
+/// XML-DSig `<ds:KeyInfo>` element carrying key transport data for `<xenc:EncryptedData>`.
+#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
+pub struct EncryptedKeyInfo {
+    /// Optional XML identifier for referencing this `<ds:KeyInfo>` element (`Id`).
+    pub id: Option<String>,
+    /// Inline `<xenc:EncryptedKey>` elements wrapping the content encryption key.
+    pub encrypted_key: Vec<EncryptedKey>,
+    /// `<ds:RetrievalMethod>` references pointing to external `<xenc:EncryptedKey>` elements.
+    pub retrieval_methods: Vec<RetrievalMethod>,
+}
+
+impl_xml_struct_deserialize! {
+    for EncryptedKeyInfo (
+        "an EncryptedKeyInfo attribute or child element",
+        "an XMLDSig KeyInfo element"
+    ) {
+        opt {
+            "@Id" => id,
+        }
+        vec {
+            "EncryptedKey" => encrypted_key,
+            "RetrievalMethod" => retrieval_methods,
+        }
+    }
+}
+
+impl ToXml for EncryptedKeyInfo {
+    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let mut root = BytesStart::new(NAME);
+        push_opt_attr(&mut root, "Id", self.id.as_deref());
+        root.push_attribute(SCHEMA);
+
+        writer.inner_mut().write_event(Event::Start(root))?;
+        write_all(writer, &self.encrypted_key)?;
+        write_all(writer, &self.retrieval_methods)?;
+
+        writer
+            .inner_mut()
+            .write_event(Event::End(BytesEnd::new(NAME)))?;
+        Ok(())
+    }
+}
+
+/// XML-DSig `<ds:RetrievalMethod>` element locating key material by URI.
+#[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RetrievalMethod {
+    /// URI (typically a same-document `#id` fragment) identifying the referenced key element (`URI`).
+    #[serde(rename = "@URI")]
+    pub uri: String,
+}
+
+impl ToXml for RetrievalMethod {
+    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let writer = writer.inner_mut();
+        let mut root = BytesStart::new(RETRIEVAL_METHOD_NAME);
+        root.push_attribute(("URI", self.uri.as_str()));
+        writer.write_event(Event::Start(root))?;
+        writer.write_event(Event::End(BytesEnd::new(RETRIEVAL_METHOD_NAME)))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use samael_core::traits::{assert_strict_namespaces, deserialize_xml};
+
+    #[test]
+    fn test_encrypted_key_info_inherited_and_explicit_namespaces() {
+        let inherited = r##"<ds:KeyInfo><ds:RetrievalMethod URI="#key1"/></ds:KeyInfo>"##;
+        let parsed: EncryptedKeyInfo =
+            deserialize_xml(inherited).expect("failed to parse inherited KeyInfo");
+        assert!(parsed.encrypted_key.is_empty());
+        assert_eq!(
+            parsed.retrieval_methods,
+            vec![RetrievalMethod {
+                uri: "#key1".to_owned(),
+            }]
+        );
+
+        let serialized = parsed
+            .to_xml()
+            .expect("failed to serialize EncryptedKeyInfo");
+        assert!(serialized.contains(r#"xmlns:ds="http://www.w3.org/2000/09/xmldsig#""#));
+        assert_strict_namespaces(&serialized);
+
+        let reparsed: EncryptedKeyInfo =
+            deserialize_xml(&serialized).expect("failed to re-parse EncryptedKeyInfo");
+        assert_eq!(reparsed, parsed);
+
+        let dsig = r##"<dsig:KeyInfo xmlns:dsig="http://www.w3.org/2000/09/xmldsig#" Id="ki2"><dsig:RetrievalMethod URI="#key2"/></dsig:KeyInfo>"##;
+        let parsed_dsig: EncryptedKeyInfo =
+            deserialize_xml(dsig).expect("failed to parse dsig KeyInfo");
+        assert_eq!(parsed_dsig.id.as_deref(), Some("ki2"));
+        assert_eq!(
+            parsed_dsig.retrieval_methods,
+            vec![RetrievalMethod {
+                uri: "#key2".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_encrypted_key_info_multiple_encrypted_keys_round_trip() {
+        let xml = r#"<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"><xenc:EncryptedKey Id="ek1" Recipient="https://sp1.example.com"><xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/><xenc:CipherData><xenc:CipherValue>AAAA</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey><xenc:EncryptedKey Id="ek2" Recipient="https://sp2.example.com"><xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#rsa-oaep"/><xenc:CipherData><xenc:CipherValue>BBBB</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo>"#;
+        let parsed: EncryptedKeyInfo = deserialize_xml(xml)
+            .expect("failed to parse KeyInfo with multiple EncryptedKey elements");
+        assert_eq!(parsed.encrypted_key.len(), 2);
+        assert_eq!(parsed.encrypted_key[0].id.as_deref(), Some("ek1"));
+        assert_eq!(parsed.encrypted_key[1].id.as_deref(), Some("ek2"));
+
+        let serialized = parsed
+            .to_xml()
+            .expect("failed to serialize EncryptedKeyInfo");
+        assert_strict_namespaces(&serialized);
+        let reparsed: EncryptedKeyInfo =
+            deserialize_xml(&serialized).expect("failed to re-parse EncryptedKeyInfo");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn test_encrypted_key_info_multiple_retrieval_methods_round_trip() {
+        let xml = r##"<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:RetrievalMethod URI="#k1"/><ds:RetrievalMethod URI="#k2"/></ds:KeyInfo>"##;
+        let parsed: EncryptedKeyInfo = deserialize_xml(xml)
+            .expect("failed to parse KeyInfo with multiple RetrievalMethod elements");
+        assert_eq!(
+            parsed.retrieval_methods,
+            vec![
+                RetrievalMethod {
+                    uri: "#k1".to_owned(),
+                },
+                RetrievalMethod {
+                    uri: "#k2".to_owned(),
+                },
+            ]
+        );
+        let serialized = parsed
+            .to_xml()
+            .expect("failed to serialize EncryptedKeyInfo");
+        assert_strict_namespaces(&serialized);
+        let reparsed: EncryptedKeyInfo =
+            deserialize_xml(&serialized).expect("failed to re-parse EncryptedKeyInfo");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn test_encrypted_key_info_interleaved_and_large_ignored_subtree() {
+        let mut xml = String::from(
+            r##"<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"><ds:RetrievalMethod URI="#r1"/><xenc:EncryptedKey Id="ek1"><xenc:CipherData><xenc:CipherValue>AA</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey><ds:X509Data>"##,
+        );
+        for _ in 0..13_100 {
+            xml.push_str("<ds:X509Certificate>CERT</ds:X509Certificate>");
+        }
+        xml.push_str(
+            r##"</ds:X509Data><ds:RetrievalMethod URI="#r2"/><xenc:EncryptedKey Id="ek2"><xenc:CipherData><xenc:CipherValue>BB</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo>"##,
+        );
+
+        let parsed: EncryptedKeyInfo =
+            deserialize_xml(&xml).expect("interleaved KeyInfo with large X509Data should parse");
+        assert_eq!(parsed.retrieval_methods.len(), 2);
+        assert_eq!(parsed.retrieval_methods[0].uri, "#r1");
+        assert_eq!(parsed.retrieval_methods[1].uri, "#r2");
+        assert_eq!(parsed.encrypted_key.len(), 2);
+        assert_eq!(parsed.encrypted_key[0].id.as_deref(), Some("ek1"));
+        assert_eq!(parsed.encrypted_key[1].id.as_deref(), Some("ek2"));
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "samael-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+description = "Core XML traits, namespaces, algorithms, and AST primitives for samael"
+keywords.workspace = true
+categories.workspace = true
+exclude = ["/tests/"]
+
+[features]
+# Internal helper gate for cross-crate workspace tests; not part of the public API.
+__test-utils = []
+
+[dependencies]
+base64 = { workspace = true }
+jiff = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

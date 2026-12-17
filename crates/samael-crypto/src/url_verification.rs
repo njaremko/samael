@@ -1,0 +1,1665 @@
+//! SAML 2.0 HTTP-Redirect binding (§3.4.4.1) URL signing and verification.
+
+use base64::{Engine as _, engine::general_purpose};
+
+use samael_core::algorithms::SignatureAlgorithm;
+use samael_core::cert_encoding::encode_base64_compact;
+use samael_core::url::{
+    QueryParamError, UrlError, append_query_params, for_each_decoded_query_param,
+    is_reserved_saml_param, is_reserved_saml_param_ignore_ascii_case, percent_decode_form_strict,
+    rfc3986_percent_encode, split_uri_query_fragment,
+};
+
+use crate::error::{CryptoError, UrlVerifierError};
+use crate::keys::{PrivateKey, PublicKey};
+use crate::signing::{self, DigestBytes, Hasher};
+use crate::x509::Certificate;
+use crate::{SignaturePolicy, default_policy};
+
+/// Maximum accepted raw percent-encoded `Signature` query parameter length in bytes (16 KiB).
+const MAX_RAW_SIGNATURE_BYTES: usize = 16 * 1024;
+
+/// Maximum accepted raw percent-encoded `SigAlg` query parameter length in bytes.
+const MAX_RAW_SIG_ALG_BYTES: usize = 512;
+
+/// Overhead allowance beyond `policy.max_xml_bytes` covering `Signature`, `SigAlg`, and the
+/// surrounding URL/query framing (scheme, authority, path, parameter names, and separators).
+const MAX_URL_OVERHEAD_BYTES: usize = MAX_RAW_SIGNATURE_BYTES + MAX_RAW_SIG_ALG_BYTES + 4096;
+
+fn check_url_len(len: usize, policy: &SignaturePolicy) -> Result<(), UrlVerifierError> {
+    let max_len = policy.max_xml_bytes.saturating_add(MAX_URL_OVERHEAD_BYTES);
+    if len > max_len {
+        return Err(UrlVerifierError::InvalidRedirectUrl(
+            "HTTP-Redirect URL or query exceeds maximum allowed length".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Exact deterministic lower bound on the RFC 3986 percent-encoded standard-base64 signature
+/// length (accounts for fixed raw signature length and trailing `=` -> `%3D` padding, excluding
+/// data-dependent `+` / `/` expansions).
+fn min_encoded_signature_len(private_key: &PrivateKey, alg: SignatureAlgorithm) -> usize {
+    let raw_len = match alg {
+        SignatureAlgorithm::EcdsaSha256 => 64,
+        SignatureAlgorithm::EcdsaSha384 => 96,
+        SignatureAlgorithm::EcdsaSha512 => 132,
+        _ => private_key.rsa_bits().unwrap_or(0).div_ceil(8),
+    };
+    let b64_len = raw_len.div_ceil(3).saturating_mul(4);
+    let pad_bytes = (3 - (raw_len % 3)) % 3;
+    b64_len.saturating_add(pad_bytes.saturating_mul(2))
+}
+
+fn check_payload_bounds(
+    payload_key: &'static str,
+    raw_payload: &str,
+    relay_state: Option<&str>,
+    policy: &SignaturePolicy,
+) -> Result<(), UrlVerifierError> {
+    if raw_payload.is_empty() {
+        return Err(UrlVerifierError::InvalidRedirectUrl(format!(
+            "{payload_key} query parameter must not be empty"
+        )));
+    }
+    let combined_len = raw_payload
+        .len()
+        .saturating_add(relay_state.map_or(0, str::len));
+    if combined_len > policy.max_xml_bytes {
+        return Err(UrlVerifierError::InvalidRedirectUrl(
+            "SAML query payload and RelayState exceed maximum allowed length".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_no_forbidden_chars(s: &str) -> Result<(), UrlVerifierError> {
+    for b in s.bytes() {
+        if b <= 0x20 || b == 0x7f {
+            return Err(UrlVerifierError::InvalidUrl(UrlError::ControlOrWhitespace));
+        }
+        if b >= 0x80 {
+            if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(UrlVerifierError::InvalidUrl(UrlError::ControlOrWhitespace));
+            }
+            return Err(UrlVerifierError::InvalidUrl(UrlError::InvalidCharacter));
+        }
+    }
+    Ok(())
+}
+
+fn reject_conflicting_or_encoded_params(
+    params: &RawSamlParams<'_>,
+) -> Result<(), UrlVerifierError> {
+    if params.saml_request.is_some() && params.saml_response.is_some() {
+        return Err(UrlVerifierError::InvalidRedirectUrl(
+            "URL must not contain both SAMLRequest and SAMLResponse".to_owned(),
+        ));
+    }
+    if params.saw_encoded_saml_name {
+        return Err(UrlVerifierError::InvalidRedirectUrl(
+            "SAML query parameter name must not be percent-encoded".to_owned(),
+        ));
+    }
+    if params.saw_case_variant_saml_name {
+        return Err(UrlVerifierError::InvalidRedirectUrl(
+            "SAML query parameter name must match canonical casing".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_crypto_key_err(err: CryptoError) -> UrlVerifierError {
+    match err {
+        CryptoError::KeyAlgorithmMismatch => UrlVerifierError::KeyAlgorithmMismatch,
+        CryptoError::KeyTooSmall { bits, min_bits } => {
+            UrlVerifierError::KeyTooSmall { bits, min_bits }
+        }
+        other => UrlVerifierError::Crypto(other),
+    }
+}
+
+/// Verified raw percent-encoded HTTP-Redirect query parameters borrowed directly from the
+/// verified input URL or query string.
+///
+/// Callers should decode [`Self::payload`] and [`Self::relay_state`] directly instead of
+/// re-parsing the original URL so they consume the exact values covered by the signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VerifiedRedirectQuery<'a> {
+    payload: &'a str,
+    relay_state: Option<&'a str>,
+    signature_algorithm: SignatureAlgorithm,
+    matched_key_index: usize,
+}
+
+impl<'a> VerifiedRedirectQuery<'a> {
+    /// Returns the raw percent-encoded `SAMLRequest` or `SAMLResponse` parameter value.
+    #[must_use]
+    pub const fn payload(&self) -> &'a str {
+        self.payload
+    }
+
+    /// Returns the raw percent-encoded `RelayState` parameter value, if present.
+    #[must_use]
+    pub const fn relay_state(&self) -> Option<&'a str> {
+        self.relay_state
+    }
+
+    /// Returns the verified signature algorithm from `SigAlg`.
+    #[must_use]
+    pub const fn signature_algorithm(&self) -> SignatureAlgorithm {
+        self.signature_algorithm
+    }
+
+    /// Returns the index in the supplied certificate or public-key list that verified the
+    /// signature (preserving the original index when [`UrlVerifier::from_certificates`] skips
+    /// certificates with unsupported or invalid public keys).
+    #[must_use]
+    pub const fn matched_key_index(&self) -> usize {
+        self.matched_key_index
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PayloadParam {
+    Request,
+    Response,
+}
+
+impl PayloadParam {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "SAMLRequest",
+            Self::Response => "SAMLResponse",
+        }
+    }
+}
+
+/// Verifies SAML 2.0 HTTP-Redirect binding signatures per SAML Bindings 2.0 §3.4.4.1.
+///
+/// Empty `SAMLRequest=` / `SAMLResponse=` values, `;` anywhere in the raw query string,
+/// percent-encoded reserved SAML parameter names, and ASCII case variants of reserved SAML
+/// parameter names are rejected.
+///
+/// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6, matching `samael`
+/// 0.1.0), accepting both low-S and high-S values. Some SAML ecosystems (for example
+/// OpenSAML/Shibboleth, Keycloak, and SimpleSAMLphp) use ASN.1 DER encoding in the
+/// HTTP-Redirect `Signature` parameter instead.
+#[derive(Clone, Debug)]
+pub struct UrlVerifier {
+    public_keys: Vec<(usize, PublicKey)>,
+    policy: SignaturePolicy,
+}
+
+impl UrlVerifier {
+    /// Creates a verifier backed by `public_key` using [`SignaturePolicy::default`].
+    #[must_use]
+    pub fn new(public_key: PublicKey) -> Self {
+        Self {
+            public_keys: vec![(0, public_key)],
+            policy: SignaturePolicy::default(),
+        }
+    }
+
+    /// Creates a verifier backed by `certificate`'s public key using [`SignaturePolicy::default`].
+    pub fn from_certificate(certificate: &Certificate) -> Result<Self, UrlVerifierError> {
+        Ok(Self::new(certificate.public_key()?.clone()))
+    }
+
+    /// Creates a verifier backed by one or more certificates' public keys using
+    /// [`SignaturePolicy::default`].
+    ///
+    /// Keys are tried in the order supplied; [`VerifiedRedirectQuery::matched_key_index`] reports
+    /// the original index in `certificates` of the first matching key, even when earlier
+    /// certificates are skipped.
+    ///
+    /// Certificates with unsupported or invalid public keys (such as an Ed25519 rollover
+    /// certificate alongside a supported RSA or EC certificate) are skipped as long as at least
+    /// one certificate yields a valid supported public key. Returns
+    /// [`UrlVerifierError::Crypto`] wrapping [`CryptoError::EmptyCertificates`] when
+    /// `certificates` is empty, or the last key-extraction error if every certificate fails.
+    pub fn from_certificates(certificates: &[Certificate]) -> Result<Self, UrlVerifierError> {
+        let mut public_keys = Vec::with_capacity(certificates.len());
+        let mut last_err = None;
+        for (idx, cert) in certificates.iter().enumerate() {
+            match cert.public_key() {
+                Ok(key) => public_keys.push((idx, key.clone())),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if public_keys.is_empty() {
+            return Err(UrlVerifierError::Crypto(
+                last_err.unwrap_or(CryptoError::EmptyCertificates),
+            ));
+        }
+        Ok(Self {
+            public_keys,
+            policy: SignaturePolicy::default(),
+        })
+    }
+
+    /// Creates a verifier backed by one or more public keys using [`SignaturePolicy::default`].
+    ///
+    /// Keys are tried in the order supplied; [`VerifiedRedirectQuery::matched_key_index`] reports
+    /// the index of the first matching key. Returns [`UrlVerifierError::Crypto`] wrapping
+    /// [`CryptoError::EmptyCertificates`] when `public_keys` is empty.
+    pub fn from_public_keys(
+        public_keys: impl Into<Vec<PublicKey>>,
+    ) -> Result<Self, UrlVerifierError> {
+        let public_keys = public_keys.into();
+        if public_keys.is_empty() {
+            return Err(UrlVerifierError::Crypto(CryptoError::EmptyCertificates));
+        }
+        Ok(Self {
+            public_keys: public_keys.into_iter().enumerate().collect(),
+            policy: SignaturePolicy::default(),
+        })
+    }
+
+    /// Replaces the signature verification policy (algorithm allowlist, minimum RSA key size,
+    /// maximum combined payload + `RelayState` byte length via
+    /// [`SignaturePolicy::max_xml_bytes`], and total URL/query byte length capped at
+    /// `max_xml_bytes` plus framing overhead).
+    #[must_use]
+    pub fn with_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Verifies an HTTP-Redirect signed `SAMLRequest` URL or URI reference.
+    pub fn verify_request_url<'a>(
+        &self,
+        signed_url: &'a str,
+    ) -> Result<VerifiedRedirectQuery<'a>, UrlVerifierError> {
+        self.verify_url(signed_url, PayloadParam::Request)
+    }
+
+    /// Verifies an HTTP-Redirect signed `SAMLResponse` URL or URI reference.
+    pub fn verify_response_url<'a>(
+        &self,
+        signed_url: &'a str,
+    ) -> Result<VerifiedRedirectQuery<'a>, UrlVerifierError> {
+        self.verify_url(signed_url, PayloadParam::Response)
+    }
+
+    /// Verifies a raw percent-encoded `SAMLRequest` query string (without leading `?` or `#`).
+    pub fn verify_request_query<'a>(
+        &self,
+        raw_query: &'a str,
+    ) -> Result<VerifiedRedirectQuery<'a>, UrlVerifierError> {
+        self.verify_query(raw_query, PayloadParam::Request)
+    }
+
+    /// Verifies a raw percent-encoded `SAMLResponse` query string (without leading `?` or `#`).
+    pub fn verify_response_query<'a>(
+        &self,
+        raw_query: &'a str,
+    ) -> Result<VerifiedRedirectQuery<'a>, UrlVerifierError> {
+        self.verify_query(raw_query, PayloadParam::Response)
+    }
+
+    fn verify_url<'a>(
+        &self,
+        signed_url: &'a str,
+        payload: PayloadParam,
+    ) -> Result<VerifiedRedirectQuery<'a>, UrlVerifierError> {
+        check_url_len(signed_url.len(), &self.policy)?;
+        check_no_forbidden_chars(signed_url)?;
+        let (_, query, _) = split_uri_query_fragment(signed_url);
+        let raw_query = query.ok_or(UrlVerifierError::MissingParameter(payload.as_str()))?;
+        self.verify_query_checked(raw_query, payload)
+    }
+
+    fn verify_query<'a>(
+        &self,
+        raw_query: &'a str,
+        payload: PayloadParam,
+    ) -> Result<VerifiedRedirectQuery<'a>, UrlVerifierError> {
+        check_url_len(raw_query.len(), &self.policy)?;
+        check_no_forbidden_chars(raw_query)?;
+        if raw_query.starts_with('?') {
+            return Err(UrlVerifierError::InvalidRedirectUrl(
+                "query string must not start with '?'".to_owned(),
+            ));
+        }
+        if raw_query.contains('#') {
+            return Err(UrlVerifierError::InvalidRedirectUrl(
+                "query string must not contain '#' fragment delimiter".to_owned(),
+            ));
+        }
+        self.verify_query_checked(raw_query, payload)
+    }
+
+    fn verify_query_checked<'a>(
+        &self,
+        raw_query: &'a str,
+        payload: PayloadParam,
+    ) -> Result<VerifiedRedirectQuery<'a>, UrlVerifierError> {
+        let params = extract_raw_saml_params(raw_query)?;
+        reject_conflicting_or_encoded_params(&params)?;
+
+        let payload_key = payload.as_str();
+        let raw_payload = match payload {
+            PayloadParam::Request => params.saml_request,
+            PayloadParam::Response => params.saml_response,
+        }
+        .ok_or(UrlVerifierError::MissingParameter(payload_key))?;
+        let raw_sig_alg = params
+            .sig_alg
+            .ok_or(UrlVerifierError::MissingParameter("SigAlg"))?;
+        let raw_signature = params
+            .signature
+            .ok_or(UrlVerifierError::MissingParameter("Signature"))?;
+
+        check_payload_bounds(payload_key, raw_payload, params.relay_state, &self.policy)?;
+        if raw_signature.len() > MAX_RAW_SIGNATURE_BYTES {
+            return Err(UrlVerifierError::InvalidRedirectUrl(
+                "Signature query parameter exceeds maximum allowed length".to_owned(),
+            ));
+        }
+        if raw_sig_alg.len() > MAX_RAW_SIG_ALG_BYTES {
+            return Err(UrlVerifierError::InvalidRedirectUrl(
+                "SigAlg query parameter exceeds maximum allowed length".to_owned(),
+            ));
+        }
+
+        let decoded_sig_alg = percent_decode_form_strict(raw_sig_alg)?;
+        let Some(sig_alg) = SignatureAlgorithm::from_uri(&decoded_sig_alg)
+            .filter(|&alg| self.policy.allows_signature(alg))
+        else {
+            return Err(UrlVerifierError::InvalidSignatureAlgorithm(decoded_sig_alg));
+        };
+
+        let mut any_eligible = false;
+        let mut saw_too_small: Option<(usize, usize)> = None;
+        let mut saw_alg_mismatch = false;
+        for (_, key) in &self.public_keys {
+            if signing::check_key_algorithm_matches(key.key_algorithm(), sig_alg).is_err() {
+                saw_alg_mismatch = true;
+                continue;
+            }
+            if let Err(CryptoError::KeyTooSmall { bits, min_bits }) =
+                self.policy.check_rsa_bits(key.rsa_bits())
+            {
+                saw_too_small.get_or_insert((bits, min_bits));
+                continue;
+            }
+            any_eligible = true;
+            break;
+        }
+        if !any_eligible {
+            if let Some((bits, min_bits)) = saw_too_small {
+                return Err(UrlVerifierError::KeyTooSmall { bits, min_bits });
+            }
+            if saw_alg_mismatch {
+                return Err(UrlVerifierError::KeyAlgorithmMismatch);
+            }
+            return Err(UrlVerifierError::Crypto(CryptoError::EmptyCertificates));
+        }
+
+        let decoded_sig_b64 = percent_decode_form_strict(raw_signature)?;
+        let signature = general_purpose::STANDARD
+            .decode(&decoded_sig_b64)
+            .map_err(|err| UrlVerifierError::InvalidBase64(err.to_string()))?;
+
+        let digest = hash_canonical_signed_query(
+            sig_alg,
+            payload_key,
+            raw_payload,
+            params.relay_state,
+            raw_sig_alg,
+        )?;
+
+        for &(key_idx, ref key) in &self.public_keys {
+            if signing::check_key_algorithm_matches(key.key_algorithm(), sig_alg).is_err() {
+                continue;
+            }
+            if self.policy.check_rsa_bits(key.rsa_bits()).is_err() {
+                continue;
+            }
+            match signing::verify_prehash(key, sig_alg, digest.as_slice(), &signature) {
+                Ok(true) => {
+                    return Ok(VerifiedRedirectQuery {
+                        payload: raw_payload,
+                        relay_state: params.relay_state,
+                        signature_algorithm: sig_alg,
+                        matched_key_index: key_idx,
+                    });
+                }
+                Ok(false) => {}
+                Err(CryptoError::KeyAlgorithmMismatch) => {}
+                Err(CryptoError::SignatureAlgorithmNotAllowed { algorithm }) => {
+                    return Err(UrlVerifierError::InvalidSignatureAlgorithm(algorithm));
+                }
+                Err(err) => return Err(UrlVerifierError::Crypto(err)),
+            }
+        }
+
+        Err(UrlVerifierError::InvalidSignature)
+    }
+}
+
+/// Signs an HTTP-Redirect SAML URL or URI reference per SAML Bindings 2.0 §3.4.4.1 without
+/// altering existing percent-encoding, unrelated query parameters, hostless URIs, or `#fragment`.
+///
+/// Delegates to [`sign_url_with`] using [`PrivateKey::default_signature_algorithm`] and
+/// [`SignaturePolicy::default`] (which enforces [`crate::DEFAULT_MIN_RSA_BITS`]). Use
+/// [`sign_url_with`] to select a different signature algorithm or policy.
+///
+/// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6, matching `samael`
+/// 0.1.0). Some SAML ecosystems (for example OpenSAML/Shibboleth, Keycloak, and SimpleSAMLphp)
+/// use ASN.1 DER encoding in the HTTP-Redirect `Signature` parameter instead.
+pub fn sign_url(unsigned_url: &str, private_key: &PrivateKey) -> Result<String, UrlVerifierError> {
+    sign_url_with(
+        unsigned_url,
+        private_key,
+        private_key.default_signature_algorithm(),
+        default_policy(),
+    )
+}
+
+/// Signs an HTTP-Redirect SAML URL or URI reference per SAML Bindings 2.0 §3.4.4.1 using
+/// `alg` and enforcing `policy` (allowed signature algorithm, key-algorithm match, minimum
+/// RSA key size, maximum combined payload + `RelayState` byte length via
+/// [`SignaturePolicy::max_xml_bytes`], and total URL/query byte length capped at
+/// `max_xml_bytes` plus framing overhead).
+pub fn sign_url_with(
+    unsigned_url: &str,
+    private_key: &PrivateKey,
+    alg: SignatureAlgorithm,
+    policy: &SignaturePolicy,
+) -> Result<String, UrlVerifierError> {
+    check_url_len(unsigned_url.len(), policy)?;
+    check_no_forbidden_chars(unsigned_url)?;
+
+    let (_, query, _) = split_uri_query_fragment(unsigned_url);
+    let raw_query = query.ok_or(UrlVerifierError::NoQueryToSign)?;
+    let params = extract_raw_saml_params(raw_query)?;
+
+    if params.sig_alg.is_some() {
+        return Err(UrlVerifierError::DuplicateParameter("SigAlg"));
+    }
+    if params.signature.is_some() {
+        return Err(UrlVerifierError::DuplicateParameter("Signature"));
+    }
+    reject_conflicting_or_encoded_params(&params)?;
+
+    let (payload_key, raw_payload) = match (params.saml_request, params.saml_response) {
+        (Some(req), _) => ("SAMLRequest", req),
+        (_, Some(resp)) => ("SAMLResponse", resp),
+        (None, None) => return Err(UrlVerifierError::NoQueryToSign),
+    };
+    check_payload_bounds(payload_key, raw_payload, params.relay_state, policy)?;
+
+    if !policy.allows_signature(alg) {
+        return Err(UrlVerifierError::InvalidSignatureAlgorithm(
+            alg.uri().to_owned(),
+        ));
+    }
+    signing::check_key_algorithm_matches(private_key.key_algorithm(), alg)
+        .map_err(map_crypto_key_err)?;
+    policy
+        .check_rsa_bits(private_key.rsa_bits())
+        .map_err(map_crypto_key_err)?;
+
+    let encoded_sig_alg = rfc3986_percent_encode(alg.uri());
+    let sep_len = usize::from(!raw_query.ends_with('&'));
+    let base_len = unsigned_url
+        .len()
+        .saturating_add(sep_len)
+        .saturating_add("SigAlg=".len() + "&Signature=".len())
+        .saturating_add(encoded_sig_alg.len());
+    check_url_len(
+        base_len.saturating_add(min_encoded_signature_len(private_key, alg)),
+        policy,
+    )?;
+
+    let digest = hash_canonical_signed_query(
+        alg,
+        payload_key,
+        raw_payload,
+        params.relay_state,
+        &encoded_sig_alg,
+    )?;
+
+    let signature = signing::sign_prehash(private_key, alg, digest.as_slice())?;
+    let encoded_signature = rfc3986_percent_encode(&encode_base64_compact(&signature));
+    check_url_len(base_len.saturating_add(encoded_signature.len()), policy)?;
+    let appended = format!("SigAlg={encoded_sig_alg}&Signature={encoded_signature}");
+    Ok(append_query_params(unsigned_url, &appended))
+}
+
+#[derive(Default)]
+struct RawSamlParams<'a> {
+    saml_request: Option<&'a str>,
+    saml_response: Option<&'a str>,
+    relay_state: Option<&'a str>,
+    sig_alg: Option<&'a str>,
+    signature: Option<&'a str>,
+    saw_encoded_saml_name: bool,
+    saw_case_variant_saml_name: bool,
+}
+
+fn set_unique_param<'a>(
+    slot: &mut Option<&'a str>,
+    value: &'a str,
+    name: &'static str,
+) -> Result<(), UrlVerifierError> {
+    if slot.replace(value).is_some() {
+        return Err(UrlVerifierError::DuplicateParameter(name));
+    }
+    Ok(())
+}
+
+fn extract_raw_saml_params(query: &str) -> Result<RawSamlParams<'_>, UrlVerifierError> {
+    let mut params = RawSamlParams::default();
+    for_each_decoded_query_param(query, |raw_key, key_name, value| {
+        let Some(value) = value else {
+            if is_reserved_saml_param(key_name) {
+                return Err(UrlVerifierError::InvalidRedirectUrl(
+                    "SAML query parameter is missing '='".to_owned(),
+                ));
+            }
+            if is_reserved_saml_param_ignore_ascii_case(key_name) {
+                params.saw_case_variant_saml_name = true;
+            }
+            return Ok(());
+        };
+        let (slot, canonical_name) = match key_name {
+            "SAMLRequest" => (&mut params.saml_request, "SAMLRequest"),
+            "SAMLResponse" => (&mut params.saml_response, "SAMLResponse"),
+            "RelayState" => (&mut params.relay_state, "RelayState"),
+            "SigAlg" => (&mut params.sig_alg, "SigAlg"),
+            "Signature" => (&mut params.signature, "Signature"),
+            other => {
+                if is_reserved_saml_param_ignore_ascii_case(other) {
+                    params.saw_case_variant_saml_name = true;
+                }
+                return Ok(());
+            }
+        };
+        set_unique_param(slot, value, canonical_name)?;
+        if raw_key != key_name {
+            params.saw_encoded_saml_name = true;
+        }
+        Ok(())
+    })
+    .map_err(|err| match err {
+        QueryParamError::Semicolon => {
+            UrlVerifierError::InvalidRedirectUrl("query string must not contain ';'".to_owned())
+        }
+        QueryParamError::Decode(err) => UrlVerifierError::InvalidUrl(err),
+        QueryParamError::Callback(err) => err,
+    })?;
+    Ok(params)
+}
+
+fn hash_canonical_signed_query(
+    alg: SignatureAlgorithm,
+    payload_key: &str,
+    raw_payload: &str,
+    raw_relay_state: Option<&str>,
+    raw_sig_alg: &str,
+) -> Result<DigestBytes, CryptoError> {
+    let mut hasher = Hasher::new(alg.digest())?;
+    hasher.update(payload_key.as_bytes());
+    hasher.update(b"=");
+    hasher.update(raw_payload.as_bytes());
+    if let Some(relay_state) = raw_relay_state {
+        hasher.update(b"&RelayState=");
+        hasher.update(relay_state.as_bytes());
+    }
+    hasher.update(b"&SigAlg=");
+    hasher.update(raw_sig_alg.as_bytes());
+    Ok(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::KeySpec;
+
+    const IDP_KEY_DER: &[u8] = include_bytes!("../../../test_vectors/idp_private_key.der");
+    const IDP_CERT_DER: &[u8] = include_bytes!("../../../test_vectors/idp_cert.der");
+    const SMALL_KEY_DER: &[u8] = include_bytes!("../../../test_vectors/private.der");
+    const SMALL_CERT_DER: &[u8] = include_bytes!("../../../test_vectors/public.der");
+    const EC_KEY_PEM: &[u8] = include_bytes!("../../../test_vectors/ec_private.pem");
+    const EC_CERT_DER: &[u8] = include_bytes!("../../../test_vectors/ec_cert.der");
+
+    fn rsa_pair() -> (PrivateKey, UrlVerifier) {
+        let key = PrivateKey::from_rsa_pkcs1_der(IDP_KEY_DER).unwrap();
+        let cert = Certificate::from_der(IDP_CERT_DER).unwrap();
+        (key, UrlVerifier::from_certificate(&cert).unwrap())
+    }
+
+    fn ec_pair() -> (PrivateKey, UrlVerifier) {
+        let key = PrivateKey::from_pem(EC_KEY_PEM).unwrap();
+        let cert = Certificate::from_der(EC_CERT_DER).unwrap();
+        (key, UrlVerifier::from_certificate(&cert).unwrap())
+    }
+
+    #[test]
+    fn rsa_and_ecdsa_round_trip_request_response_and_query() {
+        let (rsa_key, rsa_verifier) = rsa_pair();
+        let signed_req = sign_url(
+            "https://idp.example.com/sso?SAMLRequest=abc%2Bdef#frag",
+            &rsa_key,
+        )
+        .unwrap();
+        assert!(signed_req.ends_with("#frag"));
+        let verified_req = rsa_verifier.verify_request_url(&signed_req).unwrap();
+        assert_eq!(verified_req.payload(), "abc%2Bdef");
+        assert_eq!(verified_req.relay_state(), None);
+        assert_eq!(
+            verified_req.signature_algorithm(),
+            SignatureAlgorithm::RsaSha256
+        );
+        let (_, query, _) = split_uri_query_fragment(&signed_req);
+        assert_eq!(
+            rsa_verifier.verify_request_query(query.unwrap()).unwrap(),
+            verified_req
+        );
+        let uri_ref = signed_req.strip_prefix("https://idp.example.com").unwrap();
+        assert_eq!(
+            rsa_verifier.verify_request_url(uri_ref).unwrap(),
+            verified_req
+        );
+
+        let (ec_key, ec_verifier) = ec_pair();
+        let signed_resp = sign_url(
+            "https://sp.example.com/slo?SAMLResponse=xyz%3D&RelayState=home%20page",
+            &ec_key,
+        )
+        .unwrap();
+        let verified_resp = ec_verifier.verify_response_url(&signed_resp).unwrap();
+        assert_eq!(verified_resp.payload(), "xyz%3D");
+        assert_eq!(verified_resp.relay_state(), Some("home%20page"));
+        assert_eq!(
+            verified_resp.signature_algorithm(),
+            SignatureAlgorithm::EcdsaSha256
+        );
+
+        let (_, resp_query, _) = split_uri_query_fragment(&signed_resp);
+        let raw_sig = extract_raw_saml_params(resp_query.unwrap())
+            .unwrap()
+            .signature
+            .unwrap();
+        let sig_bytes = general_purpose::STANDARD
+            .decode(percent_decode_form_strict(raw_sig).unwrap())
+            .unwrap();
+        assert_eq!(sig_bytes.len(), 64);
+    }
+
+    #[test]
+    fn ecdsa_p384_and_p521_round_trip_and_rsa_sha384_512() {
+        for (spec, expected_alg, expected_len) in [
+            (KeySpec::EcP384, SignatureAlgorithm::EcdsaSha384.uri(), 96),
+            (KeySpec::EcP521, SignatureAlgorithm::EcdsaSha512.uri(), 132),
+        ] {
+            let key = PrivateKey::generate(spec).unwrap();
+            let verifier = UrlVerifier::new(key.public_key());
+            let signed = sign_url(
+                "https://idp.example.com/sso?SAMLRequest=abc&RelayState=st",
+                &key,
+            )
+            .unwrap();
+            let (_, query, _) = split_uri_query_fragment(&signed);
+            let params = extract_raw_saml_params(query.unwrap()).unwrap();
+            assert_eq!(
+                percent_decode_form_strict(params.sig_alg.unwrap()).unwrap(),
+                expected_alg
+            );
+            let sig_bytes = general_purpose::STANDARD
+                .decode(percent_decode_form_strict(params.signature.unwrap()).unwrap())
+                .unwrap();
+            assert_eq!(sig_bytes.len(), expected_len);
+            verifier.verify_request_url(&signed).unwrap();
+        }
+
+        let (rsa_key, rsa_verifier) = rsa_pair();
+        for alg in [SignatureAlgorithm::RsaSha384, SignatureAlgorithm::RsaSha512] {
+            let encoded_alg = rfc3986_percent_encode(alg.uri());
+            let to_sign = format!("SAMLRequest=payload&SigAlg={encoded_alg}");
+            let sig = signing::sign(&rsa_key, alg, to_sign.as_bytes()).unwrap();
+            let url = format!(
+                "https://idp.example.com/sso?{to_sign}&Signature={}",
+                rfc3986_percent_encode(&encode_base64_compact(&sig))
+            );
+            rsa_verifier.verify_request_url(&url).unwrap();
+        }
+    }
+
+    #[test]
+    fn preserves_raw_encoding_apostrophe_and_hostless_uri() {
+        let (rsa_key, rsa_verifier) = rsa_pair();
+        let url =
+            "https://idp.example.com/sso?tenant=1&RelayState=foo%20bar&SAMLRequest=abc%2bdef%3d";
+        let signed = sign_url(url, &rsa_key).unwrap();
+        let (_, query, _) = split_uri_query_fragment(&signed);
+        let query = query.unwrap();
+        assert!(query.starts_with("tenant=1&RelayState=foo%20bar&SAMLRequest=abc%2bdef%3d&"));
+        rsa_verifier.verify_request_url(&signed).unwrap();
+
+        let uppercased = format!(
+            "https://idp.example.com/sso?{}",
+            query.replace("%2b", "%2B")
+        );
+        assert!(matches!(
+            rsa_verifier.verify_request_url(&uppercased),
+            Err(UrlVerifierError::InvalidSignature)
+        ));
+
+        let encoded_alg = rfc3986_percent_encode(SignatureAlgorithm::RsaSha256.uri());
+        let to_sign = format!("SAMLRequest=abc&RelayState=a'b&SigAlg={encoded_alg}");
+        let sig = rfc3986_percent_encode(&encode_base64_compact(
+            &signing::sign(&rsa_key, SignatureAlgorithm::RsaSha256, to_sign.as_bytes()).unwrap(),
+        ));
+        let uri = format!("/sso?{to_sign}&Signature={sig}#ignored?SAMLResponse=evil");
+        rsa_verifier.verify_request_url(&uri).unwrap();
+
+        let urn_signed = sign_url("urn:example:saml?SAMLRequest=abc", &rsa_key).unwrap();
+        rsa_verifier.verify_request_url(&urn_signed).unwrap();
+    }
+
+    #[test]
+    fn rejects_controls_fragments_oversize_sig_duplicates_and_small_keys() {
+        let (rsa_key, verifier) = rsa_pair();
+        let encoded_alg = rfc3986_percent_encode(SignatureAlgorithm::RsaSha256.uri());
+
+        for bad_char in [' ', '\t', '\r', '\n', '\x00', '\x7f'] {
+            let bad = format!("/sso?SAMLRequest=ab{bad_char}c&SigAlg={encoded_alg}&Signature=AA==");
+            assert!(matches!(
+                verifier.verify_request_url(&bad),
+                Err(UrlVerifierError::InvalidUrl(_))
+            ));
+            assert!(matches!(
+                sign_url(&bad, &rsa_key),
+                Err(UrlVerifierError::InvalidUrl(_))
+            ));
+        }
+
+        // `verify_*_query` rejects `#` and oversized `Signature`.
+        assert!(matches!(
+            verifier.verify_request_query(&format!(
+                "SAMLRequest=a&SigAlg={encoded_alg}&Signature=AA==#frag"
+            )),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        let huge_sig = "A".repeat(MAX_RAW_SIGNATURE_BYTES + 1);
+        assert!(matches!(
+            verifier.verify_request_query(&format!(
+                "SAMLRequest=a&SigAlg={encoded_alg}&Signature={huge_sig}"
+            )),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+
+        let huge_alg = "a".repeat(MAX_RAW_SIG_ALG_BYTES + 1);
+        assert!(matches!(
+            verifier
+                .verify_request_query(&format!("SAMLRequest=a&SigAlg={huge_alg}&Signature=AA==")),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+
+        for (query, expected) in [
+            (
+                "SAMLRequest=a&%53AMLRequest=b&SigAlg=x&Signature=AA==",
+                "SAMLRequest",
+            ),
+            (
+                "%53AMLRequest=a&SAMLRequest=b&SigAlg=x&Signature=AA==",
+                "SAMLRequest",
+            ),
+            ("SAMLRequest=a&SigAlg=x&SigAlg=y&Signature=AA==", "SigAlg"),
+            (
+                "SAMLRequest=a&SigAlg=x&Signature=AA==&Signature=BB==",
+                "Signature",
+            ),
+        ] {
+            assert!(matches!(
+                verifier.verify_request_query(query),
+                Err(UrlVerifierError::DuplicateParameter(p)) if p == expected
+            ));
+        }
+
+        assert!(matches!(
+            verifier.verify_request_query("SAMLRequest=a&SAMLResponse=b&SigAlg=x&Signature=AA=="),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        // Bare reserved SAML parameters (plain or percent-encoded) are rejected.
+        for bare in ["SAMLRequest", "%53AMLRequest", "SAMLRequest=a&RelayState"] {
+            assert!(matches!(
+                verifier.verify_request_query(&format!("{bare}&SigAlg=x&Signature=AA==")),
+                Err(UrlVerifierError::InvalidRedirectUrl(_))
+            ));
+            assert!(matches!(
+                sign_url(&format!("/sso?{bare}"), &rsa_key),
+                Err(UrlVerifierError::InvalidRedirectUrl(_))
+            ));
+        }
+
+        // Lone percent-encoded SAML parameter name is rejected (while duplicates keep precedence).
+        assert!(matches!(
+            verifier.verify_request_query(&format!(
+                "%53AMLRequest=abc&SigAlg={encoded_alg}&Signature=AA=="
+            )),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        assert!(matches!(
+            sign_url("/sso?%53AMLRequest=abc", &rsa_key),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+
+        // Valueless non-SAML query parameters are preserved and accepted.
+        let with_bare_flag = sign_url(
+            "https://idp.example.com/sso?bareflag&SAMLRequest=abc&other",
+            &rsa_key,
+        )
+        .unwrap();
+        assert!(with_bare_flag.contains("?bareflag&SAMLRequest=abc&other&SigAlg="));
+        verifier.verify_request_url(&with_bare_flag).unwrap();
+        assert!(matches!(
+            verifier.verify_request_query(&format!(
+                "SAMLRequest=abc&SigAlg={encoded_alg}&Signature=AA+A"
+            )),
+            Err(UrlVerifierError::InvalidBase64(_))
+        ));
+
+        // 1024-bit RSA key is rejected by default `sign_url`, allowed via `sign_url_with`,
+        // rejected by default verifier policy, and accepted with `min_rsa_bits(1024)`.
+        let small_key = PrivateKey::from_rsa_pkcs1_der(SMALL_KEY_DER).unwrap();
+        let small_cert = Certificate::from_der(SMALL_CERT_DER).unwrap();
+        assert!(matches!(
+            sign_url("https://idp.example.com/sso?SAMLRequest=abc", &small_key),
+            Err(UrlVerifierError::KeyTooSmall {
+                bits: 1024,
+                min_bits: 2048
+            })
+        ));
+        let legacy_policy = SignaturePolicy::default().with_min_rsa_bits(1024);
+        let small_signed = sign_url_with(
+            "https://idp.example.com/sso?SAMLRequest=abc",
+            &small_key,
+            SignatureAlgorithm::RsaSha256,
+            &legacy_policy,
+        )
+        .unwrap();
+        let small_verifier = UrlVerifier::from_certificate(&small_cert).unwrap();
+        assert!(matches!(
+            small_verifier.verify_request_url(&small_signed),
+            Err(UrlVerifierError::KeyTooSmall {
+                bits: 1024,
+                min_bits: 2048
+            })
+        ));
+        small_verifier
+            .with_policy(legacy_policy)
+            .verify_request_url(&small_signed)
+            .unwrap();
+
+        // Algorithm mismatch is reported before minimum RSA key size.
+        let encoded_ec_alg = rfc3986_percent_encode(SignatureAlgorithm::EcdsaSha256.uri());
+        assert!(matches!(
+            UrlVerifier::new(small_key.public_key()).verify_request_query(&format!(
+                "SAMLRequest=abc&SigAlg={encoded_ec_alg}&Signature=AA=="
+            )),
+            Err(UrlVerifierError::KeyAlgorithmMismatch)
+        ));
+    }
+
+    #[test]
+    fn accepts_high_s_ecdsa_signatures() {
+        use p256::elliptic_curve::scalar::IsHigh as _;
+
+        macro_rules! check_high_s {
+            ($spec:expr, $alg:expr, $sig_ty:ty) => {{
+                let key = PrivateKey::generate($spec).unwrap();
+                let verifier = UrlVerifier::new(key.public_key());
+                let encoded_alg = rfc3986_percent_encode($alg.uri());
+                let to_sign = format!("SAMLRequest=abc&SigAlg={encoded_alg}");
+                let raw = signing::sign(&key, $alg, to_sign.as_bytes()).unwrap();
+                let sig = <$sig_ty>::from_slice(&raw).unwrap();
+                let (r, s) = sig.split_scalars();
+                let high_s = if bool::from(s.is_high()) { s } else { -s };
+                assert!(bool::from(high_s.is_high()));
+                let high_sig = <$sig_ty>::from_scalars(r, high_s).unwrap();
+                let encoded_sig =
+                    rfc3986_percent_encode(&encode_base64_compact(&high_sig.to_bytes()));
+                let url = format!("https://idp.example.com/sso?{to_sign}&Signature={encoded_sig}");
+                verifier.verify_request_url(&url).unwrap();
+            }};
+        }
+
+        check_high_s!(
+            KeySpec::EcP256,
+            SignatureAlgorithm::EcdsaSha256,
+            p256::ecdsa::Signature
+        );
+        check_high_s!(
+            KeySpec::EcP384,
+            SignatureAlgorithm::EcdsaSha384,
+            p384::ecdsa::Signature
+        );
+        check_high_s!(
+            KeySpec::EcP521,
+            SignatureAlgorithm::EcdsaSha512,
+            p521::ecdsa::Signature
+        );
+    }
+
+    #[test]
+    fn edge_cases_empty_values_malformed_keys_algorithms_and_c1_controls() {
+        let (rsa_key, rsa_verifier) = rsa_pair();
+        let (ec_key, ec_verifier) = ec_pair();
+        let encoded_rsa_alg = rfc3986_percent_encode(SignatureAlgorithm::RsaSha256.uri());
+
+        // Empty SAMLRequest= / SAMLResponse= are rejected on both sign and verify.
+        assert!(matches!(
+            sign_url("https://idp.example.com/sso?SAMLRequest=", &rsa_key),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        assert!(matches!(
+            sign_url("https://idp.example.com/sso?SAMLResponse=", &rsa_key),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        let empty_to_sign = format!("SAMLRequest=&SigAlg={encoded_rsa_alg}");
+        let empty_sig = rfc3986_percent_encode(&encode_base64_compact(
+            &signing::sign(
+                &rsa_key,
+                SignatureAlgorithm::RsaSha256,
+                empty_to_sign.as_bytes(),
+            )
+            .unwrap(),
+        ));
+        assert!(matches!(
+            rsa_verifier.verify_request_query(&format!("{empty_to_sign}&Signature={empty_sig}")),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+
+        // Empty SigAlg= and Signature= are rejected.
+        assert!(matches!(
+            rsa_verifier.verify_request_query("SAMLRequest=abc&SigAlg=&Signature=AA=="),
+            Err(UrlVerifierError::InvalidSignatureAlgorithm(alg)) if alg.is_empty()
+        ));
+        assert!(matches!(
+            rsa_verifier.verify_request_query(&format!(
+                "SAMLRequest=abc&SigAlg={encoded_rsa_alg}&Signature="
+            )),
+            Err(UrlVerifierError::InvalidSignature)
+        ));
+
+        // RelayState= (empty) vs absent produce distinct signatures and are not interchangeable.
+        let without_rs = sign_url("https://idp.example.com/sso?SAMLRequest=abc", &ec_key).unwrap();
+        let with_empty_rs = sign_url(
+            "https://idp.example.com/sso?SAMLRequest=abc&RelayState=",
+            &ec_key,
+        )
+        .unwrap();
+        let sig_without = extract_raw_saml_params(split_uri_query_fragment(&without_rs).1.unwrap())
+            .unwrap()
+            .signature
+            .unwrap();
+        let sig_with_empty =
+            extract_raw_saml_params(split_uri_query_fragment(&with_empty_rs).1.unwrap())
+                .unwrap()
+                .signature
+                .unwrap();
+        assert_ne!(sig_without, sig_with_empty);
+        ec_verifier.verify_request_url(&without_rs).unwrap();
+        ec_verifier.verify_request_url(&with_empty_rs).unwrap();
+        assert!(matches!(
+            ec_verifier.verify_request_url(&with_empty_rs.replace("&RelayState=", "")),
+            Err(UrlVerifierError::InvalidSignature)
+        ));
+
+        // Empty segments (`&&`) are ignored without corrupting signing or verification.
+        let empty_segs =
+            sign_url("https://idp.example.com/sso?&&SAMLRequest=abc&&", &rsa_key).unwrap();
+        rsa_verifier.verify_request_url(&empty_segs).unwrap();
+
+        // Malformed percent-encoding in non-SAML keys is rejected.
+        for bad_key in ["foo%ZZ=1", "foo%ZZ"] {
+            assert!(matches!(
+                rsa_verifier.verify_request_query(&format!(
+                    "{bad_key}&SAMLRequest=abc&SigAlg={encoded_rsa_alg}&Signature=AA=="
+                )),
+                Err(UrlVerifierError::InvalidUrl(_))
+            ));
+            assert!(matches!(
+                sign_url(&format!("/sso?{bad_key}&SAMLRequest=abc"), &rsa_key),
+                Err(UrlVerifierError::InvalidUrl(_))
+            ));
+        }
+
+        // Trailing `&` does not double separators; pre-existing SigAlg/Signature are rejected.
+        let trailing_amp =
+            sign_url("https://idp.example.com/sso?SAMLRequest=abc&", &rsa_key).unwrap();
+        assert!(trailing_amp.contains("?SAMLRequest=abc&SigAlg="));
+        rsa_verifier.verify_request_url(&trailing_amp).unwrap();
+        assert!(matches!(
+            sign_url("/sso?SAMLRequest=abc&%53igAlg=x", &rsa_key),
+            Err(UrlVerifierError::DuplicateParameter("SigAlg"))
+        ));
+        assert!(matches!(
+            sign_url("/sso?SAMLRequest=abc&Signature=x", &rsa_key),
+            Err(UrlVerifierError::DuplicateParameter("Signature"))
+        ));
+
+        // Leading `?` in query is rejected as InvalidRedirectUrl; `#?SAMLRequest=...` fragment is ignored.
+        assert!(matches!(
+            rsa_verifier.verify_request_query(&format!(
+                "?SAMLRequest=abc&SigAlg={encoded_rsa_alg}&Signature=AA=="
+            )),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        assert!(matches!(
+            rsa_verifier.verify_request_query(&format!(
+                "?SAMLRequest=evil&SAMLRequest=good&SigAlg={encoded_rsa_alg}&Signature=AA=="
+            )),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        assert!(matches!(
+            rsa_verifier.verify_request_url(&format!(
+                "https://idp.example.com/sso#?SAMLRequest=abc&SigAlg={encoded_rsa_alg}&Signature=AA=="
+            )),
+            Err(UrlVerifierError::MissingParameter("SAMLRequest"))
+        ));
+
+        // KeyAlgorithmMismatch and disallowed RsaSha224 / RsaSha1.
+        let rsa_signed = sign_url("https://idp.example.com/sso?SAMLRequest=abc", &rsa_key).unwrap();
+        assert!(matches!(
+            ec_verifier.verify_request_url(&rsa_signed),
+            Err(UrlVerifierError::KeyAlgorithmMismatch)
+        ));
+        assert!(matches!(
+            rsa_verifier.verify_request_url(&without_rs),
+            Err(UrlVerifierError::KeyAlgorithmMismatch)
+        ));
+        for disallowed in [SignatureAlgorithm::RsaSha224, SignatureAlgorithm::RsaSha1] {
+            let enc = rfc3986_percent_encode(disallowed.uri());
+            assert!(matches!(
+                rsa_verifier.verify_request_query(&format!(
+                    "SAMLRequest=abc&SigAlg={enc}&Signature=AA=="
+                )),
+                Err(UrlVerifierError::InvalidSignatureAlgorithm(alg)) if alg == disallowed.uri()
+            ));
+        }
+
+        // C1 control characters, non-ASCII whitespace, and printable non-ASCII are rejected.
+        for bad_char in ['\u{0080}', '\u{0085}', '\u{009f}', '\u{00a0}'] {
+            let bad_query =
+                format!("SAMLRequest=ab{bad_char}c&SigAlg={encoded_rsa_alg}&Signature=AA==");
+            let bad_url = format!("/sso?{bad_query}");
+            assert!(matches!(
+                rsa_verifier.verify_request_url(&bad_url),
+                Err(UrlVerifierError::InvalidUrl(_))
+            ));
+            assert!(matches!(
+                rsa_verifier.verify_request_query(&bad_query),
+                Err(UrlVerifierError::InvalidUrl(_))
+            ));
+            assert!(matches!(
+                sign_url(&bad_url, &rsa_key),
+                Err(UrlVerifierError::InvalidUrl(_))
+            ));
+        }
+
+        let non_ascii_query =
+            format!("SAMLRequest=abc&RelayState=café&SigAlg={encoded_rsa_alg}&Signature=AA==");
+        let non_ascii_url = format!("/sso?{non_ascii_query}");
+        assert!(matches!(
+            rsa_verifier.verify_request_url(&non_ascii_url),
+            Err(UrlVerifierError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            rsa_verifier.verify_request_query(&non_ascii_query),
+            Err(UrlVerifierError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            sign_url(&non_ascii_url, &rsa_key),
+            Err(UrlVerifierError::InvalidUrl(UrlError::InvalidCharacter))
+        ));
+    }
+
+    #[test]
+    fn multi_key_semicolon_case_variant_oversize_and_sign_url_with() {
+        let (rsa_key, rsa_verifier) = rsa_pair();
+        let (ec_key, _) = ec_pair();
+        let rsa_cert = Certificate::from_der(IDP_CERT_DER).unwrap();
+        let ec_cert = Certificate::from_der(EC_CERT_DER).unwrap();
+        let encoded_rsa_alg = rfc3986_percent_encode(SignatureAlgorithm::RsaSha256.uri());
+
+        // `from_certificates` and `from_public_keys` verify against any matching key and reject empty.
+        assert!(matches!(
+            UrlVerifier::from_certificates(&[]),
+            Err(UrlVerifierError::Crypto(CryptoError::EmptyCertificates))
+        ));
+        assert!(matches!(
+            UrlVerifier::from_public_keys(Vec::new()),
+            Err(UrlVerifierError::Crypto(CryptoError::EmptyCertificates))
+        ));
+        let multi = UrlVerifier::from_certificates(&[rsa_cert, ec_cert]).unwrap();
+        let signed_ec = sign_url(
+            "https://idp.example.com/sso?SAMLRequest=abc&RelayState=rs",
+            &ec_key,
+        )
+        .unwrap();
+        let signed_rsa384 = sign_url_with(
+            "https://idp.example.com/sso?SAMLRequest=def",
+            &rsa_key,
+            SignatureAlgorithm::RsaSha384,
+            default_policy(),
+        )
+        .unwrap();
+        assert_eq!(
+            multi
+                .verify_request_url(&signed_ec)
+                .unwrap()
+                .signature_algorithm(),
+            SignatureAlgorithm::EcdsaSha256
+        );
+        assert_eq!(
+            multi
+                .verify_request_url(&signed_rsa384)
+                .unwrap()
+                .signature_algorithm(),
+            SignatureAlgorithm::RsaSha384
+        );
+
+        // `sign_url_with` rejects disallowed algorithm and mismatched key algorithm.
+        assert!(matches!(
+            sign_url_with(
+                "https://idp.example.com/sso?SAMLRequest=def",
+                &rsa_key,
+                SignatureAlgorithm::RsaSha224,
+                default_policy(),
+            ),
+            Err(UrlVerifierError::InvalidSignatureAlgorithm(_))
+        ));
+        assert!(matches!(
+            sign_url_with(
+                "https://idp.example.com/sso?SAMLRequest=def",
+                &ec_key,
+                SignatureAlgorithm::RsaSha256,
+                default_policy(),
+            ),
+            Err(UrlVerifierError::KeyAlgorithmMismatch)
+        ));
+
+        // `;` anywhere in raw query string is rejected (including in values).
+        for bad_q in [
+            format!("SAMLRequest=abc;evil=1&SigAlg={encoded_rsa_alg}&Signature=AA=="),
+            format!("foo=1;SAMLRequest=abc&SigAlg={encoded_rsa_alg}&Signature=AA=="),
+        ] {
+            assert!(matches!(
+                rsa_verifier.verify_request_query(&bad_q),
+                Err(UrlVerifierError::InvalidRedirectUrl(_))
+            ));
+            assert!(matches!(
+                sign_url(&format!("/sso?{bad_q}"), &rsa_key),
+                Err(UrlVerifierError::InvalidRedirectUrl(_))
+            ));
+        }
+
+        // Case-variant reserved SAML parameter names are rejected (with or without `=`).
+        for variant in [
+            "samlrequest=abc",
+            "SamlResponse=abc",
+            "SAMLRequest=abc&relaystate=1",
+            "SAMLRequest=abc&sigalg=x",
+            "SAMLRequest=abc&signature=x",
+            "SAMLRequest=abc&samlrequest",
+            "SAMLRequest=abc&%73amlrequest=1",
+        ] {
+            assert!(matches!(
+                rsa_verifier.verify_request_query(&format!(
+                    "{variant}&SigAlg={encoded_rsa_alg}&Signature=AA=="
+                )),
+                Err(UrlVerifierError::InvalidRedirectUrl(_))
+            ));
+            assert!(matches!(
+                sign_url(&format!("/sso?{variant}"), &rsa_key),
+                Err(UrlVerifierError::InvalidRedirectUrl(_))
+            ));
+        }
+
+        // Combined payload + RelayState length is bounded by `policy.max_xml_bytes`.
+        let small_limit = SignaturePolicy::default().with_max_xml_bytes(10);
+        assert!(matches!(
+            sign_url_with(
+                "https://idp.example.com/sso?SAMLRequest=123456&RelayState=78901",
+                &rsa_key,
+                SignatureAlgorithm::RsaSha256,
+                &small_limit,
+            ),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        let ok_signed = sign_url(
+            "https://idp.example.com/sso?SAMLRequest=123456&RelayState=78901",
+            &rsa_key,
+        )
+        .unwrap();
+        assert!(matches!(
+            rsa_verifier
+                .clone()
+                .with_policy(small_limit)
+                .verify_request_url(&ok_signed),
+            Err(UrlVerifierError::InvalidRedirectUrl(_))
+        ));
+        assert_eq!(
+            UrlVerifierError::KeyAlgorithmMismatch.to_string(),
+            "Key type does not match signature algorithm"
+        );
+    }
+
+    fn ed25519_cert() -> Certificate {
+        use der::Encode as _;
+        use der::asn1::BitStringRef;
+        use spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
+
+        let ed_spki = SubjectPublicKeyInfoRef {
+            algorithm: AlgorithmIdentifierRef {
+                oid: der::oid::ObjectIdentifier::new_unwrap("1.3.101.112"),
+                parameters: None,
+            },
+            subject_public_key: BitStringRef::from_bytes(&[0x42u8; 32]).unwrap(),
+        }
+        .to_der()
+        .unwrap();
+
+        let cert_der =
+            crate::x509::tests::build_test_cert(IDP_CERT_DER, None, Some(&ed_spki), None);
+        let cert = Certificate::from_der(cert_der).unwrap();
+        assert!(matches!(
+            cert.public_key(),
+            Err(CryptoError::UnsupportedKeyAlgorithm { ref oid }) if oid == "1.3.101.112"
+        ));
+        cert
+    }
+
+    #[test]
+    fn from_certificates_skips_unsupported_key_and_preserves_matched_key_index() {
+        let (rsa_key, _) = rsa_pair();
+        let (ec_key, _) = ec_pair();
+        let rsa_cert = Certificate::from_der(IDP_CERT_DER).unwrap();
+        let ec_cert = Certificate::from_der(EC_CERT_DER).unwrap();
+        let ed_cert = ed25519_cert();
+
+        assert!(matches!(
+            UrlVerifier::from_certificates(std::slice::from_ref(&ed_cert)),
+            Err(UrlVerifierError::Crypto(
+                CryptoError::UnsupportedKeyAlgorithm { ref oid }
+            )) if oid == "1.3.101.112"
+        ));
+
+        let verifier = UrlVerifier::from_certificates(&[ed_cert, rsa_cert, ec_cert]).unwrap();
+        let signed_rsa = sign_url("https://idp.example.com/sso?SAMLRequest=abc", &rsa_key).unwrap();
+        let signed_ec = sign_url("https://idp.example.com/sso?SAMLRequest=abc", &ec_key).unwrap();
+        assert_eq!(
+            verifier
+                .verify_request_url(&signed_rsa)
+                .unwrap()
+                .matched_key_index(),
+            1
+        );
+        assert_eq!(
+            verifier
+                .verify_request_url(&signed_ec)
+                .unwrap()
+                .matched_key_index(),
+            2
+        );
+
+        let via_array =
+            UrlVerifier::from_public_keys([rsa_key.public_key(), ec_key.public_key()]).unwrap();
+        assert_eq!(
+            via_array
+                .verify_request_url(&signed_rsa)
+                .unwrap()
+                .matched_key_index(),
+            0
+        );
+        assert_eq!(
+            via_array
+                .verify_request_url(&signed_ec)
+                .unwrap()
+                .matched_key_index(),
+            1
+        );
+    }
+
+    #[test]
+    fn enforces_total_url_and_query_length_cap() {
+        let (rsa_key, verifier) = rsa_pair();
+        let policy = SignaturePolicy::default().with_max_xml_bytes(64);
+        let bounded = verifier.with_policy(policy.clone());
+        let max_len = policy.max_xml_bytes.saturating_add(MAX_URL_OVERHEAD_BYTES);
+
+        // A valid URL with maximum payload + RelayState still fits comfortably under the cap.
+        let payload = "a".repeat(32);
+        let relay = "b".repeat(32);
+        let unsigned_max =
+            format!("https://idp.example.com/sso?SAMLResponse={payload}&RelayState={relay}");
+        let signed_max = sign_url_with(
+            &unsigned_max,
+            &rsa_key,
+            SignatureAlgorithm::RsaSha256,
+            &policy,
+        )
+        .unwrap();
+        assert!(signed_max.len() <= max_len);
+        assert_eq!(
+            bounded.verify_response_url(&signed_max).unwrap().payload(),
+            payload
+        );
+
+        // Max-size SAMLResponse + RelayState + SigAlg + Signature fits within the total cap.
+        let max_sig_alg = "c".repeat(MAX_RAW_SIG_ALG_BYTES);
+        let max_sig = "A".repeat(MAX_RAW_SIGNATURE_BYTES);
+        let maxed_query = format!(
+            "SAMLResponse={payload}&RelayState={relay}&SigAlg={max_sig_alg}&Signature={max_sig}"
+        );
+        assert!(maxed_query.len() <= max_len);
+        assert!(matches!(
+            bounded.verify_response_query(&maxed_query),
+            Err(UrlVerifierError::InvalidSignatureAlgorithm(_))
+        ));
+
+        // Exact max_len bypasses the total length cap; max_len + 1 is rejected even when
+        // SAMLRequest itself is tiny and extra padding sits in another parameter.
+        let prefix_query = "SAMLRequest=a&pad=";
+        let exact_query = format!("{prefix_query}{}", "x".repeat(max_len - prefix_query.len()));
+        assert_eq!(exact_query.len(), max_len);
+        assert!(matches!(
+            bounded.verify_request_query(&exact_query),
+            Err(UrlVerifierError::MissingParameter("SigAlg"))
+        ));
+        let over_query = format!("{exact_query}x");
+        assert!(matches!(
+            bounded.verify_request_query(&over_query),
+            Err(UrlVerifierError::InvalidRedirectUrl(msg))
+                if msg.contains("maximum allowed length")
+        ));
+
+        let prefix_url = "https://idp.example.com/sso?SAMLRequest=a&pad=";
+        let over_url = format!("{prefix_url}{}", "x".repeat(max_len + 1 - prefix_url.len()));
+        assert!(matches!(
+            bounded.verify_request_url(&over_url),
+            Err(UrlVerifierError::InvalidRedirectUrl(msg))
+                if msg.contains("maximum allowed length")
+        ));
+        assert!(matches!(
+            sign_url_with(&over_url, &rsa_key, SignatureAlgorithm::RsaSha256, &policy),
+            Err(UrlVerifierError::InvalidRedirectUrl(msg))
+                if msg.contains("maximum allowed length")
+        ));
+
+        // An unsigned URL at exact max_len would overflow once SigAlg and Signature are
+        // appended, so sign_url_with rejects it instead of emitting an unverifiable URL.
+        let exact_url = format!("{prefix_url}{}", "x".repeat(max_len - prefix_url.len()));
+        assert_eq!(exact_url.len(), max_len);
+        assert!(matches!(
+            sign_url_with(&exact_url, &rsa_key, SignatureAlgorithm::RsaSha256, &policy),
+            Err(UrlVerifierError::InvalidRedirectUrl(msg))
+                if msg.contains("maximum allowed length")
+        ));
+    }
+
+    #[test]
+    fn min_encoded_signature_len_lower_bound_and_precheck() {
+        let (rsa_key, _) = rsa_pair();
+        let (p256_key, _) = ec_pair();
+        let p384_key = PrivateKey::generate(KeySpec::EcP384).unwrap();
+        let p521_key = PrivateKey::generate(KeySpec::EcP521).unwrap();
+
+        let small_rsa_key = PrivateKey::from_rsa_pkcs1_der(SMALL_KEY_DER).unwrap();
+        let rsa_2048_key = PrivateKey::generate(KeySpec::Rsa2048).unwrap();
+        let policy = SignaturePolicy::default().with_max_xml_bytes(64);
+        let max_len = policy.max_xml_bytes.saturating_add(MAX_URL_OVERHEAD_BYTES);
+        let prefix = "https://idp.example.com/sso?SAMLRequest=a&pad=";
+
+        // Cover all three `raw_len % 3` padding classes (RSA-1024: 128 % 3 == 2 -> 174;
+        // RSA-2048: 256 % 3 == 1 -> 348; RSA-3072 / P-384 / P-521: 0; P-256: 64 % 3 == 1 -> 92).
+        assert_eq!(
+            min_encoded_signature_len(&small_rsa_key, SignatureAlgorithm::RsaSha256),
+            174
+        );
+        assert_eq!(
+            min_encoded_signature_len(&rsa_2048_key, SignatureAlgorithm::RsaSha256),
+            348
+        );
+
+        for (key, alg, expected_min_len) in [
+            (&rsa_key, SignatureAlgorithm::RsaSha256, 512),
+            (&p256_key, SignatureAlgorithm::EcdsaSha256, 92),
+            (&p384_key, SignatureAlgorithm::EcdsaSha384, 128),
+            (&p521_key, SignatureAlgorithm::EcdsaSha512, 176),
+        ] {
+            let signed_probe = sign_url_with(
+                "https://idp.example.com/sso?SAMLRequest=a",
+                key,
+                alg,
+                &policy,
+            )
+            .unwrap();
+            let (_, query, _) = split_uri_query_fragment(&signed_probe);
+            let actual_encoded_sig = extract_raw_saml_params(query.unwrap())
+                .unwrap()
+                .signature
+                .unwrap();
+            let min_sig_len = min_encoded_signature_len(key, alg);
+            assert_eq!(min_sig_len, expected_min_len, "{alg:?}");
+            assert!(
+                min_sig_len <= actual_encoded_sig.len(),
+                "{alg:?}: min_encoded_signature_len {min_sig_len} > actual {}",
+                actual_encoded_sig.len()
+            );
+
+            let encoded_sig_alg = rfc3986_percent_encode(alg.uri());
+            let fixed_overhead = 1 + "SigAlg=".len() + "&Signature=".len() + encoded_sig_alg.len();
+            let min_overhead = fixed_overhead + min_sig_len;
+
+            // 1 byte past `max_len - min_overhead` fails the pre-signing length check.
+            let over_min_len = max_len - min_overhead + 1;
+            let unsigned_over = format!("{prefix}{}", "x".repeat(over_min_len - prefix.len()));
+            assert_eq!(unsigned_over.len(), over_min_len);
+            assert!(matches!(
+                sign_url_with(&unsigned_over, key, alg, &policy),
+                Err(UrlVerifierError::InvalidRedirectUrl(msg))
+                    if msg.contains("maximum allowed length")
+            ));
+
+            // Both RSA PKCS#1 v1.5 and RFC 6979 ECDSA signatures are deterministic and
+            // independent of `pad`, so exact `max_len` succeeds and `max_len + 1` is rejected
+            // post-sign for every algorithm.
+            let verifier = UrlVerifier::new(key.public_key()).with_policy(policy.clone());
+            let exact_overhead = fixed_overhead + actual_encoded_sig.len();
+            let ok_len = max_len - exact_overhead;
+            let over_actual = format!("{prefix}{}", "x".repeat(ok_len + 1 - prefix.len()));
+            assert!(matches!(
+                sign_url_with(&over_actual, key, alg, &policy),
+                Err(UrlVerifierError::InvalidRedirectUrl(msg))
+                    if msg.contains("maximum allowed length")
+            ));
+            let unsigned_ok = format!("{prefix}{}", "x".repeat(ok_len - prefix.len()));
+            let signed_ok = sign_url_with(&unsigned_ok, key, alg, &policy).unwrap();
+            assert_eq!(signed_ok.len(), max_len);
+            assert_eq!(
+                verifier.verify_request_url(&signed_ok).unwrap().payload(),
+                "a"
+            );
+        }
+
+        // Trailing `&` (no extra separator byte) and `#fragment` (preserved after appended
+        // signature) hit exact `max_len` and reject `max_len + 1`.
+        let alg = SignatureAlgorithm::EcdsaSha256;
+        let probe = sign_url_with(
+            "https://idp.example.com/sso?SAMLRequest=a",
+            &p256_key,
+            alg,
+            &policy,
+        )
+        .unwrap();
+        let actual_sig_len = extract_raw_saml_params(split_uri_query_fragment(&probe).1.unwrap())
+            .unwrap()
+            .signature
+            .unwrap()
+            .len();
+        let sig_params_len = "SigAlg=".len()
+            + rfc3986_percent_encode(alg.uri()).len()
+            + "&Signature=".len()
+            + actual_sig_len;
+        let p256_verifier = UrlVerifier::new(p256_key.public_key()).with_policy(policy.clone());
+        for (sep_len, suffix) in [(0, "&"), (1, "#frag"), (0, "&#frag")] {
+            let pad_len = max_len - (prefix.len() + suffix.len() + sep_len + sig_params_len);
+            let exact = format!("{prefix}{}{suffix}", "x".repeat(pad_len));
+            let signed = sign_url_with(&exact, &p256_key, alg, &policy).unwrap();
+            assert_eq!(signed.len(), max_len);
+            assert_eq!(
+                p256_verifier.verify_request_url(&signed).unwrap().payload(),
+                "a"
+            );
+            let over = format!("{prefix}{}{suffix}", "x".repeat(pad_len + 1));
+            assert!(matches!(
+                sign_url_with(&over, &p256_key, alg, &policy),
+                Err(UrlVerifierError::InvalidRedirectUrl(msg))
+                    if msg.contains("maximum allowed length")
+            ));
+        }
+    }
+
+    mod prop_tests {
+        use std::sync::OnceLock;
+
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn shared_ec_pair() -> &'static (PrivateKey, UrlVerifier) {
+            static PAIR: OnceLock<(PrivateKey, UrlVerifier)> = OnceLock::new();
+            PAIR.get_or_init(|| {
+                let (key, verifier) = ec_pair();
+                let policy = SignaturePolicy::default().with_max_xml_bytes(512);
+                (key, verifier.with_policy(policy))
+            })
+        }
+
+        fn utf8_strategy() -> impl Strategy<Value = String> {
+            prop::collection::vec(any::<char>(), 0..=256)
+                .prop_map(|cs| cs.into_iter().collect::<String>())
+        }
+
+        fn url_like_strategy() -> impl Strategy<Value = String> {
+            const TOKENS: &[&str] = &[
+                "https://idp.example.com/sso",
+                "/sso",
+                "?",
+                "&",
+                "=",
+                "#",
+                ";",
+                "%",
+                "%20",
+                "%2B",
+                "%3D",
+                "%73",
+                "%GG",
+                "+",
+                "SAMLRequest",
+                "SAMLResponse",
+                "RelayState",
+                "SigAlg",
+                "Signature",
+                "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha256",
+                "samlrequest",
+                "foo",
+                "AA==",
+                "\r",
+                "\n",
+                "\0",
+            ];
+            prop::collection::vec(prop::sample::select(TOKENS), 0..=32)
+                .prop_map(|parts| parts.concat())
+        }
+
+        fn rfc3986_value_strategy(min_len: usize, max_len: usize) -> impl Strategy<Value = String> {
+            const TOKENS: &[&str] = &[
+                "a", "z", "A", "Z", "0", "9", "-", ".", "_", "~", "%20", "%2B", "%2b", "%2F", "%3D",
+            ];
+            prop::collection::vec(prop::sample::select(TOKENS), min_len..=max_len)
+                .prop_map(|parts| parts.concat())
+        }
+
+        fn extra_param_name_strategy() -> impl Strategy<Value = String> {
+            const CHARS: &[&str] = &[
+                "a", "e", "l", "m", "n", "o", "p", "q", "r", "s", "t", "x", "y", "0", "1", "-",
+                "_", ".",
+            ];
+            prop::collection::vec(prop::sample::select(CHARS), 1..=16)
+                .prop_map(|parts| parts.concat())
+                .prop_filter("avoid reserved SAML parameter names", |name| {
+                    !is_reserved_saml_param_ignore_ascii_case(name)
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 256,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn verify_never_panics(input in prop_oneof![utf8_strategy(), url_like_strategy()]) {
+                let (_, verifier) = shared_ec_pair();
+                let _ = verifier.verify_request_url(&input);
+                let _ = verifier.verify_response_url(&input);
+                let _ = verifier.verify_request_query(&input);
+                let _ = verifier.verify_response_query(&input);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                cases: 32,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn sign_and_verify_request_round_trip(
+                payload in rfc3986_value_strategy(1, 64),
+                relay_state in prop::option::of(rfc3986_value_strategy(0, 64)),
+                extra in prop::option::of((extra_param_name_strategy(), rfc3986_value_strategy(0, 32))),
+                extra_first in any::<bool>(),
+            ) {
+                let (key, verifier) = shared_ec_pair();
+                let mut parts = Vec::with_capacity(3);
+                if extra_first && let Some((ref k, ref v)) = extra {
+                    parts.push(format!("{k}={v}"));
+                }
+                parts.push(format!("SAMLRequest={payload}"));
+                if let Some(ref rs) = relay_state {
+                    parts.push(format!("RelayState={rs}"));
+                }
+                if !extra_first && let Some((ref k, ref v)) = extra {
+                    parts.push(format!("{k}={v}"));
+                }
+                let unsigned = format!("https://idp.example.com/sso?{}", parts.join("&"));
+                let signed = sign_url_with(
+                    &unsigned,
+                    key,
+                    SignatureAlgorithm::EcdsaSha256,
+                    &verifier.policy,
+                )
+                .expect("valid redirect URL must sign");
+                prop_assert!(signed.len() <= verifier.policy.max_xml_bytes + MAX_URL_OVERHEAD_BYTES);
+                let verified = verifier
+                    .verify_request_url(&signed)
+                    .expect("signed redirect URL must verify");
+                prop_assert_eq!(verified.payload(), payload.as_str());
+                prop_assert_eq!(verified.relay_state(), relay_state.as_deref());
+                prop_assert_eq!(verified.signature_algorithm(), SignatureAlgorithm::EcdsaSha256);
+            }
+        }
+    }
+}

@@ -1,3 +1,5 @@
+//! SAML 2.0 Service Provider (SP) configuration, request generation, and response verification.
+
 mod authn_request;
 mod builder;
 mod error;
@@ -6,336 +8,540 @@ mod response;
 #[cfg(test)]
 mod tests;
 
-pub use builder::ServiceProviderBuilder;
-pub use error::Error;
+pub use authn_request::{AuthnRequestBindingExt, PostBinding};
+pub use builder::{DecryptionConfig, MAX_DECRYPTION_KEYS, ServiceProviderBuilder};
+pub use error::{ConfigError, Error};
+pub use response::{ExpectedRequest, VerifiedAssertion};
 
-use crate::crypto::{
-    self, CertificateDer, SignaturePolicy, SAML_PROTOCOL_NS, SUPPORTED_ENCRYPTION_METHODS,
-};
-use crate::key_info::{KeyInfo, X509Data};
-use crate::metadata::{
-    ContactPerson, EncryptionMethod, Endpoint, EntityDescriptor, IdpSsoDescriptor, IndexedEndpoint,
-    KeyDescriptor, NameIdFormat, SpSsoDescriptor, HTTP_POST_BINDING,
-};
-use crate::schema::{AuthnRequest, Issuer, NameIdPolicy};
-use crate::traits::{format_timestamp_secs, non_empty_trimmed, supports_saml2_protocol};
-use base64::{engine::general_purpose, Engine as _};
+use std::sync::Arc;
+
 use jiff::{SignedDuration, Timestamp};
-use openssl::pkey::{PKey, Private};
+use samael_core::key_info::{KeyInfo, X509Data};
+use samael_core::ns::{NAMEID_FORMAT_ENTITY, SAML_PROTOCOL_NS};
+use samael_core::timing::{TimingPolicy, now_millis};
+use samael_core::traits::non_empty_trimmed;
+use samael_core::url::validate_http_url;
+use samael_crypto::{
+    Certificate, SUPPORTED_ENCRYPTION_METHODS, SignaturePolicy, SigningCredentials,
+    gen_saml_request_id,
+};
+use samael_metadata::{
+    Binding, ContactPerson, EncryptionMethod, Endpoint, EntityDescriptor, HTTP_POST_BINDING,
+    IndexedEndpoint, KeyDescriptor, SpSsoDescriptor,
+};
+use samael_schema::{AuthnRequest, Issuer, NameIdPolicy};
 
-pub(super) const NAMEID_FORMAT_ENTITY: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:entity";
-const DEFAULT_METADATA_VALID_DURATION: SignedDuration = SignedDuration::from_hours(48);
+use crate::cert_cache::{ActiveCerts, MetadataCertCache};
 
-#[derive(Clone)]
-pub struct ServiceProvider {
-    pub entity_id: Option<String>,
-    pub key: Option<PKey<Private>>,
-    pub certificate: Option<CertificateDer>,
-    pub intermediates: Option<Vec<CertificateDer>>,
-    pub metadata_url: Option<String>,
-    pub acs_url: Option<String>,
-    pub slo_url: Option<String>,
-    pub idp_metadata: EntityDescriptor,
-    pub authn_name_id_format: Option<String>,
-    pub metadata_valid_duration: Option<SignedDuration>,
-    pub force_authn: bool,
-    pub allow_idp_initiated: bool,
-    /// Whether deprecated `xmlenc#rsa-1_5` (PKCS#1 v1.5) key transport is permitted when
-    /// decrypting encrypted assertions. Defaults to `false`.
-    pub allow_rsa_1_5: bool,
-    /// Whether unauthenticated AES-CBC content encryption (`xmlenc#aes{128,192,256}-cbc`)
-    /// is permitted on encrypted assertions inside an unsigned outer `Response`. Defaults
-    /// to `false`.
-    ///
-    /// When the outer `Response` is cryptographically signed by the IdP, AES-CBC remains
-    /// accepted regardless of this setting because the ciphertext is authenticated by the
-    /// outer signature.
-    pub allow_unsigned_cbc: bool,
-    /// Controls the `AuthnRequestsSigned` attribute advertised in generated SP metadata.
-    pub authn_requests_signed: bool,
-    /// Controls the `WantAssertionsSigned` attribute advertised in generated SP metadata.
-    ///
-    /// During response validation, a cryptographically verified `Response` may wrap an
-    /// unsigned `Assertion`; an assertion signature is strictly required whenever the outer
-    /// `Response` is unsigned (including sign-then-encrypt) or when a decrypted assertion
-    /// carries a direct-child `<ds:Signature>` element.
-    pub want_assertions_signed: bool,
-    pub contact_person: Option<ContactPerson>,
-    /// Maximum permitted age of a `Response` or `Assertion` `IssueInstant` before adding
-    /// [`Self::max_clock_skew`] tolerance. An `IssueInstant` is considered expired when
-    /// `issue_instant + max_issue_delay + max_clock_skew < now`. Defaults to 90 seconds.
-    pub max_issue_delay: SignedDuration,
-    /// Symmetric clock-skew tolerance applied to `IssueInstant` (both past and future),
-    /// `NotBefore`, `NotOnOrAfter`, and `SessionNotOnOrAfter`. Defaults to 180 seconds.
-    pub max_clock_skew: SignedDuration,
-    pub signature_policy: SignaturePolicy,
+pub(super) const DEFAULT_METADATA_VALID_DURATION: SignedDuration = SignedDuration::from_hours(48);
+
+#[derive(Debug)]
+pub(super) struct SpConfigInner {
+    pub(super) entity_id: String,
+    pub(super) acs_url: String,
+    pub(super) slo_url: Option<String>,
+    pub(super) signing_credentials: Option<SigningCredentials>,
+    pub(super) decryption: Option<DecryptionConfig>,
+    pub(super) authn_name_id_format: Option<String>,
+    pub(super) metadata_valid_duration: SignedDuration,
+    pub(super) force_authn: bool,
+    pub(super) authn_requests_signed: bool,
+    pub(super) want_assertions_signed: bool,
+    pub(super) enforce_certificate_validity: bool,
+    pub(super) require_assertions_signed: bool,
+    pub(super) contact_person: Option<ContactPerson>,
+    pub(super) timing_policy: TimingPolicy,
+    pub(super) signature_policy: SignaturePolicy,
 }
 
-impl Default for ServiceProvider {
-    fn default() -> Self {
-        ServiceProvider {
-            entity_id: None,
-            key: None,
-            certificate: None,
-            intermediates: None,
-            metadata_url: None,
-            acs_url: None,
-            slo_url: None,
-            idp_metadata: EntityDescriptor::default(),
-            authn_name_id_format: None,
-            metadata_valid_duration: None,
-            force_authn: false,
-            allow_idp_initiated: false,
-            allow_rsa_1_5: false,
-            allow_unsigned_cbc: false,
-            authn_requests_signed: false,
-            want_assertions_signed: true,
-            contact_person: None,
-            max_issue_delay: SignedDuration::from_secs(90),
-            max_clock_skew: SignedDuration::from_secs(180),
-            signature_policy: SignaturePolicy::default(),
-        }
-    }
-}
+/// Validated, `O(1)`-cloneable Service Provider configuration shared across IdP tenants.
+///
+/// Use [`ServiceProviderBuilder::build_config`] to construct an `SpConfig` (for example to
+/// generate SP metadata before exchanging metadata with an IdP), then call [`Self::with_idp`]
+/// to bind an IdP [`EntityDescriptor`] in `O(1)` with respect to the SP configuration.
+#[derive(Clone, Debug)]
+pub struct SpConfig(Arc<SpConfigInner>);
 
-impl ServiceProvider {
-    /// Creates a [`ServiceProviderBuilder`] initialized with [`Self::default`].
-    pub fn builder() -> ServiceProviderBuilder {
-        ServiceProviderBuilder::new()
+impl SpConfig {
+    pub(super) fn new(inner: SpConfigInner) -> Self {
+        Self(Arc::new(inner))
     }
 
+    /// Binds this SP configuration to `idp_metadata`, validating its `entityID` and signing
+    /// certificates eagerly.
+    pub fn with_idp(&self, idp_metadata: EntityDescriptor) -> Result<ServiceProvider, ConfigError> {
+        ServiceProvider::from_config(self.clone(), idp_metadata)
+    }
+
+    /// Generates this SP's `<md:EntityDescriptor>` metadata valid from the current timestamp
+    /// (truncated to millisecond precision).
     pub fn metadata(&self) -> Result<EntityDescriptor, Error> {
-        self.metadata_at(Timestamp::now())
+        self.metadata_at(now_millis())
     }
 
+    /// Generates this SP's `<md:EntityDescriptor>` metadata valid from `now`.
+    ///
+    /// Emits `<md:KeyDescriptor use="signing">` only when signing credentials are configured,
+    /// and `<md:KeyDescriptor use="encryption">` for each configured decryption key carrying a
+    /// certificate. The encryption descriptor lists [`SUPPORTED_ENCRYPTION_METHODS`], which
+    /// includes AES-CBC (supported inside signed outer `Response`s, and rejected by default on
+    /// unsigned outer `Response`s unless [`DecryptionConfig::allow_unsigned_cbc`] is enabled).
+    /// When built without the `sha1` Cargo feature, note that bare `xmlenc11#rsa-oaep` defaults
+    /// to SHA-1/MGF1-SHA1 per XML-Enc 1.1 §5.5.2 and is rejected unless explicit SHA-2
+    /// parameters are supplied.
+    ///
+    /// Note that [`Self::authn_name_id_format`] applies only to outgoing `AuthnRequest`s
+    /// (`<saml2p:NameIDPolicy>`) and is not emitted as `<md:NameIDFormat>` in metadata.
     pub fn metadata_at(&self, now: Timestamp) -> Result<EntityDescriptor, Error> {
-        let valid_duration = self
-            .metadata_valid_duration
-            .unwrap_or(DEFAULT_METADATA_VALID_DURATION);
-        if valid_duration < SignedDuration::ZERO {
-            return Err(Error::InvalidConfiguration(
-                "metadata_valid_duration must not be negative".to_string(),
-            ));
-        }
+        let valid_until = Some(
+            now.checked_add(self.0.metadata_valid_duration)
+                .map_err(|_| Error::MetadataValidUntilOverflow)?,
+        );
 
-        let valid_until = Some(now.checked_add(valid_duration).map_err(|_| {
-            Error::InvalidConfiguration("metadata validUntil overflows timestamp range".to_string())
-        })?);
-
-        let acs_url = non_empty_trimmed(self.acs_url.as_deref())
-            .ok_or(Error::MissingAcsUrl)?
-            .to_string();
-        let entity_id = self.configured_entity_id().map(str::to_owned);
+        let key_descriptor =
+            |key_use: &str,
+             cert: &Certificate,
+             intermediates: &[Certificate],
+             encryption_methods: Vec<EncryptionMethod>| {
+                let mut certificates = Vec::with_capacity(1 + intermediates.len());
+                certificates.push(cert.to_base64());
+                for intermediate in intermediates {
+                    certificates.push(intermediate.to_base64());
+                }
+                KeyDescriptor {
+                    key_use: Some(key_use.to_owned()),
+                    key_info: KeyInfo {
+                        id: None,
+                        x509_data: vec![X509Data { certificates }],
+                    },
+                    encryption_methods,
+                }
+            };
 
         let mut key_descriptors = Vec::new();
-        if let Some(cert) = &self.certificate {
-            let mut certificates = Vec::new();
-            certificates.push(general_purpose::STANDARD.encode(cert.der_data()));
-            if let Some(intermediates) = &self.intermediates {
-                for intermediate in intermediates {
-                    certificates.push(general_purpose::STANDARD.encode(intermediate.der_data()));
-                }
-            }
-            key_descriptors.push(KeyDescriptor {
-                encryption_methods: None,
-                key_use: Some("signing".to_string()),
-                key_info: KeyInfo {
-                    id: None,
-                    x509_data: Some(X509Data {
-                        certificates: certificates.clone(),
-                    }),
-                },
-            });
-            key_descriptors.push(KeyDescriptor {
-                key_use: Some("encryption".to_string()),
-                key_info: KeyInfo {
-                    id: None,
-                    x509_data: Some(X509Data { certificates }),
-                },
-                encryption_methods: Some(
-                    SUPPORTED_ENCRYPTION_METHODS
+        if let Some(creds) = &self.0.signing_credentials {
+            key_descriptors.push(key_descriptor(
+                "signing",
+                creds.certificate(),
+                creds.intermediates(),
+                Vec::new(),
+            ));
+        }
+        if let Some(dec) = &self.0.decryption {
+            for entry in &dec.keys {
+                if let Some(cert) = &entry.certificate {
+                    let encryption_methods = SUPPORTED_ENCRYPTION_METHODS
                         .iter()
                         .map(|algorithm| EncryptionMethod {
-                            algorithm: (*algorithm).to_string(),
+                            algorithm: (*algorithm).to_owned(),
                         })
-                        .collect(),
-                ),
-            });
+                        .collect();
+                    key_descriptors.push(key_descriptor(
+                        "encryption",
+                        cert,
+                        &entry.intermediates,
+                        encryption_methods,
+                    ));
+                }
+            }
         }
 
-        let single_logout_services = non_empty_trimmed(self.slo_url.as_deref()).map(|slo_url| {
+        let single_logout_services = self.0.slo_url.as_ref().map_or_else(Vec::new, |slo_url| {
             vec![Endpoint {
-                binding: HTTP_POST_BINDING.to_string(),
-                location: slo_url.to_string(),
-                response_location: Some(slo_url.to_string()),
+                binding: HTTP_POST_BINDING.to_owned(),
+                location: slo_url.clone(),
+                response_location: Some(slo_url.clone()),
             }]
         });
 
-        let sso_sp_descriptor = SpSsoDescriptor {
-            protocol_support_enumeration: Some(SAML_PROTOCOL_NS.to_string()),
-            key_descriptors: (!key_descriptors.is_empty()).then_some(key_descriptors),
+        let sp_sso_descriptor = SpSsoDescriptor {
+            protocol_support_enumeration: Some(SAML_PROTOCOL_NS.to_owned()),
+            key_descriptors,
             valid_until,
             single_logout_services,
-            authn_requests_signed: Some(self.authn_requests_signed),
-            want_assertions_signed: Some(self.want_assertions_signed),
+            authn_requests_signed: Some(self.0.authn_requests_signed),
+            want_assertions_signed: Some(self.0.want_assertions_signed),
             assertion_consumer_services: vec![IndexedEndpoint {
-                binding: HTTP_POST_BINDING.to_string(),
-                location: acs_url,
+                binding: HTTP_POST_BINDING.to_owned(),
+                location: self.0.acs_url.clone(),
+                is_default: Some(true),
                 ..IndexedEndpoint::default()
             }],
             ..SpSsoDescriptor::default()
         };
 
         Ok(EntityDescriptor {
-            entity_id,
+            entity_id: Some(self.0.entity_id.clone()),
             valid_until,
-            sp_sso_descriptors: Some(vec![sso_sp_descriptor]),
-            contact_person: self
-                .contact_person
-                .as_ref()
-                .map(|contact_person| vec![contact_person.clone()]),
+            sp_sso_descriptors: vec![sp_sso_descriptor],
+            contact_people: self.0.contact_person.clone().into_iter().collect(),
             ..EntityDescriptor::default()
         })
     }
 
-    pub(super) fn configured_entity_id(&self) -> Option<&str> {
-        non_empty_trimmed(self.entity_id.as_deref())
-            .or_else(|| non_empty_trimmed(self.metadata_url.as_deref()))
+    /// Returns the SP's trimmed `entityID`.
+    #[must_use]
+    pub fn entity_id(&self) -> &str {
+        &self.0.entity_id
     }
 
-    fn name_id_format(&self) -> Option<String> {
-        self.authn_name_id_format.as_ref().map(|v| {
-            if v.is_empty() {
-                NameIdFormat::TransientNameIDFormat.value().to_string()
-            } else {
-                v.clone()
-            }
-        })
+    /// Returns the SP's Assertion Consumer Service URL.
+    #[must_use]
+    pub fn acs_url(&self) -> &str {
+        &self.0.acs_url
     }
 
-    pub fn sso_binding_location(&self, binding: &str) -> Option<String> {
-        self.idp_metadata
-            .sso_binding_location(binding)
-            .map(str::to_owned)
+    /// Returns the SP's own Single Logout Service URL, if configured.
+    #[must_use]
+    pub fn slo_url(&self) -> Option<&str> {
+        self.0.slo_url.as_deref()
     }
 
-    pub fn slo_binding_location(&self, binding: &str) -> Option<String> {
-        self.idp_metadata
-            .slo_binding_location(binding)
-            .map(str::to_owned)
+    /// Returns the configured SP signing credentials, if any.
+    #[must_use]
+    pub fn signing_credentials(&self) -> Option<&SigningCredentials> {
+        self.0.signing_credentials.as_ref()
+    }
+
+    /// Returns the configured assertion decryption settings, if any.
+    #[must_use]
+    pub fn decryption(&self) -> Option<&DecryptionConfig> {
+        self.0.decryption.as_ref()
+    }
+
+    /// Returns the requested `NameIDFormat` URI, if configured.
+    #[must_use]
+    pub fn authn_name_id_format(&self) -> Option<&str> {
+        self.0.authn_name_id_format.as_deref()
+    }
+
+    /// Returns the validity duration applied to generated SP metadata.
+    #[must_use]
+    pub fn metadata_valid_duration(&self) -> SignedDuration {
+        self.0.metadata_valid_duration
+    }
+
+    /// Returns whether outgoing `AuthnRequest`s set `ForceAuthn="true"`.
+    #[must_use]
+    pub fn force_authn(&self) -> bool {
+        self.0.force_authn
+    }
+
+    /// Returns the `AuthnRequestsSigned` flag advertised in SP metadata.
+    #[must_use]
+    pub fn authn_requests_signed(&self) -> bool {
+        self.0.authn_requests_signed
+    }
+
+    /// Returns the `WantAssertionsSigned` flag advertised in SP metadata.
+    #[must_use]
+    pub fn want_assertions_signed(&self) -> bool {
+        self.0.want_assertions_signed
+    }
+
+    /// Returns whether active IdP signing certificates are filtered by X.509 `notBefore`/`notAfter`.
+    #[must_use]
+    pub fn enforces_certificate_validity(&self) -> bool {
+        self.0.enforce_certificate_validity
+    }
+
+    /// Returns whether every accepted `Assertion` must carry its own verified IdP signature.
+    #[must_use]
+    pub fn requires_assertions_signed(&self) -> bool {
+        self.0.require_assertions_signed
+    }
+
+    /// Returns the configured metadata contact person, if any.
+    #[must_use]
+    pub fn contact_person(&self) -> Option<&ContactPerson> {
+        self.0.contact_person.as_ref()
+    }
+
+    /// Returns the validated timing policy.
+    #[must_use]
+    pub fn timing_policy(&self) -> TimingPolicy {
+        self.0.timing_policy
+    }
+
+    /// Returns the maximum permitted `IssueInstant` age before clock skew.
+    #[must_use]
+    pub fn max_issue_delay(&self) -> SignedDuration {
+        self.0.timing_policy.max_issue_delay()
+    }
+
+    /// Returns the symmetric clock-skew tolerance.
+    #[must_use]
+    pub fn max_clock_skew(&self) -> SignedDuration {
+        self.0.timing_policy.max_clock_skew()
+    }
+
+    /// Returns the XML digital signature policy.
+    #[must_use]
+    pub fn signature_policy(&self) -> &SignaturePolicy {
+        &self.0.signature_policy
+    }
+}
+
+#[derive(Debug)]
+struct ServiceProviderInner {
+    config: SpConfig,
+    idp_metadata: EntityDescriptor,
+    idp_entity_id: String,
+    idp_certs: MetadataCertCache,
+}
+
+/// A validated, `O(1)`-cloneable SAML 2.0 Service Provider bound to a single Identity Provider's
+/// metadata.
+#[derive(Clone, Debug)]
+pub struct ServiceProvider(Arc<ServiceProviderInner>);
+
+impl ServiceProvider {
+    /// Creates a [`ServiceProviderBuilder`] requiring the SP `entity_id` and `acs_url`.
+    #[must_use]
+    pub fn builder(
+        entity_id: impl Into<String>,
+        acs_url: impl Into<String>,
+    ) -> ServiceProviderBuilder {
+        ServiceProviderBuilder::new(entity_id, acs_url)
+    }
+
+    /// Creates a [`ServiceProvider`] from a validated [`SpConfig`] and `idp_metadata`.
+    ///
+    /// Requires a non-empty `entityID` and at least one valid DER-encoded X.509 signing
+    /// certificate across SAML 2.0 `IDPSSODescriptor`s.
+    pub fn from_config(
+        config: SpConfig,
+        idp_metadata: EntityDescriptor,
+    ) -> Result<Self, ConfigError> {
+        let idp_entity_id = non_empty_trimmed(idp_metadata.entity_id.as_deref())
+            .ok_or(ConfigError::MissingIdpEntityId)?
+            .to_owned();
+        let idp_certs = MetadataCertCache::from_idp_metadata(&idp_metadata)
+            .map_err(ConfigError::InvalidIdpCertificate)?;
+        if idp_certs.total_certs() == 0 {
+            return Err(ConfigError::MissingIdpSigningCertificates);
+        }
+        Ok(Self(Arc::new(ServiceProviderInner {
+            config,
+            idp_metadata,
+            idp_entity_id,
+            idp_certs,
+        })))
+    }
+
+    /// Returns the shared [`SpConfig`].
+    #[must_use]
+    pub fn config(&self) -> &SpConfig {
+        &self.0.config
+    }
+
+    /// Rebinds this SP's shared [`SpConfig`] to `idp_metadata` in `O(1)` with respect to the
+    /// SP configuration, validating the new IdP's `entityID` and signing certificates eagerly.
+    pub fn with_idp(&self, idp_metadata: EntityDescriptor) -> Result<Self, ConfigError> {
+        self.config().with_idp(idp_metadata)
+    }
+
+    /// Returns the SP's `entityID`.
+    #[must_use]
+    pub fn entity_id(&self) -> &str {
+        self.0.config.entity_id()
+    }
+
+    /// Returns the SP's Assertion Consumer Service URL.
+    #[must_use]
+    pub fn acs_url(&self) -> &str {
+        self.0.config.acs_url()
+    }
+
+    /// Returns the SP's own Single Logout Service URL, if configured.
+    #[must_use]
+    pub fn slo_url(&self) -> Option<&str> {
+        self.0.config.slo_url()
+    }
+
+    /// Returns the bound IdP [`EntityDescriptor`].
+    #[must_use]
+    pub fn idp_metadata(&self) -> &EntityDescriptor {
+        &self.0.idp_metadata
+    }
+
+    /// Returns the bound IdP's trimmed `entityID`.
+    #[must_use]
+    pub fn idp_entity_id(&self) -> &str {
+        &self.0.idp_entity_id
+    }
+
+    /// Returns the configured SP signing credentials, if any.
+    #[must_use]
+    pub fn signing_credentials(&self) -> Option<&SigningCredentials> {
+        self.0.config.signing_credentials()
+    }
+
+    /// Returns the configured assertion decryption settings, if any.
+    #[must_use]
+    pub fn decryption(&self) -> Option<&DecryptionConfig> {
+        self.0.config.decryption()
+    }
+
+    /// Returns whether active IdP signing certificates are filtered by X.509 `notBefore`/`notAfter`.
+    #[must_use]
+    pub fn enforces_certificate_validity(&self) -> bool {
+        self.0.config.enforces_certificate_validity()
+    }
+
+    /// Returns whether every accepted `Assertion` must carry its own verified IdP signature.
+    #[must_use]
+    pub fn requires_assertions_signed(&self) -> bool {
+        self.0.config.requires_assertions_signed()
+    }
+
+    /// Returns the validated timing policy.
+    #[must_use]
+    pub fn timing_policy(&self) -> TimingPolicy {
+        self.0.config.timing_policy()
+    }
+
+    /// Returns the XML digital signature policy.
+    #[must_use]
+    pub fn signature_policy(&self) -> &SignaturePolicy {
+        self.0.config.signature_policy()
+    }
+
+    /// Returns the first unexpired IdP `SingleSignOnService` location for `binding` at the
+    /// current system timestamp.
+    #[must_use]
+    pub fn idp_sso_url(&self, binding: Binding) -> Option<&str> {
+        self.idp_sso_url_at(binding, Timestamp::now())
+    }
+
+    /// Returns the first unexpired IdP `SingleSignOnService` location for `binding` at `now`.
+    ///
+    /// Returns `None` if the IdP's `EntityDescriptor` is expired at `now`, and skips expired
+    /// `IDPSSODescriptor`s. Returns the raw, unvalidated `Location` attribute string from
+    /// metadata; callers should validate it (for example via [`Self::make_authn_request_at`])
+    /// before treating it as a safe navigation target.
+    #[must_use]
+    pub fn idp_sso_url_at(&self, binding: Binding, now: Timestamp) -> Option<&str> {
+        self.0
+            .idp_metadata
+            .sso_binding_location_at(binding.uri(), now)
+    }
+
+    /// Returns the first unexpired IdP `SingleLogoutService` location for `binding` at the
+    /// current system timestamp.
+    #[must_use]
+    pub fn idp_slo_url(&self, binding: Binding) -> Option<&str> {
+        self.idp_slo_url_at(binding, Timestamp::now())
+    }
+
+    /// Returns the first unexpired IdP `SingleLogoutService` location for `binding` at `now`.
+    ///
+    /// Returns `None` if the IdP's `EntityDescriptor` is expired at `now`, and skips expired
+    /// `IDPSSODescriptor`s. Returns the raw, unvalidated `Location` attribute string from
+    /// metadata; callers should validate it (for example with `samael_core::url::validate_http_url`)
+    /// before treating it as a safe navigation target.
+    #[must_use]
+    pub fn idp_slo_url_at(&self, binding: Binding, now: Timestamp) -> Option<&str> {
+        self.0
+            .idp_metadata
+            .slo_binding_location_at(binding.uri(), now)
+    }
+
+    /// Looks up a cached IdP signing certificate by its stable global index (as returned by
+    /// [`VerifiedAssertion::signing_cert_index`]).
+    #[must_use]
+    pub fn idp_signing_cert(&self, index: usize) -> Option<&Certificate> {
+        self.0.idp_certs.get(index)
     }
 
     /// Returns all signing-capable X.509 certificates from unexpired SAML 2.0
     /// `IDPSSODescriptor`s at the current system timestamp.
-    pub fn idp_signing_certs(&self) -> Result<Vec<CertificateDer>, Error> {
+    pub fn idp_signing_certs(&self) -> Result<Vec<Certificate>, Error> {
         self.idp_signing_certs_at(Timestamp::now())
     }
 
     /// Returns all signing-capable X.509 certificates from unexpired SAML 2.0
     /// `IDPSSODescriptor`s at `now`.
     ///
-    /// Returns [`Error::MetadataExpired`] when the outer `EntityDescriptor` is expired
-    /// at `now`, or when at least one SAML 2.0 `IDPSSODescriptor` is present and all of
-    /// them are expired at `now`. Expired sibling descriptors are skipped when at least
-    /// one valid SAML 2.0 `IDPSSODescriptor` remains.
-    pub fn idp_signing_certs_at(&self, now: Timestamp) -> Result<Vec<CertificateDer>, Error> {
-        let mut result = Vec::new();
-        for idp_sso_descriptor in self.active_idp_sso_descriptors_at(now)? {
-            for key_descriptor in &idp_sso_descriptor.key_descriptors {
-                if key_descriptor.is_signing() {
-                    result.extend(parse_certificates(key_descriptor)?);
-                }
-            }
-        }
-        Ok(result)
+    /// Whether each certificate's own X.509 `notBefore`/`notAfter` window is checked depends on
+    /// [`ServiceProviderBuilder::enforce_certificate_validity`] (default `false`, enforcing only
+    /// metadata `validUntil`).
+    ///
+    /// Returns [`Error::MetadataExpired`] when the outer `EntityDescriptor` is expired at
+    /// `now`, or when all SAML 2.0 `IDPSSODescriptor`s are expired at `now`. Returns
+    /// [`Error::MissingIdpSigningCertificates`] when no active signing certificates remain at
+    /// `now`.
+    pub fn idp_signing_certs_at(&self, now: Timestamp) -> Result<Vec<Certificate>, Error> {
+        Ok(self.active_idp_certs_at(now)?.into_vec())
     }
 
-    fn active_idp_sso_descriptors_at(
-        &self,
-        now: Timestamp,
-    ) -> Result<Vec<&IdpSsoDescriptor>, Error> {
-        if let Some(valid_until) = self.idp_metadata.valid_until {
-            if valid_until <= now {
-                return Err(Error::MetadataExpired {
-                    time: format_timestamp_secs(valid_until),
-                });
-            }
-        }
-
-        let mut active = Vec::new();
-        let mut latest_expired: Option<Timestamp> = None;
-        for descriptor in self
-            .idp_metadata
-            .idp_sso_descriptors
-            .iter()
-            .flatten()
-            .filter(|d| supports_saml2_protocol(d.protocol_support_enumeration.as_deref()))
-        {
-            match descriptor.valid_until {
-                Some(valid_until) if valid_until <= now => {
-                    latest_expired =
-                        Some(latest_expired.map_or(valid_until, |prev| prev.max(valid_until)));
-                }
-                _ => active.push(descriptor),
-            }
-        }
-
+    pub(super) fn active_idp_certs_at(&self, now: Timestamp) -> Result<ActiveCerts<'_>, Error> {
+        let active = self
+            .0
+            .idp_certs
+            .active_at(now, self.enforces_certificate_validity())
+            .map_err(|valid_until| Error::MetadataExpired { valid_until })?;
         if active.is_empty() {
-            if let Some(valid_until) = latest_expired {
-                return Err(Error::MetadataExpired {
-                    time: format_timestamp_secs(valid_until),
-                });
-            }
+            return Err(Error::MissingIdpSigningCertificates);
         }
-
         Ok(active)
     }
 
-    pub fn make_authentication_request(&self, idp_url: &str) -> Result<AuthnRequest, Error> {
-        self.make_authentication_request_at(idp_url, Timestamp::now())
+    /// Generates this SP's `<md:EntityDescriptor>` metadata valid from the current timestamp.
+    pub fn metadata(&self) -> Result<EntityDescriptor, Error> {
+        self.0.config.metadata()
     }
 
-    pub fn make_authentication_request_at(
+    /// Generates this SP's `<md:EntityDescriptor>` metadata valid from `now`.
+    ///
+    /// See [`SpConfig::metadata_at`] for details on emitted key descriptors and encryption
+    /// methods.
+    pub fn metadata_at(&self, now: Timestamp) -> Result<EntityDescriptor, Error> {
+        self.0.config.metadata_at(now)
+    }
+
+    /// Builds a new `<saml2p:AuthnRequest>` targeting `idp_sso_url` at the current timestamp
+    /// (truncated to millisecond precision).
+    ///
+    /// Validates that `idp_sso_url` is a well-formed `http://` or `https://` URL.
+    pub fn make_authn_request(&self, idp_sso_url: &str) -> Result<AuthnRequest, Error> {
+        self.make_authn_request_at(idp_sso_url, now_millis())
+    }
+
+    /// Builds a new `<saml2p:AuthnRequest>` targeting `idp_sso_url` at `now`.
+    ///
+    /// Validates that `idp_sso_url` is a well-formed `http://` or `https://` URL.
+    pub fn make_authn_request_at(
         &self,
-        idp_url: &str,
+        idp_sso_url: &str,
         now: Timestamp,
     ) -> Result<AuthnRequest, Error> {
-        let entity_id = self.configured_entity_id().map(str::to_owned);
-        let id = crypto::gen_saml_request_id()?;
+        validate_http_url(idp_sso_url).map_err(Error::InvalidDestinationUrl)?;
+        let id = gen_saml_request_id()?;
+        let cfg = &self.0.config.0;
 
         Ok(AuthnRequest {
-            assertion_consumer_service_url: self.acs_url.clone(),
-            destination: Some(idp_url.to_string()),
-            protocol_binding: Some(HTTP_POST_BINDING.to_string()),
+            assertion_consumer_service_url: Some(cfg.acs_url.clone()),
+            destination: Some(idp_sso_url.to_owned()),
+            protocol_binding: Some(HTTP_POST_BINDING.to_owned()),
             id,
             issue_instant: now,
-            version: "2.0".to_string(),
-            issuer: entity_id.map(|value| Issuer {
-                format: Some(NAMEID_FORMAT_ENTITY.to_string()),
-                value: Some(value),
+            version: "2.0".to_owned(),
+            issuer: Some(Issuer {
+                format: Some(NAMEID_FORMAT_ENTITY.to_owned()),
+                value: Some(cfg.entity_id.clone()),
                 ..Issuer::default()
             }),
-            name_id_policy: self.name_id_format().map(|format| NameIdPolicy {
-                allow_create: Some(true),
-                format: Some(format),
-                ..NameIdPolicy::default()
-            }),
-            force_authn: Some(self.force_authn),
+            name_id_policy: cfg
+                .authn_name_id_format
+                .as_ref()
+                .map(|format| NameIdPolicy {
+                    allow_create: Some(true),
+                    format: Some(format.clone()),
+                    ..NameIdPolicy::default()
+                }),
+            force_authn: Some(cfg.force_authn),
             ..AuthnRequest::default()
         })
     }
-}
-
-fn parse_certificates(key_descriptor: &KeyDescriptor) -> Result<Vec<CertificateDer>, Error> {
-    key_descriptor
-        .key_info
-        .x509_data
-        .as_ref()
-        .map(|data| {
-            data.certificates
-                .iter()
-                .map(|cert| crypto::decode_x509_cert(cert).map_err(|_| Error::FailedToParseCert))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap_or_else(|| Ok(Vec::new()))
 }

@@ -1,25 +1,29 @@
+use std::borrow::Cow;
 use std::io::Write;
+use std::ops::Deref;
 
-use jiff::{SignedDuration, Timestamp};
-use quick_xml::Writer;
-
-use crate::crypto::{
-    decode_x509_cert, CertificateDer, Crypto, CryptoError, CryptoProvider, SignaturePolicy,
-    DEFAULT_MAX_XML_BYTES, SAML_PROTOCOL_NS,
+use jiff::Timestamp;
+use samael_core::cert_encoding::{Base64DecodeError, decode_base64_xml_bounded};
+use samael_core::ns::{
+    DEFAULT_MAX_SIGNATURES, DEFAULT_MAX_XML_BYTES, NAMEID_FORMAT_ENTITY, SAML_PROTOCOL_NS,
 };
-use crate::metadata::EntityDescriptor;
-use crate::schema::AuthnRequest;
-use crate::traits::{deserialize_xml, non_empty_trimmed, ToXml, XmlWriteError};
+use samael_core::timing::{IssueInstantStatus, TimingPolicy};
+use samael_core::traits::{
+    ParseError, ToXml, XmlWriteError, XmlWriter, deserialize_xml_bounded, non_empty_trimmed,
+};
+use samael_crypto::{
+    Certificate, CryptoError, SignaturePolicy, VerifiedXml, verify_and_extract_self_signed,
+    verify_and_extract_signed,
+};
+use samael_schema::AuthnRequest;
 
 use super::error::Error;
-use super::sp_extractor::{acs_for_request_from_descriptors, active_saml2_sp_descriptors_at};
+use super::sp_metadata::SpMetadata;
 
 /// Upper bound on embedded `<ds:X509Certificate>` entries examined during
-/// self-signed verification, matching `crate::crypto::DEFAULT_MAX_SIGNATURES` to
-/// bound work against untrusted `KeyInfo` payloads.
-const MAX_SELF_SIGNED_CERTIFICATES: usize = 8;
-
-const NAMEID_FORMAT_ENTITY: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:entity";
+/// self-signed verification, matching [`DEFAULT_MAX_SIGNATURES`] to bound work
+/// against untrusted `KeyInfo` payloads.
+const MAX_SELF_SIGNED_CERTIFICATES: usize = DEFAULT_MAX_SIGNATURES;
 
 /// A parsed `AuthnRequest` whose XML digital signature has NOT yet been verified.
 ///
@@ -29,7 +33,7 @@ const NAMEID_FORMAT_ENTITY: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:en
 #[derive(Clone, Debug)]
 pub struct UnverifiedAuthnRequest<'a> {
     request: AuthnRequest,
-    xml: &'a str,
+    xml: Cow<'a, str>,
 }
 
 /// An `AuthnRequest` whose signature verified against a certificate carried inside
@@ -37,291 +41,485 @@ pub struct UnverifiedAuthnRequest<'a> {
 ///
 /// Because the signing certificate is untrusted (supplied in the XML), this type is
 /// intentionally distinct from [`VerifiedAuthnRequest`]. Callers must independently
-/// establish trust in [`Self::signing_cert`] before acting on [`Self::request`].
+/// establish trust in [`Self::signing_cert`] via [`Self::trust_with`] before acting on
+/// [`Self::request`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfSignedAuthnRequest {
-    pub request: AuthnRequest,
-    pub signing_cert: CertificateDer,
+    request: AuthnRequest,
+    signing_cert: Certificate,
 }
 
 /// A cryptographically verified `AuthnRequest` deserialized strictly from the
 /// verified pre-digest XML bytes of a root-signed document.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedAuthnRequest(AuthnRequest);
+pub struct VerifiedAuthnRequest {
+    request: AuthnRequest,
+    signing_cert: Certificate,
+    signing_cert_index: Option<usize>,
+}
 
 /// A cryptographically verified `AuthnRequest` that has also passed SAML 2.0
 /// semantic validation against trusted SP metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedAuthnRequest {
-    pub request: AuthnRequest,
-    pub acs_url: String,
-    pub acs_binding: String,
+    request: AuthnRequest,
+    signing_cert: Certificate,
+    signing_cert_index: Option<usize>,
+    sp_entity_id: String,
+    acs_url: String,
+    acs_binding: String,
+}
+
+fn deserialize_verified_authn_request(
+    verified: &VerifiedXml,
+    policy: &SignaturePolicy,
+) -> Result<AuthnRequest, Error> {
+    if !verified.root_was_signed() {
+        return Err(Error::RootNotSigned);
+    }
+    if verified.root_namespace() != Some(SAML_PROTOCOL_NS)
+        || verified.root_local_name() != "AuthnRequest"
+    {
+        return Err(Error::UnexpectedRootElement);
+    }
+    deserialize_xml_bounded(verified.xml(), policy.max_canonical_bytes)
+        .map_err(Error::ParseAuthnRequest)
 }
 
 fn verify_authn_request_xml(
     xml: &str,
-    der_certs: &[CertificateDer],
+    certs: &[Certificate],
     policy: &SignaturePolicy,
 ) -> Result<(AuthnRequest, usize), Error> {
-    let verified = Crypto::verify_and_extract_signed(xml, der_certs, policy)?;
-    if !verified.root_was_signed {
-        return Err(Error::RootNotSigned);
+    let verified = verify_and_extract_signed(xml, certs, policy).map_err(|err| match err {
+        CryptoError::MissingSignature => Error::NoSignature,
+        CryptoError::EmptyCertificates => Error::NoCertificate,
+        other => Error::Crypto(other),
+    })?;
+    let request = deserialize_verified_authn_request(&verified, policy)?;
+    Ok((request, verified.matched_cert_index()))
+}
+
+impl UnverifiedAuthnRequest<'static> {
+    /// Decodes a Base64-encoded HTTP-POST `SAMLRequest` (allowing XML 1.0 / MIME
+    /// whitespace) bounded by [`DEFAULT_MAX_XML_BYTES`] and parses it as an unverified
+    /// `AuthnRequest`.
+    ///
+    /// The returned value owns the decoded XML and does not borrow `saml_request_b64`.
+    pub fn from_post(saml_request_b64: &str) -> Result<Self, Error> {
+        Self::from_post_with_max_bytes(saml_request_b64, DEFAULT_MAX_XML_BYTES)
     }
-    if verified.root_namespace.as_deref() != Some(SAML_PROTOCOL_NS)
-        || verified.root_local_name != "AuthnRequest"
-    {
-        return Err(Error::UnexpectedRootElement);
+
+    /// Decodes a Base64-encoded HTTP-POST `SAMLRequest` (allowing XML 1.0 / MIME
+    /// whitespace), rejecting payloads exceeding `max_bytes` decoded bytes (or excessive
+    /// raw whitespace) with [`Error::ParseAuthnRequest`], and parses it as an unverified
+    /// `AuthnRequest`.
+    ///
+    /// The returned value owns the decoded XML and does not borrow `saml_request_b64`.
+    pub fn from_post_with_max_bytes(
+        saml_request_b64: &str,
+        max_bytes: usize,
+    ) -> Result<Self, Error> {
+        let bytes =
+            decode_base64_xml_bounded(saml_request_b64, max_bytes).map_err(|err| match err {
+                Base64DecodeError::TooLarge { actual, max } => {
+                    Error::ParseAuthnRequest(ParseError::InputTooLarge { actual, max })
+                }
+                other => Error::ParseAuthnRequest(ParseError::InvalidValue(format!(
+                    "SAMLRequest: {other}"
+                ))),
+            })?;
+        let xml = String::from_utf8(bytes).map_err(|err| {
+            Error::ParseAuthnRequest(ParseError::InvalidValue(format!(
+                "invalid UTF-8 in SAMLRequest: {err}"
+            )))
+        })?;
+        Self::from_xml_cow(Cow::Owned(xml), max_bytes)
     }
-    let request: AuthnRequest =
-        deserialize_xml(&verified.xml).map_err(crate::schema::authn_request::Error::from)?;
-    Ok((request, verified.matched_cert_index))
 }
 
 impl<'a> UnverifiedAuthnRequest<'a> {
+    fn from_xml_cow(xml: Cow<'a, str>, max_bytes: usize) -> Result<Self, Error> {
+        let request: AuthnRequest =
+            deserialize_xml_bounded(&xml, max_bytes).map_err(Error::ParseAuthnRequest)?;
+        Ok(Self { request, xml })
+    }
+
     /// Parses an unverified `AuthnRequest` XML document bounded by [`DEFAULT_MAX_XML_BYTES`].
-    pub fn from_xml(xml: &'a str) -> Result<UnverifiedAuthnRequest<'a>, Error> {
+    pub fn from_xml(xml: &'a str) -> Result<Self, Error> {
         Self::from_xml_with_max_bytes(xml, DEFAULT_MAX_XML_BYTES)
     }
 
     /// Parses an unverified `AuthnRequest` XML document, rejecting inputs larger than
-    /// `max_xml_bytes` bytes with [`CryptoError::InputTooLarge`] wrapped in
-    /// [`Error::VerificationError`].
-    pub fn from_xml_with_max_bytes(
-        xml: &'a str,
-        max_xml_bytes: usize,
-    ) -> Result<UnverifiedAuthnRequest<'a>, Error> {
-        if xml.len() > max_xml_bytes {
-            return Err(Error::VerificationError {
-                error: CryptoError::InputTooLarge {
-                    actual: xml.len(),
-                    max: max_xml_bytes,
-                },
-            });
+    /// `max_bytes` bytes with [`Error::ParseAuthnRequest`].
+    pub fn from_xml_with_max_bytes(xml: &'a str, max_bytes: usize) -> Result<Self, Error> {
+        Self::from_xml_cow(Cow::Borrowed(xml), max_bytes)
+    }
+
+    /// Converts this unverified request into an owned value that does not borrow from its
+    /// input XML string, avoiding allocation when the XML is already owned (such as from
+    /// [`UnverifiedAuthnRequest::from_post`]).
+    #[must_use]
+    pub fn into_owned(self) -> UnverifiedAuthnRequest<'static> {
+        UnverifiedAuthnRequest {
+            request: self.request,
+            xml: Cow::Owned(self.xml.into_owned()),
         }
-        let request: AuthnRequest =
-            deserialize_xml(xml).map_err(crate::schema::authn_request::Error::from)?;
-        Ok(UnverifiedAuthnRequest { request, xml })
     }
 
     /// Returns a reference to the unverified parsed request (for routing lookups only).
+    #[must_use]
     pub fn unverified_request(&self) -> &AuthnRequest {
         &self.request
     }
 
-    fn get_certs_der(&self) -> Result<Vec<CertificateDer>, Error> {
-        let key_infos = self
-            .request
-            .signature
-            .as_ref()
-            .ok_or(Error::NoSignature)?
-            .key_info
-            .as_ref()
-            .ok_or(Error::NoKeyInfo)?;
-
-        let mut x509_certs = Vec::new();
-        for cert_b64 in key_infos
-            .iter()
-            .flat_map(|ki| ki.x509_data.as_ref())
-            .flat_map(|x509| x509.certificates.iter())
-        {
-            if x509_certs.len() >= MAX_SELF_SIGNED_CERTIFICATES {
-                let actual = key_infos
-                    .iter()
-                    .flat_map(|ki| ki.x509_data.as_ref())
-                    .map(|x509| x509.certificates.len())
-                    .sum();
-                return Err(Error::TooManyCertificates {
-                    actual,
-                    max: MAX_SELF_SIGNED_CERTIFICATES,
-                });
-            }
-            let cert = decode_x509_cert(cert_b64).map_err(|_| Error::InvalidCertificateEncoding)?;
-            x509_certs.push(cert);
-        }
-
-        if x509_certs.is_empty() {
-            return Err(Error::NoCertificate);
-        }
-
-        Ok(x509_certs)
+    /// Returns the trimmed, non-empty unverified `Issuer` value (for routing lookups only).
+    #[must_use]
+    pub fn unverified_issuer(&self) -> Option<&str> {
+        non_empty_trimmed(self.request.issuer_value())
     }
 
-    /// Verifies the request against the embedded `<ds:X509Certificate>` entries in a single
-    /// XML signature verification pass, returning the first matching certificate.
+    /// Verifies the request against the active signing certificates of `sp` at the
+    /// current system timestamp.
+    pub fn verify_with_sp(
+        self,
+        sp: &SpMetadata,
+        policy: &SignaturePolicy,
+    ) -> Result<VerifiedAuthnRequest, Error> {
+        self.verify_with_sp_at(sp, policy, Timestamp::now())
+    }
+
+    /// Verifies the request against the active signing certificates of `sp` at `now`,
+    /// recording the matched certificate's stable global index in
+    /// [`VerifiedAuthnRequest::signing_cert_index`].
+    pub fn verify_with_sp_at(
+        self,
+        sp: &SpMetadata,
+        policy: &SignaturePolicy,
+        now: Timestamp,
+    ) -> Result<VerifiedAuthnRequest, Error> {
+        let active = sp.active_signing_certs_at(now)?;
+        let (request, local_index) =
+            verify_authn_request_xml(&self.xml, active.as_slice(), policy)?;
+        let (global_index, signing_cert) = active.cert_with_global_index(local_index);
+        Ok(VerifiedAuthnRequest {
+            request,
+            signing_cert,
+            signing_cert_index: Some(global_index),
+        })
+    }
+
+    /// Verifies the request against a single trusted X.509 certificate.
+    pub fn verify_with_cert(
+        self,
+        cert: &Certificate,
+        policy: &SignaturePolicy,
+    ) -> Result<VerifiedAuthnRequest, Error> {
+        self.verify_with_certs(std::slice::from_ref(cert), policy)
+    }
+
+    /// Verifies the request against one or more trusted X.509 certificates, requiring a
+    /// root-enveloped signature over a SAML 2.0 `AuthnRequest`, and deserializes the
+    /// returned request strictly from the verified pre-digest XML.
+    pub fn verify_with_certs(
+        self,
+        certs: &[Certificate],
+        policy: &SignaturePolicy,
+    ) -> Result<VerifiedAuthnRequest, Error> {
+        let (request, signing_cert_index) = verify_authn_request_xml(&self.xml, certs, policy)?;
+        let signing_cert = certs[signing_cert_index].clone();
+        Ok(VerifiedAuthnRequest {
+            request,
+            signing_cert,
+            signing_cert_index: Some(signing_cert_index),
+        })
+    }
+
+    /// Verifies the request against the embedded `<ds:X509Certificate>` entries in the
+    /// root signature's `<ds:KeyInfo>` in a single XML signature verification pass,
+    /// returning the matching certificate.
     ///
     /// Returns [`SelfSignedAuthnRequest`] rather than [`VerifiedAuthnRequest`] because
     /// the certificate is extracted from the untrusted XML itself.
-    pub fn try_verify_self_signed(
+    pub fn verify_self_signed(
         self,
         policy: &SignaturePolicy,
     ) -> Result<SelfSignedAuthnRequest, Error> {
-        if self.xml.len() > policy.max_xml_bytes {
-            return Err(Error::VerificationError {
-                error: CryptoError::InputTooLarge {
-                    actual: self.xml.len(),
-                    max: policy.max_xml_bytes,
-                },
-            });
-        }
-
-        let mut certs = self.get_certs_der()?;
-        let (request, matched_cert_index) = verify_authn_request_xml(self.xml, &certs, policy)?;
-        if matched_cert_index >= certs.len() {
-            return Err(Error::NoCertificate);
-        }
-        let signing_cert = certs.swap_remove(matched_cert_index);
+        let (verified, signing_cert) =
+            verify_and_extract_self_signed(&self.xml, MAX_SELF_SIGNED_CERTIFICATES, policy)
+                .map_err(|err| match err {
+                    CryptoError::MissingSignature => Error::NoSignature,
+                    CryptoError::EmptyCertificates => Error::NoCertificate,
+                    CryptoError::TooManyCertificates { actual, max } => {
+                        Error::TooManyCertificates { actual, max }
+                    }
+                    CryptoError::InvalidCertificate { .. } => Error::InvalidCertificateEncoding,
+                    other => Error::Crypto(other),
+                })?;
+        let request = deserialize_verified_authn_request(&verified, policy)?;
         Ok(SelfSignedAuthnRequest {
             request,
             signing_cert,
         })
     }
+}
 
-    /// Verifies the request against a single trusted DER-encoded X.509 certificate.
-    pub fn try_verify_with_cert(
-        self,
-        der_cert: &CertificateDer,
-        policy: &SignaturePolicy,
-    ) -> Result<VerifiedAuthnRequest, Error> {
-        self.try_verify_with_certs(std::slice::from_ref(der_cert), policy)
+impl SelfSignedAuthnRequest {
+    /// Returns the `AuthnRequest` whose signature was verified against the embedded,
+    /// **untrusted** certificate ([`Self::signing_cert`]).
+    #[must_use]
+    pub fn request(&self) -> &AuthnRequest {
+        &self.request
     }
 
-    /// Verifies the request against one or more trusted DER-encoded X.509 certificates,
-    /// requiring a root-enveloped signature over a SAML 2.0 `AuthnRequest`, and
-    /// deserializes the returned request strictly from the verified pre-digest XML.
-    pub fn try_verify_with_certs(
+    /// Returns the embedded certificate that verified the request's signature.
+    #[must_use]
+    pub fn signing_cert(&self) -> &Certificate {
+        &self.signing_cert
+    }
+
+    /// Consumes this wrapper and returns `(request, signing_cert)`.
+    #[must_use]
+    pub fn into_parts(self) -> (AuthnRequest, Certificate) {
+        (self.request, self.signing_cert)
+    }
+
+    /// Promotes this request to a [`VerifiedAuthnRequest`] (preserving
+    /// [`Self::signing_cert`] with `signing_cert_index() == None`) after `check` confirms
+    /// that [`Self::signing_cert`] is trusted.
+    pub fn trust_with<E>(
         self,
-        der_certs: &[CertificateDer],
-        policy: &SignaturePolicy,
-    ) -> Result<VerifiedAuthnRequest, Error> {
-        let (request, _) = verify_authn_request_xml(self.xml, der_certs, policy)?;
-        Ok(VerifiedAuthnRequest(request))
+        check: impl FnOnce(&Certificate) -> Result<(), E>,
+    ) -> Result<VerifiedAuthnRequest, E> {
+        check(&self.signing_cert)?;
+        Ok(VerifiedAuthnRequest {
+            request: self.request,
+            signing_cert: self.signing_cert,
+            signing_cert_index: None,
+        })
     }
 }
 
-impl std::ops::Deref for VerifiedAuthnRequest {
+impl Deref for VerifiedAuthnRequest {
     type Target = AuthnRequest;
+
     fn deref(&self) -> &AuthnRequest {
-        &self.0
+        &self.request
     }
 }
 
 impl ToXml for VerifiedAuthnRequest {
-    fn write_xml<W: Write>(&self, writer: &mut Writer<W>) -> Result<(), XmlWriteError> {
-        self.0.write_xml(writer)
+    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        self.request.write_xml(writer)
     }
 }
 
 impl VerifiedAuthnRequest {
-    /// Performs SAML 2.0 semantic validation against trusted `sp_metadata` at `now`.
+    /// Returns a reference to the verified `AuthnRequest`.
+    #[must_use]
+    pub fn request(&self) -> &AuthnRequest {
+        &self.request
+    }
+
+    /// Consumes this wrapper and returns the underlying `AuthnRequest`.
+    #[must_use]
+    pub fn into_request(self) -> AuthnRequest {
+        self.request
+    }
+
+    /// Returns the X.509 certificate that verified this request's signature.
+    #[must_use]
+    pub fn signing_cert(&self) -> &Certificate {
+        &self.signing_cert
+    }
+
+    /// Returns the index of the certificate that verified this request's signature, or
+    /// `None` when promoted via [`SelfSignedAuthnRequest::trust_with`].
+    ///
+    /// When verified via [`UnverifiedAuthnRequest::verify_with_sp`] or
+    /// [`UnverifiedAuthnRequest::verify_with_sp_at`], this is the stable global index
+    /// accepted by [`SpMetadata::signing_cert`].
+    #[must_use]
+    pub fn signing_cert_index(&self) -> Option<usize> {
+        self.signing_cert_index
+    }
+
+    /// Performs SAML 2.0 semantic validation against trusted `sp` metadata at the current
+    /// system timestamp.
     pub fn validate(
-        &self,
-        sp_metadata: &EntityDescriptor,
+        self,
+        sp: &SpMetadata,
         expected_destination: &str,
-        max_issue_delay: SignedDuration,
-        max_clock_skew: SignedDuration,
+        timing: TimingPolicy,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        self.validate_at(sp, expected_destination, timing, Timestamp::now())
+    }
+
+    /// Performs SAML 2.0 semantic validation against trusted `sp` metadata at `now`,
+    /// consuming `self` without cloning the underlying `AuthnRequest`.
+    pub fn validate_at(
+        self,
+        sp: &SpMetadata,
+        expected_destination: &str,
+        timing: TimingPolicy,
         now: Timestamp,
     ) -> Result<ValidatedAuthnRequest, Error> {
-        if max_issue_delay < SignedDuration::ZERO {
-            return Err(Error::InvalidConfiguration(
-                "max_issue_delay must be non-negative".to_string(),
-            ));
-        }
-        if max_clock_skew < SignedDuration::ZERO {
-            return Err(Error::InvalidConfiguration(
-                "max_clock_skew must be non-negative".to_string(),
-            ));
-        }
+        let signing_cert = self.signing_cert;
+        let signing_cert_index = self.signing_cert_index;
+        let req = self.request;
 
-        let active_descriptors = active_saml2_sp_descriptors_at(sp_metadata, now)?;
-
-        let req = &self.0;
-        if req.version != "2.0" {
-            return Err(Error::InvalidProtocolVersion(req.version.clone()));
+        if req.version.trim() != "2.0" {
+            return Err(Error::InvalidProtocolVersion(req.version));
         }
         if req.id.trim().is_empty() {
             return Err(Error::MissingRequestId);
         }
 
-        let earliest_valid = now.checked_sub(max_issue_delay).map_err(|err| {
-            Error::InvalidConfiguration(format!("max_issue_delay underflows timestamp: {err}"))
-        })?;
-        if req.issue_instant < earliest_valid {
-            return Err(Error::RequestExpired);
+        match timing.check_issue_instant(req.issue_instant, now) {
+            IssueInstantStatus::Valid => {}
+            IssueInstantStatus::Expired { .. } => return Err(Error::RequestExpired),
+            IssueInstantStatus::InFuture => return Err(Error::RequestIssuedInFuture),
         }
 
-        let latest_valid = now.checked_add(max_clock_skew).map_err(|err| {
-            Error::InvalidConfiguration(format!("max_clock_skew overflows timestamp: {err}"))
-        })?;
-        if req.issue_instant > latest_valid {
-            return Err(Error::RequestIssuedInFuture);
-        }
-
-        if req.destination.as_deref() != Some(expected_destination) {
+        let expected =
+            non_empty_trimmed(Some(expected_destination)).ok_or(Error::DestinationMismatch)?;
+        if req.destination.as_deref().map(str::trim) != Some(expected) {
             return Err(Error::DestinationMismatch);
         }
 
-        let expected_issuer =
-            non_empty_trimmed(sp_metadata.entity_id.as_deref()).ok_or(Error::MissingEntityId)?;
         let issuer = req.issuer.as_ref().ok_or(Error::IssuerMismatch)?;
-        if let Some(format) = issuer.format.as_deref() {
-            if format.trim() != NAMEID_FORMAT_ENTITY {
-                return Err(Error::InvalidIssuerFormat(format.to_string()));
-            }
+        if let Some(format) = issuer.format.as_deref()
+            && format.trim() != NAMEID_FORMAT_ENTITY
+        {
+            return Err(Error::InvalidIssuerFormat(format.to_owned()));
         }
-        if non_empty_trimmed(issuer.value.as_deref()) != Some(expected_issuer) {
+        let sp_entity_id = sp.entity_id();
+        if non_empty_trimmed(issuer.value.as_deref()) != Some(sp_entity_id) {
             return Err(Error::IssuerMismatch);
         }
 
-        let acs = acs_for_request_from_descriptors(
-            &active_descriptors,
-            req.assertion_consumer_service_index,
-            req.assertion_consumer_service_url.as_deref(),
-            req.protocol_binding.as_deref(),
-        )?;
+        let acs = sp.acs_for_request_at(&req, now)?;
+        let acs_url = acs.location.clone();
+        let acs_binding = acs.binding.clone();
 
         Ok(ValidatedAuthnRequest {
-            request: req.clone(),
-            acs_url: acs.location,
-            acs_binding: acs.binding,
+            request: req,
+            signing_cert,
+            signing_cert_index,
+            sp_entity_id: sp_entity_id.to_owned(),
+            acs_url,
+            acs_binding,
         })
+    }
+}
+
+impl Deref for ValidatedAuthnRequest {
+    type Target = AuthnRequest;
+
+    fn deref(&self) -> &AuthnRequest {
+        &self.request
+    }
+}
+
+impl ToXml for ValidatedAuthnRequest {
+    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        self.request.write_xml(writer)
+    }
+}
+
+impl ValidatedAuthnRequest {
+    /// Returns a reference to the verified and validated `AuthnRequest`.
+    #[must_use]
+    pub fn request(&self) -> &AuthnRequest {
+        &self.request
+    }
+
+    /// Consumes this wrapper and returns the underlying `AuthnRequest`.
+    #[must_use]
+    pub fn into_request(self) -> AuthnRequest {
+        self.request
+    }
+
+    /// Returns the X.509 certificate that verified this request's signature, matching
+    /// [`VerifiedAuthnRequest::signing_cert`].
+    #[must_use]
+    pub fn signing_cert(&self) -> &Certificate {
+        &self.signing_cert
+    }
+
+    /// Returns the index of the certificate that verified this request's signature,
+    /// matching [`VerifiedAuthnRequest::signing_cert_index`].
+    #[must_use]
+    pub fn signing_cert_index(&self) -> Option<usize> {
+        self.signing_cert_index
+    }
+
+    /// Returns the validated SP `entityID`.
+    #[must_use]
+    pub fn sp_entity_id(&self) -> &str {
+        &self.sp_entity_id
+    }
+
+    /// Returns the resolved `AssertionConsumerService` location URL.
+    #[must_use]
+    pub fn acs_url(&self) -> &str {
+        &self.acs_url
+    }
+
+    /// Returns the resolved `AssertionConsumerService` binding URI.
+    #[must_use]
+    pub fn acs_binding(&self) -> &str {
+        &self.acs_binding
     }
 }
 
 #[cfg(test)]
 mod test {
     use jiff::{SignedDuration, Timestamp};
+    #[cfg(feature = "sha1")]
+    use samael_core::algorithms::DigestAlgorithm;
+    use samael_core::ns::{NAMEID_FORMAT_ENTITY, SAML_PROTOCOL_NS};
+    use samael_core::timing::TimingPolicy;
+    #[cfg(feature = "sha1")]
+    use samael_core::traits::ToXml;
+    use samael_crypto::Certificate;
+    #[cfg(feature = "sha1")]
+    use samael_crypto::SignaturePolicy;
+    use samael_metadata::HTTP_POST_BINDING;
+    use samael_schema::{AuthnRequest, Issuer};
 
-    use crate::crypto::{CertificateDer, SignaturePolicy, SAML_PROTOCOL_NS};
-    use crate::idp::error::Error;
-    use crate::metadata::{EntityDescriptor, HTTP_POST_BINDING};
-    use crate::schema::{AuthnRequest, Issuer};
-    #[cfg(feature = "xmlsec")]
-    use crate::traits::ToXml;
+    use crate::idp::{Error, SpMetadata};
 
-    use super::{UnverifiedAuthnRequest, VerifiedAuthnRequest, NAMEID_FORMAT_ENTITY};
+    #[cfg(feature = "sha1")]
+    use super::UnverifiedAuthnRequest;
+    use super::VerifiedAuthnRequest;
 
     fn sample_verified_request(now: Timestamp) -> AuthnRequest {
         AuthnRequest {
-            id: "req-1".to_string(),
-            version: "2.0".to_string(),
+            id: "req-1".to_owned(),
+            version: "2.0".to_owned(),
             issue_instant: now,
-            destination: Some("https://idp.example.com/sso".to_string()),
+            destination: Some("https://idp.example.com/sso".to_owned()),
             issuer: Some(Issuer {
-                value: Some("https://sp.example.com".to_string()),
+                value: Some("https://sp.example.com".to_owned()),
                 ..Issuer::default()
             }),
             ..AuthnRequest::default()
         }
     }
 
-    #[test]
-    fn test_validate_issuer_format_and_sp_descriptor_expiry() {
-        let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
-        let delay = SignedDuration::from_secs(60);
-        let skew = SignedDuration::from_secs(30);
-        let dest = "https://idp.example.com/sso";
+    fn verified(request: AuthnRequest) -> VerifiedAuthnRequest {
+        let signing_cert =
+            Certificate::from_der(include_bytes!("../../test_vectors/sp_cert.der")).unwrap();
+        VerifiedAuthnRequest {
+            request,
+            signing_cert,
+            signing_cert_index: Some(0),
+        }
+    }
 
-        let sp_meta: EntityDescriptor = format!(
+    fn sample_sp_metadata() -> SpMetadata {
+        let xml = format!(
             r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.com">
   <md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}" validUntil="2026-06-01T11:00:00Z">
     <md:AssertionConsumerService Binding="{HTTP_POST_BINDING}" Location="https://sp.example.com/expired-acs" index="0"/>
@@ -330,24 +528,36 @@ mod test {
     <md:AssertionConsumerService Binding="{HTTP_POST_BINDING}" Location="https://sp.example.com/active-acs" index="1"/>
   </md:SPSSODescriptor>
 </md:EntityDescriptor>"#
-        )
-        .parse()
-        .unwrap();
+        );
+        SpMetadata::from_xml(&xml).expect("valid SP metadata")
+    }
+
+    #[test]
+    fn test_validate_issuer_format_and_sp_descriptor_expiry() {
+        let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let timing =
+            TimingPolicy::new(SignedDuration::from_secs(60), SignedDuration::from_secs(30))
+                .unwrap();
+        let dest = "https://idp.example.com/sso";
+        let sp = sample_sp_metadata();
 
         // Explicit entity format accepted; expired sibling SPSSODescriptor is skipped.
         let mut req = sample_verified_request(now);
-        req.issuer.as_mut().unwrap().format = Some(NAMEID_FORMAT_ENTITY.to_string());
-        let validated = VerifiedAuthnRequest(req.clone())
-            .validate(&sp_meta, dest, delay, skew, now)
+        req.issuer.as_mut().unwrap().format = Some(NAMEID_FORMAT_ENTITY.to_owned());
+        let validated = verified(req.clone())
+            .validate_at(&sp, dest, timing, now)
             .expect("entity Issuer/@Format and valid sibling descriptor should pass");
-        assert_eq!(validated.acs_url, "https://sp.example.com/active-acs");
+        assert_eq!(validated.sp_entity_id(), "https://sp.example.com");
+        assert_eq!(validated.acs_url(), "https://sp.example.com/active-acs");
+        assert_eq!(validated.acs_binding(), HTTP_POST_BINDING);
+        assert_eq!(validated.into_request().id, "req-1");
 
         // Requesting the ACS URL belonging solely to the expired sibling fails.
         let mut req_expired_acs = req.clone();
         req_expired_acs.assertion_consumer_service_url =
-            Some("https://sp.example.com/expired-acs".to_string());
+            Some("https://sp.example.com/expired-acs".to_owned());
         assert!(matches!(
-            VerifiedAuthnRequest(req_expired_acs).validate(&sp_meta, dest, delay, skew, now),
+            verified(req_expired_acs).validate_at(&sp, dest, timing, now),
             Err(Error::InvalidAcsUrl)
         ));
 
@@ -355,36 +565,99 @@ mod test {
         let all_expired_now: Timestamp = "2026-06-01T13:00:00Z".parse().unwrap();
         let req_later = sample_verified_request(all_expired_now);
         assert!(matches!(
-            VerifiedAuthnRequest(req_later).validate(&sp_meta, dest, delay, skew, all_expired_now),
-            Err(Error::MetadataExpired)
+            verified(req_later).validate_at(&sp, dest, timing, all_expired_now),
+            Err(Error::MetadataExpired { valid_until }) if valid_until <= all_expired_now
         ));
 
         // Non-entity Issuer/@Format is rejected.
         let mut req_bad_fmt = req;
         req_bad_fmt.issuer.as_mut().unwrap().format =
-            Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress".to_string());
+            Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress".to_owned());
         assert!(matches!(
-            VerifiedAuthnRequest(req_bad_fmt).validate(&sp_meta, dest, delay, skew, now),
+            verified(req_bad_fmt).validate_at(&sp, dest, timing, now),
             Err(Error::InvalidIssuerFormat(_))
         ));
     }
 
-    #[cfg(feature = "xmlsec")]
+    #[test]
+    fn test_validate_symmetric_clock_skew_and_version_trimming() {
+        let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let timing =
+            TimingPolicy::new(SignedDuration::from_secs(60), SignedDuration::from_secs(30))
+                .unwrap();
+        let dest = "https://idp.example.com/sso";
+        let sp = sample_sp_metadata();
+
+        // Surrounding whitespace around version "2.0" is trimmed before comparison.
+        let mut req_ws_ver = sample_verified_request(now);
+        req_ws_ver.version = " 2.0 \n".to_owned();
+        assert!(
+            verified(req_ws_ver)
+                .validate_at(&sp, dest, timing, now)
+                .is_ok()
+        );
+
+        let mut req_bad_ver = sample_verified_request(now);
+        req_bad_ver.version = "1.1".to_owned();
+        assert!(matches!(
+            verified(req_bad_ver).validate_at(&sp, dest, timing, now),
+            Err(Error::InvalidProtocolVersion(v)) if v == "1.1"
+        ));
+
+        let mut req_empty_id = sample_verified_request(now);
+        req_empty_id.id = "   ".to_owned();
+        assert!(matches!(
+            verified(req_empty_id).validate_at(&sp, dest, timing, now),
+            Err(Error::MissingRequestId)
+        ));
+
+        // Symmetric past tolerance: max_issue_delay (60s) + max_clock_skew (30s) = 90s.
+        let at_past_boundary = sample_verified_request("2026-06-01T11:58:30Z".parse().unwrap());
+        assert!(
+            verified(at_past_boundary)
+                .validate_at(&sp, dest, timing, now)
+                .is_ok()
+        );
+
+        let past_boundary = sample_verified_request("2026-06-01T11:58:29Z".parse().unwrap());
+        assert!(matches!(
+            verified(past_boundary).validate_at(&sp, dest, timing, now),
+            Err(Error::RequestExpired)
+        ));
+
+        // Future tolerance: max_clock_skew (30s).
+        let at_future_boundary = sample_verified_request("2026-06-01T12:00:30Z".parse().unwrap());
+        assert!(
+            verified(at_future_boundary)
+                .validate_at(&sp, dest, timing, now)
+                .is_ok()
+        );
+
+        let beyond_future = sample_verified_request("2026-06-01T12:00:31Z".parse().unwrap());
+        assert!(matches!(
+            verified(beyond_future).validate_at(&sp, dest, timing, now),
+            Err(Error::RequestIssuedInFuture)
+        ));
+    }
+
+    #[cfg(feature = "sha1")]
     #[test]
     fn test_request_deserialize_and_serialize() {
         let authn_request_xml = include_str!("../../test_vectors/authn_request.xml");
-        let cert_der =
-            CertificateDer::from(include_bytes!("../../test_vectors/sp_cert.der").to_vec());
-        let mut policy = SignaturePolicy::default();
-        policy
-            .digest_algorithms
-            .push(crate::crypto::AllowedDigestAlgorithm::Sha1);
+        let cert = Certificate::from_der(include_bytes!("../../test_vectors/sp_cert.der")).unwrap();
+        let policy = SignaturePolicy::default().allow_digest_algorithm(DigestAlgorithm::Sha1);
 
         let unverified =
             UnverifiedAuthnRequest::from_xml(authn_request_xml).expect("failed to parse");
+        assert_eq!(
+            unverified.unverified_issuer(),
+            Some("http://sp.example.com/demo1/metadata.php")
+        );
         let expected_verified = unverified
-            .try_verify_with_cert(&cert_der, &policy)
+            .verify_with_cert(&cert, &policy)
             .expect("failed to verify authn request signature");
+        assert_eq!(expected_verified.signing_cert(), &cert);
+        assert_eq!(expected_verified.signing_cert_index(), Some(0));
         let verified_request_xml = expected_verified
             .to_xml()
             .expect("failed to serialize verified authn request");
@@ -392,26 +665,11 @@ mod test {
             UnverifiedAuthnRequest::from_xml(&verified_request_xml).expect("failed to parse");
         assert_eq!(
             reparsed_unverified.unverified_request(),
-            &expected_verified.0
+            expected_verified.request()
         );
-    }
-
-    #[cfg(not(feature = "xmlsec"))]
-    #[test]
-    fn test_verify_with_cert_fails_without_xmlsec() {
-        let authn_request_xml = include_str!("../../test_vectors/authn_request.xml");
-        let cert_der =
-            CertificateDer::from(include_bytes!("../../test_vectors/sp_cert.der").to_vec());
-        let unverified =
-            UnverifiedAuthnRequest::from_xml(authn_request_xml).expect("failed to parse");
-        let err = unverified
-            .try_verify_with_cert(&cert_der, &SignaturePolicy::default())
-            .expect_err("verification must fail when xmlsec feature is disabled");
-        assert!(matches!(
-            err,
-            Error::VerificationError {
-                error: crate::crypto::CryptoError::CryptoDisabled
-            }
-        ));
+        assert_eq!(
+            reparsed_unverified.unverified_request(),
+            &expected_verified.into_request()
+        );
     }
 }

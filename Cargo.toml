@@ -1,48 +1,167 @@
-[package]
-name = "samael"
-version = "0.1.0"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["fuzz"]
+default-members = [".", "crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
 authors = ["Nathan Jaremko <nathan@jaremko.ca>"]
-edition = "2021"
-rust-version = "1.88"
 license = "MIT"
-readme = "README.md"
 repository = "https://github.com/njaremko/samael"
-description = "A SAML2 library for Rust"
 keywords = ["saml", "saml2", "xml", "sso"]
 categories = ["authentication"]
-build = "bindings.rs"
+
+[workspace.dependencies]
+# Internal workspace crates (lockstep 0.2.0)
+samael-core = { version = "=0.2.0", path = "crates/samael-core" }
+samael-metadata = { version = "=0.2.0", path = "crates/samael-metadata" }
+samael-schema = { version = "=0.2.0", path = "crates/samael-schema" }
+samael-crypto = { version = "=0.2.0", path = "crates/samael-crypto", default-features = false }
+
+# Core / XML / serialization
+base64 = "0.22.1"
+flate2 = { version = "1.1.0", default-features = false, features = ["miniz_oxide"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
+quick-xml = { version = "0.41.0", default-features = false }
+roxmltree = { version = "0.21.3", default-features = false, features = ["std", "positions"] }
+serde = { version = "1.0.219", features = ["derive"] }
+thiserror = "2.0.12"
+
+# Pure-Rust cryptography
+aes = { version = "0.9.4", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+cbc = { version = "0.2.1", default-features = false, features = ["block-padding", "zeroize"] }
+der = { version = "0.8.3", default-features = false, features = ["alloc", "oid", "pem"] }
+getrandom = { version = "0.4.4", default-features = false, features = ["std", "sys_rng"] }
+# `precomputed-tables` is intentionally omitted on `p384`/`p521` for smaller binary and compile size.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "precomputed-tables", "std"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+pkcs1 = { version = "0.8.0", default-features = false, features = ["alloc"] }
+pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"] }
+sec1 = { version = "0.8.1", default-features = false, features = ["der"] }
+sha1 = { version = "0.11.0", default-features = false, features = ["oid"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["oid"] }
+signature = { version = "3.0.0", default-features = false }
+spki = { version = "0.8.1", default-features = false, features = ["alloc"] }
+subtle = { version = "2.6.1", default-features = false }
+x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+# Property-based testing (dev-dependency only; pure Rust, offline-friendly)
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+panic = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[package]
+name = "samael"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "A pure-Rust SAML 2.0 library"
+keywords.workspace = true
+categories.workspace = true
 exclude = [
     "/.cargo/",
+    "/.gitattributes",
     "/.github/",
+    "/.gitignore",
     "/.jj/",
     "/.vscode/",
+    "/clippy.toml",
+    "/crates/",
     "/flake.lock",
     "/flake.nix",
-    "/nix/",
+    "/fuzz/",
+    "/test_vectors/",
+    "/tests/",
 ]
 
 [lib]
 doctest = true
 crate-type = ["rlib"]
 
+[[test]]
+name = "schema_crypto"
+path = "tests/schema_crypto.rs"
+required-features = ["sp", "sha1"]
+
+[[test]]
+name = "xmlsec_interop"
+path = "tests/xmlsec_interop.rs"
+required-features = ["idp", "xmlenc"]
+
 [package.metadata.docs.rs]
-no-default-features = true
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["xmlsec"]
-xmlsec = ["dep:libxml"]
-
-[build-dependencies]
-pkg-config = "0.3.30"
-bindgen = { version = "0.73.2", default-features = false, features = ["runtime"] }
+default = ["sp", "idp", "sha1"]
+metadata = ["dep:samael-metadata"]
+schema = ["dep:samael-schema"]
+crypto = ["dep:samael-crypto"]
+xmlenc = ["crypto", "samael-crypto/xmlenc"]
+cert-builder = ["crypto", "samael-crypto/cert-builder"]
+sp = [
+    "metadata",
+    "schema",
+    "crypto",
+    "xmlenc",
+    "dep:flate2",
+    "dep:jiff",
+]
+idp = [
+    "metadata",
+    "schema",
+    "crypto",
+    "cert-builder",
+    "dep:jiff",
+]
+sha1 = ["samael-crypto?/sha1"]
+rsa-1-5 = ["xmlenc", "samael-crypto/rsa-1-5"]
 
 [dependencies]
-openssl = "0.10.70"
-url = "2.5.4"
-quick-xml = { version = "0.41.0", features = ["serialize", "overlapped-lists"] }
-serde = { version = "1.0.219", features = ["derive"] }
-jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
-base64 = "0.22.1"
-flate2 = "1.1.0"
-libxml = { version = "0.3.6", optional = true }
-thiserror = "2.0.12"
+samael-core = { workspace = true }
+thiserror = { workspace = true }
+samael-metadata = { workspace = true, optional = true }
+samael-schema = { workspace = true, optional = true }
+samael-crypto = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+
+[dev-dependencies]
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+base64 = { workspace = true }
+cbc = { workspace = true }
+getrandom = { workspace = true }
+rsa = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

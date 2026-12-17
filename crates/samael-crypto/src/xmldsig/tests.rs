@@ -1,0 +1,2574 @@
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+use base64::{Engine as _, engine::general_purpose};
+
+use samael_core::algorithms::{C14nAlgorithm, DigestAlgorithm, SignatureAlgorithm};
+use samael_core::cert_encoding::encode_base64_compact;
+use samael_core::ns::{
+    DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, SAML_ASSERTION_NS, SAML_PROTOCOL_NS,
+    TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N, TRANSFORM_EXCL_C14N_WITH_COMMENTS,
+    TRANSFORM_INCL_C14N, XML_DSIG_NS, XML_EXC_C14N_NS, XML_NAMESPACE,
+};
+
+use crate::error::CryptoError;
+use crate::keys::{KeySpec, PrivateKey};
+use crate::x509::Certificate;
+use crate::{SignaturePolicy, signing};
+
+use super::c14n::{
+    BoundedVecSink, C14nBudget, C14nMode, C14nOptions, C14nWorkspace, PrefixList, canonicalize,
+};
+use super::parse::{
+    MAX_ATTRS_PER_ELEMENT, MAX_DISTINCT_XMLNS, MAX_EXPANDED_NS_REFS, MAX_XMLNS_IN_SCOPE,
+    MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, extract_root_signature_certs, parse_prepared_xml,
+    prepare_xml,
+};
+use super::{
+    VerifyResponseOutcome, sign_xml, verify_and_extract_self_signed, verify_and_extract_signed,
+    verify_and_extract_signed_or_unsigned_encrypted, verify_and_extract_signed_with_keys,
+};
+
+const RSA_KEY_DER: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/idp_private_key.der"
+));
+const RSA_CERT_DER: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/idp_cert.der"
+));
+const ALT_RSA_KEY_DER: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/private.der"
+));
+const ALT_RSA_CERT_DER: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/public.der"
+));
+const CERT_PEM: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/cert.pem"
+));
+const EC_CERT_DER: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/ec_cert.der"
+));
+const EC_SIGNED_RESPONSE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/response_signed_by_idp_ecdsa.xml"
+));
+#[cfg(feature = "sha1")]
+const RSA_SHA1_RESPONSE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/response_signed_by_idp_2.xml"
+));
+const MULTI_SIGNED_RESPONSE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/multi_saml_response_signed_2.xml"
+));
+const XPATH_ATTACK_XML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/xpath_transform.xml"
+));
+const XPOINTER_ATTACK_XML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/xpointer_attack_signed.xml"
+));
+const OBJECT_ATTACK_XML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/object_attack_response.xml"
+));
+const ANCESTOR_ATTACK_XML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test_vectors/ancestor_attack_signed.xml"
+));
+
+const DIGEST_SHA256: &str = DigestAlgorithm::Sha256.uri();
+
+fn rsa_key() -> PrivateKey {
+    PrivateKey::from_rsa_pkcs1_der(RSA_KEY_DER).unwrap()
+}
+
+fn rsa_cert() -> Certificate {
+    Certificate::from_der(RSA_CERT_DER).unwrap()
+}
+
+fn alt_rsa_key() -> PrivateKey {
+    PrivateKey::from_rsa_pkcs1_der(ALT_RSA_KEY_DER).unwrap()
+}
+
+fn alt_rsa_cert() -> Certificate {
+    Certificate::from_der(ALT_RSA_CERT_DER).unwrap()
+}
+
+fn ec_cert() -> Certificate {
+    Certificate::from_der(EC_CERT_DER).unwrap()
+}
+
+fn sig_template(
+    ref_uri: &str,
+    c14n: &str,
+    sig_alg: &str,
+    transforms: &[&str],
+    digest: &str,
+) -> String {
+    let transform_xml: String = transforms
+        .iter()
+        .map(|t| format!(r#"<ds:Transform Algorithm="{t}"/>"#))
+        .collect();
+    format!(
+        r#"<ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{c14n}"/><ds:SignatureMethod Algorithm="{sig_alg}"/><ds:Reference URI="{ref_uri}"><ds:Transforms>{transform_xml}</ds:Transforms><ds:DigestMethod Algorithm="{digest}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"#
+    )
+}
+
+fn standard_sig_template(ref_uri: &str) -> String {
+    sig_template(
+        ref_uri,
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::RsaSha256.uri(),
+        &[TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N],
+        DIGEST_SHA256,
+    )
+}
+
+fn signed_response_xml() -> String {
+    let sig = standard_sig_template("#resp1");
+    let xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z">{sig}<saml:Issuer>https://idp.example.com</saml:Issuer></samlp:Response>"#
+    );
+    sign_xml(&xml, &rsa_key(), &SignaturePolicy::default()).unwrap()
+}
+
+fn parse_check(
+    xml: &str,
+    max_bytes: usize,
+    max_nodes: u32,
+    max_depth: usize,
+) -> Result<(), CryptoError> {
+    let prepared = prepare_xml(xml, max_bytes, max_nodes, max_depth)?;
+    parse_prepared_xml(&prepared, max_nodes)?;
+    Ok(())
+}
+
+fn c14n_elem(
+    doc: &roxmltree::Document<'_>,
+    target: roxmltree::Node<'_, '_>,
+    mode: C14nMode,
+    with_comments: bool,
+    prefix_list: &str,
+    include_doc_root_misc: bool,
+) -> String {
+    let prefixes = PrefixList::parse(prefix_list).unwrap();
+    let mut budget = C14nBudget::new(1024 * 1024);
+    let mut sink = BoundedVecSink::new(doc.input_text().len(), &mut budget);
+    let opts = C14nOptions {
+        mode,
+        with_comments,
+        inclusive_prefixes: &prefixes,
+        excluded: None,
+        include_doc_root_misc,
+        max_depth: 128,
+        inject_text: None,
+    };
+    let mut ws = C14nWorkspace::new();
+    canonicalize(doc, target, &opts, &mut sink, &mut ws).unwrap();
+    String::from_utf8(sink.into_vec()).unwrap()
+}
+
+fn c14n_node(
+    xml: &str,
+    target_id: Option<&str>,
+    mode: C14nMode,
+    with_comments: bool,
+    prefix_list: &str,
+    include_doc_root_misc: bool,
+) -> String {
+    let prepared = prepare_xml(xml, 1024 * 1024, 100_000, 128).unwrap();
+    let doc = parse_prepared_xml(&prepared, 100_000).unwrap();
+    let target = match target_id {
+        Some(id) => doc
+            .descendants()
+            .find(|n| n.is_element() && n.attribute("ID") == Some(id))
+            .expect("target ID not found"),
+        None => doc.root_element(),
+    };
+    c14n_elem(
+        &doc,
+        target,
+        mode,
+        with_comments,
+        prefix_list,
+        include_doc_root_misc,
+    )
+}
+
+fn c14n_str(
+    xml: &str,
+    mode: C14nMode,
+    with_comments: bool,
+    prefix_list: &str,
+    include_doc_root_misc: bool,
+) -> String {
+    c14n_node(
+        xml,
+        None,
+        mode,
+        with_comments,
+        prefix_list,
+        include_doc_root_misc,
+    )
+}
+
+fn c14n_by_id(
+    xml: &str,
+    target_id: &str,
+    mode: C14nMode,
+    with_comments: bool,
+    prefix_list: &str,
+) -> String {
+    c14n_node(
+        xml,
+        Some(target_id),
+        mode,
+        with_comments,
+        prefix_list,
+        false,
+    )
+}
+
+#[test]
+fn verifies_signed_root_and_signed_assertion_and_dual_signed_response() {
+    let policy = SignaturePolicy::default();
+    let legacy_policy = SignaturePolicy::default().with_min_rsa_bits(1024);
+    let certs = [rsa_cert()];
+
+    let resp = signed_response_xml();
+    let verified = verify_and_extract_signed(&resp, &certs, &policy).unwrap();
+    assert!(verified.root_was_signed());
+    assert_eq!(verified.matched_cert_index(), 0);
+    assert_eq!(verified.root_local_name(), "Response");
+    assert_eq!(verified.root_namespace(), Some(SAML_PROTOCOL_NS));
+    assert!(!verified.has_encrypted_assertion());
+    assert!(!verified.has_signed_direct_assertion());
+    assert!(verified.xml().contains("resp1"));
+
+    // Case 1 with an unsigned direct-child Assertion still reports `has_signed_direct_assertion() == false`.
+    let resp_with_unsigned_assertion_tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1">{sig}<saml:Assertion ID="a1"/></samlp:Response>"#,
+        sig = standard_sig_template("#resp1"),
+    );
+    let resp_with_unsigned_assertion =
+        sign_xml(&resp_with_unsigned_assertion_tpl, &rsa_key(), &policy).unwrap();
+    let verified_case1_unsigned =
+        verify_and_extract_signed(&resp_with_unsigned_assertion, &certs, &policy).unwrap();
+    assert!(verified_case1_unsigned.root_was_signed());
+    assert!(!verified_case1_unsigned.has_signed_direct_assertion());
+
+    // Verify directly with PublicKey slice.
+    let via_keys =
+        verify_and_extract_signed_with_keys(&resp, &[rsa_key().public_key()], &policy).unwrap();
+    assert_eq!(via_keys.xml(), verified.xml());
+
+    let assertion_sig = standard_sig_template("#assert1");
+    let unsigned_resp_template = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml:Assertion ID="assert1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z">{assertion_sig}<saml:Issuer>https://idp.example.com</saml:Issuer></saml:Assertion></samlp:Response>"#
+    );
+    // 1024-bit key rejected under default min_rsa_bits = 2048 during sign_xml.
+    assert!(matches!(
+        sign_xml(&unsigned_resp_template, &alt_rsa_key(), &policy),
+        Err(CryptoError::KeyTooSmall {
+            bits: 1024,
+            min_bits: 2048
+        })
+    ));
+
+    let assertion_signed =
+        sign_xml(&unsigned_resp_template, &alt_rsa_key(), &legacy_policy).unwrap();
+    let verified_assertion = verify_and_extract_signed(
+        &assertion_signed,
+        &[rsa_cert(), alt_rsa_cert()],
+        &legacy_policy,
+    )
+    .unwrap();
+    assert!(!verified_assertion.root_was_signed());
+    assert_eq!(verified_assertion.matched_cert_index(), 1);
+    assert_eq!(verified_assertion.root_local_name(), "Assertion");
+    assert_eq!(verified_assertion.root_namespace(), Some(SAML_ASSERTION_NS));
+    assert!(!verified_assertion.has_encrypted_assertion());
+    assert!(verified_assertion.has_signed_direct_assertion());
+    assert!(verified_assertion.xml().contains("assert1"));
+    assert!(!verified_assertion.xml().contains("samlp:Response"));
+
+    // Dual-signed response: outer Response signature with `rsa_key()` (index 1).
+    let resp_sig = standard_sig_template("#resp1");
+    let dual_template = assertion_signed.replacen(
+        "><saml:Assertion",
+        &format!(">{resp_sig}<saml:Assertion"),
+        1,
+    );
+    let dual_signed = sign_xml(&dual_template, &rsa_key(), &legacy_policy).unwrap();
+    let verified_dual =
+        verify_and_extract_signed(&dual_signed, &[alt_rsa_cert(), rsa_cert()], &legacy_policy)
+            .unwrap();
+    assert!(verified_dual.root_was_signed());
+    assert!(verified_dual.has_signed_direct_assertion());
+    assert_eq!(verified_dual.matched_cert_index(), 1);
+    assert_eq!(verified_dual.root_local_name(), "Response");
+    assert!(verified_dual.into_xml().contains("resp1"));
+}
+
+#[test]
+fn detects_direct_child_encrypted_assertion_in_saml_namespace_only() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+    let sig = standard_sig_template("#resp1");
+
+    let with_enc = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1">{sig}<saml:EncryptedAssertion/></samlp:Response>"#
+    );
+    let signed_enc = sign_xml(&with_enc, &rsa_key(), &policy).unwrap();
+    assert!(
+        verify_and_extract_signed(&signed_enc, &certs, &policy)
+            .unwrap()
+            .has_encrypted_assertion()
+    );
+
+    // Also reports `has_encrypted_assertion == true` when `!root_was_signed()`.
+    let asig = standard_sig_template("#a1");
+    let unsigned_outer_with_enc = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1"><saml:Assertion ID="a1">{asig}</saml:Assertion><saml:EncryptedAssertion/></samlp:Response>"#
+    );
+    let signed_inner = sign_xml(&unsigned_outer_with_enc, &rsa_key(), &policy).unwrap();
+    let verified_inner = verify_and_extract_signed(&signed_inner, &certs, &policy).unwrap();
+    assert!(!verified_inner.root_was_signed());
+    assert!(verified_inner.has_encrypted_assertion());
+
+    let nested_enc = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1">{sig}<Wrapper><saml:EncryptedAssertion/></Wrapper></samlp:Response>"#
+    );
+    let signed_nested = sign_xml(&nested_enc, &rsa_key(), &policy).unwrap();
+    assert!(
+        !verify_and_extract_signed(&signed_nested, &certs, &policy)
+            .unwrap()
+            .has_encrypted_assertion()
+    );
+
+    let wrong_ns_enc = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:other="urn:example:other" ID="resp1">{sig}<other:EncryptedAssertion/></samlp:Response>"#
+    );
+    let signed_wrong_ns = sign_xml(&wrong_ns_enc, &rsa_key(), &policy).unwrap();
+    assert!(
+        !verify_and_extract_signed(&signed_wrong_ns, &certs, &policy)
+            .unwrap()
+            .has_encrypted_assertion()
+    );
+}
+
+#[test]
+fn rejects_malformed_xml_interior_nul_and_non_utf8_encoding() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+
+    assert!(matches!(
+        verify_and_extract_signed(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"><Unclosed></samlp:Response>"#,
+            &certs,
+            &policy,
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+
+    // Non-UTF-8 encoding declaration is rejected (with or without leading UTF-8 BOM).
+    assert!(matches!(
+        parse_check(
+            r#"<?xml version="1.0" encoding="ISO-8859-1"?><Root/>"#,
+            1024,
+            100,
+            DEFAULT_MAX_XML_DEPTH,
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+    assert!(matches!(
+        parse_check(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><Root/>",
+            1024,
+            100,
+            DEFAULT_MAX_XML_DEPTH,
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+    assert!(matches!(
+        parse_check(
+            r#"<?xml version="1.1"?><Root/>"#,
+            1024,
+            100,
+            DEFAULT_MAX_XML_DEPTH,
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+    assert!(
+        parse_check(
+            r#"<?xml version="1.0" encoding="utf-8"?><Root>café</Root>"#,
+            1024,
+            100,
+            DEFAULT_MAX_XML_DEPTH,
+        )
+        .is_ok()
+    );
+
+    // Interior NUL bytes are rejected in both verify and sign.
+    assert!(matches!(
+        verify_and_extract_signed("<Root>\0</Root>", &certs, &policy),
+        Err(CryptoError::InvalidXml(_))
+    ));
+    assert!(matches!(
+        sign_xml("<Root>\0</Root>", &rsa_key(), &policy),
+        Err(CryptoError::InvalidXml(_))
+    ));
+}
+
+#[test]
+fn sign_xml_rejects_dtd_duplicate_id_external_uri_and_xslt() {
+    let policy = SignaturePolicy::default();
+    let key = rsa_key();
+    let sig = standard_sig_template("#r1");
+
+    let dtd = format!(
+        r#"<!DOCTYPE foo><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1">{sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        sign_xml(&dtd, &key, &policy),
+        Err(CryptoError::DtdNotAllowed)
+    ));
+
+    let dup_id = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1">{sig}<Child ID="r1"/></samlp:Response>"#
+    );
+    assert!(matches!(
+        sign_xml(&dup_id, &key, &policy),
+        Err(CryptoError::DuplicateIdAttribute { .. })
+    ));
+
+    let ext_sig = standard_sig_template("file:///etc/passwd");
+    let ext = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1">{ext_sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        sign_xml(&ext, &key, &policy),
+        Err(CryptoError::InvalidReferenceUri { .. })
+    ));
+
+    let xslt_sig = sig_template(
+        "#r1",
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::RsaSha256.uri(),
+        &[
+            TRANSFORM_ENVELOPED,
+            "http://www.w3.org/TR/1999/REC-xslt-19991116",
+        ],
+        DIGEST_SHA256,
+    );
+    let xslt = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1">{xslt_sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        sign_xml(&xslt, &key, &policy),
+        Err(CryptoError::TransformNotAllowed { .. })
+    ));
+}
+
+#[test]
+fn rejects_xslt_xpath_inclusive_c14n_and_invalid_transform_sequences() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+
+    let xslt_sig = sig_template(
+        "#resp1",
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::RsaSha256.uri(),
+        &[
+            TRANSFORM_ENVELOPED,
+            "http://www.w3.org/TR/1999/REC-xslt-19991116",
+        ],
+        DIGEST_SHA256,
+    );
+    let xslt_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1">{xslt_sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&xslt_xml, &certs, &policy),
+        Err(CryptoError::TransformNotAllowed { .. })
+    ));
+
+    assert!(matches!(
+        verify_and_extract_signed(XPATH_ATTACK_XML, &certs, &policy),
+        Err(CryptoError::TransformNotAllowed { .. })
+    ));
+
+    let incl_c14n_sig = sig_template(
+        "#resp1",
+        TRANSFORM_INCL_C14N,
+        SignatureAlgorithm::RsaSha256.uri(),
+        &[TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N],
+        DIGEST_SHA256,
+    );
+    let incl_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1">{incl_c14n_sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&incl_xml, &certs, &policy),
+        Err(CryptoError::TransformNotAllowed { .. })
+    ));
+
+    for bad_transforms in [
+        &[][..],
+        &[TRANSFORM_EXCL_C14N][..],
+        &[TRANSFORM_EXCL_C14N, TRANSFORM_ENVELOPED][..],
+        &[TRANSFORM_ENVELOPED, TRANSFORM_ENVELOPED][..],
+        &[
+            TRANSFORM_ENVELOPED,
+            TRANSFORM_EXCL_C14N,
+            TRANSFORM_EXCL_C14N,
+        ][..],
+    ] {
+        let sig = sig_template(
+            "#resp1",
+            TRANSFORM_EXCL_C14N,
+            SignatureAlgorithm::RsaSha256.uri(),
+            bad_transforms,
+            DIGEST_SHA256,
+        );
+        let xml = format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1">{sig}</samlp:Response>"#
+        );
+        assert!(
+            matches!(
+                verify_and_extract_signed(&xml, &certs, &policy),
+                Err(CryptoError::TransformNotAllowed { .. })
+            ),
+            "expected TransformNotAllowed for {bad_transforms:?}"
+        );
+    }
+
+    let no_transforms_xml = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{}"/><ds:Reference URI="#resp1"><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##,
+        SignatureAlgorithm::RsaSha256.uri()
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&no_transforms_xml, &certs, &policy),
+        Err(CryptoError::TransformNotAllowed { .. })
+    ));
+
+    // Single `enveloped-signature` uses implicit Inclusive C14N (without comments) and retains unused xmlns.
+    let single_tf_sig = sig_template(
+        "#resp1",
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::RsaSha256.uri(),
+        &[TRANSFORM_ENVELOPED],
+        DIGEST_SHA256,
+    );
+    let single_tf_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:unused="urn:unused" ID="resp1">{single_tf_sig}</samlp:Response>"#
+    );
+    let signed_single = sign_xml(&single_tf_xml, &rsa_key(), &policy).unwrap();
+    let verified = verify_and_extract_signed(&signed_single, &certs, &policy).unwrap();
+    assert!(verified.xml().contains(r#"xmlns:unused="urn:unused""#));
+}
+
+#[test]
+fn rejects_multiple_references_omitted_uri_and_type_attr() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+    let rsa_alg = SignatureAlgorithm::RsaSha256.uri();
+
+    let root_sig = standard_sig_template("#resp1");
+    let two_ref_child_sig = format!(
+        r##"<ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference URI="#a1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference><ds:Reference URI="#a1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature>"##
+    );
+    let multi_ref_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1">{root_sig}<saml:Assertion ID="a1">{two_ref_child_sig}</saml:Assertion></samlp:Response>"#
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&multi_ref_xml, &certs, &policy),
+        Err(CryptoError::TooManyReferences { actual: 2, max: 1 })
+    ));
+
+    let missing_uri_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"#
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&missing_uri_xml, &certs, &policy),
+        Err(CryptoError::InvalidReferenceUri { .. })
+    ));
+
+    let typed_ref_xml = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference URI="#resp1" Type="http://www.w3.org/2000/09/xmldsig#Object"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&typed_ref_xml, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+}
+
+#[test]
+fn rejects_dtd_duplicate_id_xml_id_and_xpointer_and_ignores_namespaced_id() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+
+    for dtd in [
+        format!(r#"<!DOCTYPE foo><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"/>"#),
+        format!(
+            r#"<!DOCTYPE foo SYSTEM "http://example.com/a.dtd"><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"/>"#
+        ),
+        format!(
+            r#"<!DOCTYPE foo PUBLIC "-//X//Y//EN" "http://example.com/a.dtd"><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"/>"#
+        ),
+        format!(
+            r#"<!DOCTYPE foo [<!ENTITY x "y">]><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"/>"#
+        ),
+    ] {
+        assert!(matches!(
+            verify_and_extract_signed(&dtd, &certs, &policy),
+            Err(CryptoError::DtdNotAllowed)
+        ));
+    }
+
+    for dup_xml in [
+        format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="dup"><Child ID="dup"/></samlp:Response>"#
+        ),
+        format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xml:id="dup"><Child ID="dup"/></samlp:Response>"#
+        ),
+        format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="dup"><Child xml:id="dup"/></samlp:Response>"#
+        ),
+        format!(r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="dup" xml:id="dup"/>"#),
+        format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xml:id="dup"><Child xml:id="dup"/></samlp:Response>"#
+        ),
+    ] {
+        assert!(matches!(
+            verify_and_extract_signed(&dup_xml, &certs, &policy),
+            Err(CryptoError::DuplicateIdAttribute { .. })
+        ));
+    }
+
+    assert!(matches!(
+        verify_and_extract_signed(
+            &format!(r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="element(/1/2)"/>"#),
+            &certs,
+            &policy
+        ),
+        Err(CryptoError::InvalidIdAttribute { .. })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(XPOINTER_ATTACK_XML, &certs, &policy),
+        Err(CryptoError::InvalidIdAttribute { .. })
+    ));
+
+    let xpointer_sig = standard_sig_template("#xpointer(id('root'))");
+    let xpointer_ref_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="root">{xpointer_sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&xpointer_ref_xml, &certs, &policy),
+        Err(CryptoError::InvalidReferenceUri { .. })
+    ));
+
+    let sig = standard_sig_template("#nsonly");
+    let ns_only_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:x="urn:example:x" x:ID="nsonly">{sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&ns_only_xml, &certs, &policy),
+        Err(CryptoError::InvalidReferenceUri { .. })
+    ));
+
+    let sig_resp = standard_sig_template("#resp1");
+    let ns_shadow_template = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:x="urn:example:x" ID="resp1">{sig_resp}<Child x:ID="resp1"/></samlp:Response>"#
+    );
+    let ns_shadow_signed = sign_xml(&ns_shadow_template, &rsa_key(), &policy).unwrap();
+    assert!(verify_and_extract_signed(&ns_shadow_signed, &certs, &policy).is_ok());
+}
+
+#[test]
+fn enforces_bounds_and_enveloped_structure_and_rejects_attack_vectors() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+    let resp = signed_response_xml();
+
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &[], &policy),
+        Err(CryptoError::EmptyCertificates)
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &certs, &policy.clone().with_max_xml_bytes(10)),
+        Err(CryptoError::InputTooLarge { .. })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed("<Root/>", &certs, &policy),
+        Err(CryptoError::MissingSignature)
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &certs, &policy.clone().with_max_signatures(0)),
+        Err(CryptoError::TooManySignatures { .. })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &certs, &policy.clone().with_max_references(0)),
+        Err(CryptoError::TooManyReferences { .. })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &certs, &policy.clone().with_max_xml_depth(2)),
+        Err(CryptoError::XmlDepthExceeded { max: 2 })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &certs, &policy.clone().with_max_xml_nodes(3)),
+        Err(CryptoError::TooManyXmlNodes { max: 3 })
+    ));
+
+    let non_enveloped_sig = standard_sig_template("#a1");
+    let non_enveloped = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="r1">{non_enveloped_sig}<saml:Assertion ID="a1"/></samlp:Response>"#
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&non_enveloped, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    let wrapped_sig = standard_sig_template("#a1");
+    let wrapped_template = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="r1"><Wrapper><saml:Assertion ID="a1">{wrapped_sig}</saml:Assertion></Wrapper></samlp:Response>"#
+    );
+    let wrapped_signed = sign_xml(&wrapped_template, &rsa_key(), &policy).unwrap();
+    assert!(matches!(
+        verify_and_extract_signed(&wrapped_signed, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // Nested `<ds:Signature>` inside `<ds:KeyInfo>` is rejected.
+    let nested_sig_xml = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><ds:Signature/></ds:KeyInfo></ds:Signature></samlp:Response>"##,
+        SignatureAlgorithm::RsaSha256.uri()
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&nested_sig_xml, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // Existing attack vectors.
+    assert!(matches!(
+        verify_and_extract_signed(
+            OBJECT_ATTACK_XML,
+            &certs,
+            &policy.clone().with_min_rsa_bits(1024)
+        ),
+        Err(CryptoError::InvalidSignature)
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(
+            ANCESTOR_ATTACK_XML,
+            &certs,
+            &policy.clone().with_min_rsa_bits(1024)
+        ),
+        Err(CryptoError::InvalidSignature)
+    ));
+}
+
+#[test]
+fn verifies_existing_test_vectors_and_rollover() {
+    let rsa_xml = signed_response_xml();
+    let default_policy = SignaturePolicy::default();
+
+    assert_eq!(
+        verify_and_extract_signed(&rsa_xml, &[ec_cert(), rsa_cert()], &default_policy)
+            .unwrap()
+            .matched_cert_index(),
+        1
+    );
+    assert_eq!(
+        verify_and_extract_signed(&rsa_xml, &[rsa_cert(), ec_cert()], &default_policy)
+            .unwrap()
+            .matched_cert_index(),
+        0
+    );
+
+    // Undersized 1024-bit cert is skipped during rollover rather than aborting.
+    assert_eq!(
+        verify_and_extract_signed(&rsa_xml, &[alt_rsa_cert(), rsa_cert()], &default_policy)
+            .unwrap()
+            .matched_cert_index(),
+        1
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&rsa_xml, &[alt_rsa_cert()], &default_policy),
+        Err(CryptoError::KeyTooSmall {
+            bits: 1024,
+            min_bits: 2048
+        })
+    ));
+
+    // Tampered signed body fails.
+    let tampered = rsa_xml.replacen("idp.example.com", "evil.example.com", 1);
+    assert!(matches!(
+        verify_and_extract_signed(&tampered, &[ec_cert(), rsa_cert()], &default_policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // Dual-signed SHA-256 fixture (signed with 1024-bit `private.der` / `cert.pem`).
+    let multi_cert = Certificate::from_pem(CERT_PEM).unwrap();
+    let multi_verified = verify_and_extract_signed(
+        MULTI_SIGNED_RESPONSE,
+        &[rsa_cert(), multi_cert],
+        &SignaturePolicy::default().with_min_rsa_bits(1024),
+    )
+    .unwrap();
+    assert!(multi_verified.root_was_signed());
+    assert_eq!(multi_verified.matched_cert_index(), 1);
+
+    let extracted =
+        extract_root_signature_certs(EC_SIGNED_RESPONSE, 1024 * 1024, DEFAULT_MAX_XML_NODES, 8)
+            .unwrap();
+    assert_eq!(extracted, vec![ec_cert()]);
+    assert!(matches!(
+        extract_root_signature_certs(EC_SIGNED_RESPONSE, 1024 * 1024, DEFAULT_MAX_XML_NODES, 0),
+        Err(CryptoError::TooManyCertificates { actual: 1, max: 0 })
+    ));
+
+    #[cfg(feature = "sha1")]
+    {
+        let ec_policy = SignaturePolicy::default().allow_digest_algorithm(DigestAlgorithm::Sha1);
+        assert_eq!(
+            verify_and_extract_signed(EC_SIGNED_RESPONSE, &[rsa_cert(), ec_cert()], &ec_policy)
+                .unwrap()
+                .matched_cert_index(),
+            1
+        );
+        assert_eq!(
+            verify_and_extract_signed(EC_SIGNED_RESPONSE, &[ec_cert(), rsa_cert()], &ec_policy)
+                .unwrap()
+                .matched_cert_index(),
+            0
+        );
+
+        let sha1_rsa_policy = SignaturePolicy::default()
+            .allow_signature_algorithm(SignatureAlgorithm::RsaSha1)
+            .allow_digest_algorithm(DigestAlgorithm::Sha1)
+            .with_min_rsa_bits(1024);
+        assert!(
+            verify_and_extract_signed(RSA_SHA1_RESPONSE, &[alt_rsa_cert()], &sha1_rsa_policy)
+                .is_ok()
+        );
+    }
+
+    #[cfg(not(feature = "sha1"))]
+    {
+        let sha1_opt_in = SignaturePolicy::default().allow_digest_algorithm(DigestAlgorithm::Sha1);
+        assert!(matches!(
+            verify_and_extract_signed(EC_SIGNED_RESPONSE, &[ec_cert()], &sha1_opt_in),
+            Err(CryptoError::DigestAlgorithmNotAllowed { .. })
+        ));
+    }
+}
+
+#[test]
+fn w3c_c14n_and_exc_c14n_vectors_and_boundaries() {
+    // W3C C14N 1.0 §3.1: PIs, comments, outside-root `\n`, XML decl omitted.
+    let s31 = "<?xml version=\"1.0\"?>\n\n<?pi1   val?>\n<!-- c1 -->\n<doc>Hello</doc><!-- c2 -->\n<?pi2?>\n";
+    assert_eq!(
+        c14n_str(s31, C14nMode::Inclusive, false, "", true),
+        "<?pi1 val?>\n<doc>Hello</doc>\n<?pi2?>"
+    );
+    assert_eq!(
+        c14n_str(s31, C14nMode::Inclusive, true, "", true),
+        "<?pi1 val?>\n<!-- c1 -->\n<doc>Hello</doc>\n<!-- c2 -->\n<?pi2?>"
+    );
+    // `include_doc_root_misc = false` (URI="#id") omits outside-root PIs/comments.
+    assert_eq!(
+        c14n_str(s31, C14nMode::Inclusive, true, "", false),
+        "<doc>Hello</doc>"
+    );
+
+    // W3C C14N 1.0 §3.3: sorting of namespaces and attributes, empty tags expanded.
+    let s33 = r#"<doc xmlns:b="http://b" xmlns="http://default" xmlns:a="http://a"><e b:k="1" a:k="2" z="3" a="4" b:a="5"/></doc>"#;
+    assert_eq!(
+        c14n_str(s33, C14nMode::Inclusive, false, "", false),
+        r#"<doc xmlns="http://default" xmlns:a="http://a" xmlns:b="http://b"><e a="4" z="3" a:k="2" b:a="5" b:k="1"></e></doc>"#
+    );
+
+    // W3C C14N 1.0 §3.4: escaping & normalization (including `\r\n` in comments and PIs).
+    let s34 = "<doc a=\"a&amp;b&lt;c&gt;&quot;d'e&#x9;&#xA;&#xD;\">a&amp;b&lt;c>d&#xD;<!--x\r\ny\rz--><?p a\r\nb?><?q?></doc>";
+    assert_eq!(
+        c14n_str(s34, C14nMode::Inclusive, true, "", false),
+        "<doc a=\"a&amp;b&lt;c>&quot;d'e&#x9;&#xA;&#xD;\">a&amp;b&lt;c&gt;d&#xD;<!--x\ny\nz--><?p a\nb?><?q?></doc>"
+    );
+
+    // Aliased prefixes keep their exact source prefix (not `lookup_prefix`).
+    let aliased = r#"<a xmlns:p="urn:u" xmlns:q="urn:u"><q:b p:k="1"/></a>"#;
+    assert_eq!(
+        c14n_str(aliased, C14nMode::Exclusive, false, "", false),
+        r#"<a><q:b xmlns:p="urn:u" xmlns:q="urn:u" p:k="1"></q:b></a>"#
+    );
+
+    // Classic Exc-C14N `xmlns=""` deferral with and without `#default`.
+    let deferral = r#"<a xmlns="urn:u" xmlns:p="urn:v"><p:b xmlns=""><c/></p:b></a>"#;
+    assert_eq!(
+        c14n_str(deferral, C14nMode::Exclusive, false, "", false),
+        r#"<a xmlns="urn:u"><p:b xmlns:p="urn:v"><c xmlns=""></c></p:b></a>"#
+    );
+    assert_eq!(
+        c14n_str(deferral, C14nMode::Exclusive, false, "#default", false),
+        r#"<a xmlns="urn:u"><p:b xmlns="" xmlns:p="urn:v"><c></c></p:b></a>"#
+    );
+
+    // Inclusive C14N inherits all `xml:*` (incl. `xml:id`, verbatim `xml:base`, empty `xml:lang=""`).
+    let xml_inherit = r#"<a xml:lang="en" xml:space="preserve" xml:base="http://ex.com/a/" xml:id="root"><b xml:lang=""><c ID="target"/></b></a>"#;
+    assert_eq!(
+        c14n_by_id(xml_inherit, "target", C14nMode::Inclusive, false, ""),
+        r#"<c ID="target" xml:base="http://ex.com/a/" xml:id="root" xml:lang="" xml:space="preserve"></c>"#
+    );
+    assert_eq!(
+        c14n_by_id(xml_inherit, "target", C14nMode::Exclusive, false, ""),
+        r#"<c ID="target"></c>"#
+    );
+
+    // `PrefixList` cap of 256 counted before `dedup()`.
+    let ok_256 = vec!["a"; 256].join(" ");
+    assert_eq!(PrefixList::parse(&ok_256).unwrap().as_slice(), &["a"]);
+    let bad_257 = vec!["a"; 257].join(" ");
+    assert!(matches!(
+        PrefixList::parse(&bad_257),
+        Err(CryptoError::InvalidSignature)
+    ));
+}
+
+#[test]
+fn namespace_amplification_bomb_and_template_edge_cases() {
+    let policy = SignaturePolicy::default();
+    let key = rsa_key();
+    let certs = [rsa_cert()];
+
+    // Exc-C14N namespace-repetition amplification bomb bounded by `max_canonical_bytes`.
+    let big_uri = format!("urn:{}", "x".repeat(500));
+    let mut bomb = format!(r#"<r xmlns:a="{big_uri}">"#);
+    for _ in 0..100 {
+        bomb.push_str("<a:x/>");
+    }
+    bomb.push_str("</r>");
+    let prepared = prepare_xml(&bomb, 1024 * 1024, 10_000, 128).unwrap();
+    let doc = parse_prepared_xml(&prepared, 10_000).unwrap();
+    let empty_prefixes = PrefixList::empty();
+    let mut budget = C14nBudget::new(4096);
+    let mut sink = BoundedVecSink::new(bomb.len(), &mut budget);
+    let opts = C14nOptions {
+        mode: C14nMode::Exclusive,
+        with_comments: false,
+        inclusive_prefixes: &empty_prefixes,
+        excluded: None,
+        include_doc_root_misc: false,
+        max_depth: 128,
+        inject_text: None,
+    };
+    let mut ws = C14nWorkspace::new();
+    assert!(matches!(
+        canonicalize(&doc, doc.root_element(), &opts, &mut sink, &mut ws),
+        Err(CryptoError::CanonicalOutputTooLarge { max: 4096 })
+    ));
+
+    // `>` inside attribute value on `<ds:DigestValue>` / `<ds:SignatureValue>` splices cleanly.
+    let attr_gt = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/><ds:Transform Algorithm="{TRANSFORM_EXCL_C14N_WITH_COMMENTS}"><ec:InclusiveNamespaces xmlns:ec="{XML_EXC_C14N_NS}" PrefixList="#default samlp"/></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue data-x="a>b" /></ds:Reference></ds:SignedInfo><ds:SignatureValue Id="sv1" data-y="c>d">   </ds:SignatureValue></ds:Signature><!-- stripped --></samlp:Response>"##,
+        SignatureAlgorithm::RsaSha256.uri()
+    );
+    let signed_gt = sign_xml(&attr_gt, &key, &policy).unwrap();
+    let verified_gt = verify_and_extract_signed(&signed_gt, &certs, &policy).unwrap();
+    assert!(!verified_gt.xml().contains("stripped"));
+
+    // Comment-split `<ds:DigestValue>` still verifies.
+    let split_dv = signed_gt.replacen(
+        "<ds:DigestValue data-x=\"a>b\">",
+        "<ds:DigestValue data-x=\"a>b\"><!--c-->",
+        1,
+    );
+    assert!(verify_and_extract_signed(&split_dv, &certs, &policy).is_ok());
+
+    // Half-filled signature template is rejected by `sign_xml`.
+    let half_filled = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue>AAAA</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##,
+        SignatureAlgorithm::RsaSha256.uri()
+    );
+    assert!(matches!(
+        sign_xml(&half_filled, &key, &policy),
+        Err(CryptoError::InvalidSignatureTemplate(_))
+    ));
+
+    // Comment inside empty template slot is rejected by `sign_xml`.
+    let comment_slot = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue><!--x--></ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##,
+        SignatureAlgorithm::RsaSha256.uri()
+    );
+    assert!(matches!(
+        sign_xml(&comment_slot, &key, &policy),
+        Err(CryptoError::InvalidSignatureTemplate(_))
+    ));
+
+    // Non-whitespace text inside structural container is rejected.
+    let garbage_si = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo>junk<ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##,
+        SignatureAlgorithm::RsaSha256.uri()
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&garbage_si, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // Opt-in Inclusive C14N and `URI=""` vs `URI="#r1"` outside-root PI handling.
+    let incl_policy =
+        SignaturePolicy::default().allow_canonicalization_algorithm(C14nAlgorithm::Inclusive);
+    let empty_uri_sig = sig_template(
+        "",
+        TRANSFORM_INCL_C14N,
+        SignatureAlgorithm::RsaSha256.uri(),
+        &[TRANSFORM_ENVELOPED, TRANSFORM_INCL_C14N],
+        DIGEST_SHA256,
+    );
+    let empty_uri_xml = format!(
+        r#"<?pi-before?><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1">{empty_uri_sig}</samlp:Response><?pi-after?>"#
+    );
+    let signed_empty_uri = sign_xml(&empty_uri_xml, &key, &incl_policy).unwrap();
+    let verified_empty_uri =
+        verify_and_extract_signed(&signed_empty_uri, &certs, &incl_policy).unwrap();
+    assert!(verified_empty_uri.xml().starts_with("<?pi-before?>\n"));
+    assert!(verified_empty_uri.xml().ends_with("\n<?pi-after?>"));
+
+    let id_uri_xml = format!(
+        r#"<?pi-before?><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1">{}</samlp:Response><?pi-after?>"#,
+        standard_sig_template("#r1")
+    );
+    let signed_id_uri = sign_xml(&id_uri_xml, &key, &policy).unwrap();
+    let verified_id_uri = verify_and_extract_signed(&signed_id_uri, &certs, &policy).unwrap();
+    assert!(!verified_id_uri.xml().contains("pi-before"));
+    assert!(!verified_id_uri.xml().contains("pi-after"));
+}
+
+#[test]
+fn ecdsa_accepts_both_low_s_and_high_s_signatures() {
+    fn flip_p256_s(sig: &[u8]) -> Vec<u8> {
+        // NIST P-256 curve order n.
+        const P256_N: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2,
+            0xfc, 0x63, 0x25, 0x51,
+        ];
+        let mut flipped = sig.to_vec();
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let diff = u16::from(P256_N[i])
+                .wrapping_sub(u16::from(sig[32 + i]))
+                .wrapping_sub(borrow);
+            flipped[32 + i] = diff as u8;
+            borrow = (diff >> 15) & 1;
+        }
+        flipped
+    }
+
+    let key = PrivateKey::generate(KeySpec::EcP256).unwrap();
+    let pub_key = key.public_key();
+    let msg = b"saml-high-s-interop-test";
+    let sig = signing::sign(&key, SignatureAlgorithm::EcdsaSha256, msg).unwrap();
+    assert_eq!(sig.len(), 64);
+    assert!(signing::verify(&pub_key, SignatureAlgorithm::EcdsaSha256, msg, &sig).unwrap());
+
+    let flipped = flip_p256_s(&sig);
+    assert_ne!(&flipped[32..], &sig[32..]);
+    assert!(signing::verify(&pub_key, SignatureAlgorithm::EcdsaSha256, msg, &flipped).unwrap());
+
+    // Also verify flipped high-S signature embedded in XMLDSig `<ds:SignatureValue>`.
+    let tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1">{}</samlp:Response>"#,
+        sig_template(
+            "#r1",
+            TRANSFORM_EXCL_C14N,
+            SignatureAlgorithm::EcdsaSha256.uri(),
+            &[TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N],
+            DIGEST_SHA256,
+        )
+    );
+    let signed = sign_xml(&tpl, &key, &SignaturePolicy::default()).unwrap();
+    let start = signed.find("<ds:SignatureValue>").unwrap() + "<ds:SignatureValue>".len();
+    let end = signed[start..].find("</ds:SignatureValue>").unwrap() + start;
+    let raw = general_purpose::STANDARD
+        .decode(&signed[start..end])
+        .unwrap();
+    let flipped_xml_sig = flip_p256_s(&raw);
+    let mutated = format!(
+        "{}{}{}",
+        &signed[..start],
+        encode_base64_compact(&flipped_xml_sig),
+        &signed[end..]
+    );
+    verify_and_extract_signed_with_keys(&mutated, &[pub_key], &SignaturePolicy::default()).unwrap();
+}
+
+#[test]
+fn prescan_rejects_xmlns_expansion_in_scope_and_attr_dos() {
+    let default_nodes = DEFAULT_MAX_XML_NODES;
+
+    // H1: 5 nested ancestors * 100 xmlns = 500 in scope, plus 2,200 `<x xmlns:q="b"/>` leaves
+    // => expanded_ns_refs = 1,500 + 2,200 * 501 = 1,103,700, exceeding the input- and node-scaled cap.
+    let mut expanded = String::with_capacity(48 * 1024);
+    for depth in 0..5 {
+        let _ = write!(&mut expanded, "<n{depth}");
+        for k in 0..100 {
+            let _ = write!(&mut expanded, " xmlns:p{depth}_{k}=\"urn:ns\"");
+        }
+        expanded.push('>');
+    }
+    for _ in 0..2_200 {
+        expanded.push_str("<x xmlns:q=\"b\"/>");
+    }
+    for depth in (0..5).rev() {
+        let _ = write!(&mut expanded, "</n{depth}>");
+    }
+    assert!(matches!(
+        parse_check(
+            &expanded,
+            4 * 1024 * 1024,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+
+    // R4-M1: per-element xmlns cap (`MAX_XMLNS_PER_ELEMENT` accepted, `+ 1` rejected).
+    let mut at_elem_ns_cap = String::from("<r");
+    for i in 0..MAX_XMLNS_PER_ELEMENT {
+        let _ = write!(&mut at_elem_ns_cap, " xmlns:p{i}=\"urn:n\"");
+    }
+    let ok_elem_ns = format!("{at_elem_ns_cap}/>");
+    assert!(
+        parse_check(
+            &ok_elem_ns,
+            4 * 1024 * 1024,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH,
+        )
+        .is_ok()
+    );
+    let over_elem_ns = format!("{at_elem_ns_cap} xmlns:extra=\"urn:e\"/>");
+    assert!(matches!(
+        parse_check(
+            &over_elem_ns,
+            4 * 1024 * 1024,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH,
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+
+    // H1: in-scope xmlns cap (`MAX_XMLNS_IN_SCOPE` accepted across nested elements, `+ 1` rejected).
+    let mut at_ns_cap = String::new();
+    let levels = MAX_XMLNS_IN_SCOPE.div_ceil(MAX_XMLNS_PER_ELEMENT);
+    for level in 0..levels {
+        let _ = write!(&mut at_ns_cap, "<n{level}");
+        let start = level * MAX_XMLNS_PER_ELEMENT;
+        let end = (start + MAX_XMLNS_PER_ELEMENT).min(MAX_XMLNS_IN_SCOPE);
+        for i in start..end {
+            let _ = write!(&mut at_ns_cap, " xmlns:p{i}=\"urn:n\"");
+        }
+        at_ns_cap.push('>');
+    }
+    at_ns_cap.push_str("<leaf/>");
+    for level in (0..levels).rev() {
+        let _ = write!(&mut at_ns_cap, "</n{level}>");
+    }
+    assert!(
+        parse_check(
+            &at_ns_cap,
+            4 * 1024 * 1024,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        )
+        .is_ok()
+    );
+
+    let over_ns_cap = at_ns_cap.replacen("<leaf/>", "<leaf xmlns:extra=\"urn:e\"/>", 1);
+    assert!(matches!(
+        parse_check(
+            &over_ns_cap,
+            4 * 1024 * 1024,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+
+    // M5: per-element attribute cap (`MAX_ATTRS_PER_ELEMENT` accepted, `+ 1` rejected).
+    let mut at_attr_cap = String::from("<r");
+    for i in 0..MAX_ATTRS_PER_ELEMENT {
+        let _ = write!(&mut at_attr_cap, " a{i}=\"1\"");
+    }
+    let ok_attrs = format!("{at_attr_cap}/>");
+    assert!(
+        parse_check(
+            &ok_attrs,
+            4 * 1024 * 1024,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        )
+        .is_ok()
+    );
+
+    let over_attrs = format!("{at_attr_cap} extra=\"1\"/>");
+    assert!(matches!(
+        parse_check(
+            &over_attrs,
+            4 * 1024 * 1024,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+}
+
+#[test]
+fn c14n_skips_xmlns_free_leaves_and_tracks_real_xmlns_decls() {
+    let policy = SignaturePolicy::default();
+    let sig = standard_sig_template("#r1");
+
+    // H2: 500 unused xmlns bindings split across two nested elements + 10,000 `<x/>` leaves, plus
+    // a decoy attribute value containing `xmlns` and a real nested `xmlns:k` declaration (plus
+    // default undeclaration).
+    let mut xml = format!(r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}""#);
+    for i in 0..250 {
+        let _ = write!(&mut xml, " xmlns:u{i}=\"urn:u:{i}\"");
+    }
+    xml.push_str(r#" ID="r1">"#);
+    xml.push_str(&sig);
+    xml.push_str("<w");
+    for i in 250..500 {
+        let _ = write!(&mut xml, " xmlns:u{i}=\"urn:u:{i}\"");
+    }
+    xml.push('>');
+    xml.push_str(r#"<x a="xmlns" b='xmlns:fake="urn:f"'/>"#);
+    xml.push_str(r#"<x xmlns:k="urn:k"><k:y/></x>"#);
+    xml.push_str(r#"<x xmlns="urn:d"><y xmlns=""/></x>"#);
+    for _ in 0..10_000 {
+        xml.push_str("<x/>");
+    }
+    xml.push_str("</w></samlp:Response>");
+
+    let signed = sign_xml(&xml, &rsa_key(), &policy).unwrap();
+    let verified = verify_and_extract_signed(&signed, &[rsa_cert()], &policy).unwrap();
+    assert!(
+        verified
+            .xml()
+            .contains(r#"<x a="xmlns" b="xmlns:fake=&quot;urn:f&quot;"></x>"#)
+    );
+    assert!(
+        verified
+            .xml()
+            .contains(r#"<x><k:y xmlns:k="urn:k"></k:y></x>"#)
+    );
+    assert!(
+        verified
+            .xml()
+            .contains(r#"<x xmlns="urn:d"><y xmlns=""></y></x>"#)
+    );
+    assert!(!verified.xml().contains("xmlns:u0"));
+    assert!(!verified.xml().contains("xmlns:u250"));
+    assert!(!verified.xml().contains(r#"xmlns:fake="urn:f""#));
+}
+
+#[test]
+fn extract_root_signature_certs_counts_before_decode_and_enforces_nodes() {
+    let xml = format!(
+        r#"<r><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>!!!not-base64!!!</ds:X509Certificate><ds:X509Certificate>AAAA</ds:X509Certificate><ds:X509Certificate>BBBB</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature></r>"#
+    );
+    // Count check must fire before base64 decoding cert #0.
+    assert!(matches!(
+        extract_root_signature_certs(&xml, 1024 * 1024, DEFAULT_MAX_XML_NODES, 2),
+        Err(CryptoError::TooManyCertificates { actual: 3, max: 2 })
+    ));
+    assert!(matches!(
+        extract_root_signature_certs(&xml, 1024 * 1024, DEFAULT_MAX_XML_NODES, 3),
+        Err(CryptoError::InvalidCertificate { .. })
+    ));
+    assert!(matches!(
+        extract_root_signature_certs(&xml, 1024 * 1024, 3, 8),
+        Err(CryptoError::TooManyXmlNodes { max: 3 })
+    ));
+}
+
+#[test]
+fn rejects_empty_prefixed_xmlns_and_xmlns_prefix_binding() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+    let key = rsa_key();
+
+    for bad in [
+        r#"<r xmlns:p=""/>"#,
+        r#"<r><c xmlns:p=""/></r>"#,
+        r#"<r xmlns:xmlns="urn:foo"/>"#,
+        r#"<r><c xmlns:xmlns="urn:foo"/></r>"#,
+        r#"<a b:xmlns="x"/>"#,
+        r#"<r xmlns:p="urn:p" p:xmlns="1"/>"#,
+        r#"<r><c x:xmlns="urn:a"/></r>"#,
+    ] {
+        assert!(
+            matches!(
+                verify_and_extract_signed(bad, &certs, &policy),
+                Err(CryptoError::InvalidXml(_))
+            ),
+            "expected InvalidXml in verify for {bad}"
+        );
+        assert!(
+            matches!(
+                sign_xml(bad, &key, &policy),
+                Err(CryptoError::InvalidXml(_))
+            ),
+            "expected InvalidXml in sign for {bad}"
+        );
+        assert!(
+            matches!(
+                extract_root_signature_certs(bad, 1024 * 1024, DEFAULT_MAX_XML_NODES, 8),
+                Err(CryptoError::InvalidXml(_))
+            ),
+            "expected InvalidXml in extract_root_signature_certs for {bad}"
+        );
+    }
+
+    // Default namespace undeclaration remains valid.
+    assert!(matches!(
+        verify_and_extract_signed(r#"<r xmlns="urn:a"><c xmlns=""/></r>"#, &certs, &policy),
+        Err(CryptoError::MissingSignature)
+    ));
+}
+
+#[test]
+fn normalizes_bare_cr_adjacent_to_references_and_preserves_char_ref() {
+    assert!(matches!(
+        prepare_xml("<r>plain text</r>", 1024, 100, DEFAULT_MAX_XML_DEPTH).unwrap(),
+        Cow::Borrowed(_)
+    ));
+    assert!(matches!(
+        prepare_xml("<r>a\r\nb\r\n</r>", 1024, 100, DEFAULT_MAX_XML_DEPTH).unwrap(),
+        Cow::Borrowed(_)
+    ));
+    let normalized = prepare_xml("<r>a\r\r\nb</r>", 1024, 100, DEFAULT_MAX_XML_DEPTH).unwrap();
+    assert!(matches!(normalized, Cow::Owned(_)));
+    assert_eq!(normalized, "<r>a\n\r\nb</r>");
+
+    assert_eq!(
+        c14n_str("<doc>a\r&amp;</doc>", C14nMode::Inclusive, false, "", false),
+        "<doc>a\n&amp;</doc>"
+    );
+    assert_eq!(
+        c14n_str("<doc>&amp;\r</doc>", C14nMode::Inclusive, false, "", false),
+        "<doc>&amp;\n</doc>"
+    );
+    assert_eq!(
+        c14n_str("<doc>&#xD;\r</doc>", C14nMode::Inclusive, false, "", false),
+        "<doc>&#xD;\n</doc>"
+    );
+    assert_eq!(
+        c14n_str(
+            "<doc>&#xD;\r\n</doc>",
+            C14nMode::Inclusive,
+            false,
+            "",
+            false
+        ),
+        "<doc>&#xD;\n</doc>"
+    );
+
+    // Round-trip `sign_xml` + `verify_and_extract_signed` with leading BOM and bare `\r`.
+    let policy = SignaturePolicy::default();
+    let sig = standard_sig_template("#r1");
+    let raw = format!(
+        "\u{FEFF}<samlp:Response xmlns:samlp=\"{SAML_PROTOCOL_NS}\" xmlns:saml=\"{SAML_ASSERTION_NS}\" ID=\"r1\">{sig}<saml:Issuer>a\r&amp;|&amp;\r|&#xD;\r</saml:Issuer></samlp:Response>"
+    );
+    let signed = sign_xml(&raw, &rsa_key(), &policy).unwrap();
+    assert!(!signed.starts_with('\u{FEFF}'));
+    assert!(signed.contains("a\r&amp;|&amp;\r|&#xD;\r"));
+    let verified = verify_and_extract_signed(&signed, &[rsa_cert()], &policy).unwrap();
+    let expected_issuer = format!(
+        "<saml:Issuer xmlns:saml=\"{SAML_ASSERTION_NS}\">a\n&amp;|&amp;\n|&#xD;\n</saml:Issuer>"
+    );
+    assert!(
+        verified.xml().contains(&expected_issuer),
+        "unexpected canonical XML: {}",
+        verified.xml()
+    );
+}
+
+#[test]
+fn sign_xml_rejects_duplicate_target_and_cumulative_reference_limit() {
+    let policy = SignaturePolicy::default();
+    let key = rsa_key();
+    let filled = signed_response_xml();
+    let extra = standard_sig_template("#resp1");
+
+    let filled_then_empty = filled.replacen("<saml:Issuer>", &format!("{extra}<saml:Issuer>"), 1);
+    assert!(matches!(
+        sign_xml(&filled_then_empty, &key, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    let empty_then_filled = filled.replacen("<ds:Signature ", &format!("{extra}<ds:Signature "), 1);
+    assert!(matches!(
+        sign_xml(&empty_then_filled, &key, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    let assertion_sig = standard_sig_template("#a1");
+    let inner_tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1"><saml:Assertion ID="a1">{assertion_sig}</saml:Assertion></samlp:Response>"#
+    );
+    let inner_signed = sign_xml(&inner_tpl, &key, &policy).unwrap();
+    let outer_sig = standard_sig_template("#resp1");
+    let dual_tpl =
+        inner_signed.replacen("<saml:Assertion", &format!("{outer_sig}<saml:Assertion"), 1);
+    assert!(matches!(
+        sign_xml(&dual_tpl, &key, &policy.clone().with_max_references(1)),
+        Err(CryptoError::TooManyReferences { actual: 2, max: 1 })
+    ));
+}
+
+#[test]
+fn prescan_rejects_leading_colon_names_and_unclosed_tag_floods() {
+    let default_nodes = DEFAULT_MAX_XML_NODES;
+    let default_bytes = 4 * 1024 * 1024;
+
+    // R2-H1: leading-colon element, attribute, and close tag names rejected immediately.
+    let mut amp = String::from("<r");
+    for i in 0..100 {
+        let _ = write!(&mut amp, " xmlns:p{i}=\"u\"");
+    }
+    amp.push('>');
+    for _ in 0..200 {
+        amp.push_str("<c :xmlns=\"u\"/>");
+    }
+    amp.push_str("</r>");
+
+    for bad in [
+        r#"<c :xmlns="u"/>"#,
+        amp.as_str(),
+        r#"<e :ID="x"/>"#,
+        "<:foo/>",
+        "<foo></:foo>",
+        "<:foo></foo>",
+    ] {
+        assert!(
+            matches!(
+                prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+                Err(CryptoError::InvalidXml(_))
+            ),
+            "expected immediate InvalidXml in prepare_xml for {bad}"
+        );
+    }
+
+    // R2-H2: unclosed start tags exceeding MAX_XMLNS_IN_SCOPE or MAX_ATTRS_PER_ELEMENT.
+    let mut ns_flood = String::from("<r");
+    for i in 0..=MAX_XMLNS_IN_SCOPE {
+        let _ = write!(&mut ns_flood, " xmlns:p{i}=\"u\"");
+    }
+    let ns_flood_trailing = format!("{ns_flood} x=\"");
+    for bad in [ns_flood.as_str(), ns_flood_trailing.as_str()] {
+        assert!(matches!(
+            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            Err(CryptoError::InvalidXml(_))
+        ));
+    }
+
+    let mut attr_flood = String::from("<r");
+    for i in 0..=MAX_ATTRS_PER_ELEMENT {
+        let _ = write!(&mut attr_flood, " a{i}=\"1\"");
+    }
+    let attr_flood_trailing = format!("{attr_flood} x=\"");
+    let mut attr_exact = String::from("<r");
+    for i in 0..MAX_ATTRS_PER_ELEMENT {
+        let _ = write!(&mut attr_exact, " a{i}=\"1\"");
+    }
+    let attr_exact_trailing = format!("{attr_exact} x=\"");
+    for bad in [
+        attr_flood.as_str(),
+        attr_flood_trailing.as_str(),
+        attr_exact_trailing.as_str(),
+    ] {
+        assert!(matches!(
+            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            Err(CryptoError::InvalidXml(_))
+        ));
+    }
+}
+
+#[test]
+fn prescan_enforces_xmlns_uri_len_distinct_count_attr_cmp_budget_and_depth() {
+    let default_nodes = DEFAULT_MAX_XML_NODES;
+    let default_bytes = 4 * 1024 * 1024;
+
+    // R2-H3: single `xmlns` URI length bound.
+    let ok_uri = "a".repeat(MAX_XMLNS_URI_BYTES);
+    let too_long_uri = "a".repeat(MAX_XMLNS_URI_BYTES + 1);
+    assert!(
+        parse_check(
+            &format!(r#"<r xmlns:p="{ok_uri}"/>"#),
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH,
+        )
+        .is_ok()
+    );
+    for bad in [
+        format!(r#"<r xmlns="{too_long_uri}"/>"#),
+        format!(r#"<r xmlns:p="{too_long_uri}"/>"#),
+    ] {
+        assert!(matches!(
+            prepare_xml(&bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            Err(CryptoError::InvalidXml(_))
+        ));
+    }
+
+    // R2-H3: distinct `xmlns` bindings capped, while > 4096 identical bindings succeed.
+    let mut distinct = String::from("<r>");
+    for i in 0..=MAX_DISTINCT_XMLNS {
+        let _ = write!(&mut distinct, "<x xmlns:p{i}=\"urn:u\"/>");
+    }
+    distinct.push_str("</r>");
+    assert!(matches!(
+        prepare_xml(
+            &distinct,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+
+    let mut repeated = String::from("<r>");
+    for _ in 0..(MAX_DISTINCT_XMLNS + 500) {
+        repeated.push_str(r#"<x xmlns:p="urn:same"/>"#);
+    }
+    repeated.push_str("</r>");
+    assert!(
+        parse_check(
+            &repeated,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH,
+        )
+        .is_ok()
+    );
+
+    // R2-H3: pairwise prefixed-attribute comparison budget with long shared-prefix URI,
+    // bounded by `min(max_xml_bytes, input.len()) * 64` (floored at 12 MiB) even when
+    // `max_xml_bytes = usize::MAX`.
+    let long_prefix = format!("urn:{}", "a".repeat(2000));
+    let mut cmp_bomb = format!(r#"<r xmlns:p="{long_prefix}">"#);
+    for _ in 0..2 {
+        cmp_bomb.push_str("<e");
+        for i in 0..200 {
+            let _ = write!(&mut cmp_bomb, " p:a{i}=\"1\"");
+        }
+        cmp_bomb.push_str("/>");
+    }
+    cmp_bomb.push_str("</r>");
+    assert!(matches!(
+        prepare_xml(
+            &cmp_bomb,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+    assert!(matches!(
+        prepare_xml(&cmp_bomb, usize::MAX, default_nodes, DEFAULT_MAX_XML_DEPTH),
+        Err(CryptoError::InvalidXml(_))
+    ));
+
+    // R2-H4: `max_xml_nodes = u32::MAX` still enforces the `MAX_EXPANDED_NS_REFS` / `len * 4` cap.
+    assert!(MAX_EXPANDED_NS_REFS < u32::MAX as usize);
+    let mut scaled = String::from("<r");
+    for i in 0..100 {
+        let _ = write!(&mut scaled, " xmlns:p{i}=\"u\"");
+    }
+    scaled.push('>');
+    for _ in 0..200 {
+        scaled.push_str(r#"<x xmlns:q="b"/>"#);
+    }
+    scaled.push_str("</r>");
+    assert!(matches!(
+        prepare_xml(&scaled, usize::MAX, u32::MAX, DEFAULT_MAX_XML_DEPTH),
+        Err(CryptoError::InvalidXml(_))
+    ));
+
+    // R2-M15: prescan enforces `max_xml_depth` directly.
+    let ok_128 = format!("{}{}", "<a>".repeat(128), "</a>".repeat(128));
+    assert!(prepare_xml(&ok_128, default_bytes, default_nodes, 128).is_ok());
+    let deep_200 = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
+    assert!(matches!(
+        prepare_xml(&deep_200, default_bytes, default_nodes, 128),
+        Err(CryptoError::XmlDepthExceeded { max: 128 })
+    ));
+}
+
+#[test]
+fn ignores_prefixed_xmldsig_attrs_and_preserves_key_too_small_error() {
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+    let rsa_alg = SignatureAlgorithm::RsaSha256.uri();
+
+    // R2-M1: `evil:URI` does not satisfy required unprefixed `URI`.
+    let evil_uri = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:evil="urn:evil" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference evil:URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&evil_uri, &certs, &policy),
+        Err(CryptoError::InvalidReferenceUri { .. })
+    ));
+
+    // R2-M1: `evil:Algorithm` does not satisfy required unprefixed `Algorithm`.
+    let evil_alg_sig = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:evil="urn:evil" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod evil:Algorithm="{rsa_alg}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&evil_alg_sig, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+    let evil_alg_c14n = evil_alg_sig
+        .replacen(
+            &format!(r#"<ds:SignatureMethod evil:Algorithm="{rsa_alg}"/>"#),
+            &format!(r#"<ds:SignatureMethod Algorithm="{rsa_alg}"/>"#),
+            1,
+        )
+        .replacen(
+            &format!(r#"<ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/>"#),
+            &format!(r#"<ds:CanonicalizationMethod evil:Algorithm="{TRANSFORM_EXCL_C14N}"/>"#),
+            1,
+        );
+    assert!(matches!(
+        verify_and_extract_signed(&evil_alg_c14n, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    let evil_alg_tf = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:evil="urn:evil" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform evil:Algorithm="{TRANSFORM_ENVELOPED}" Algorithm="http://www.w3.org/TR/1999/REC-xslt-19991116"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&evil_alg_tf, &certs, &policy),
+        Err(CryptoError::TransformNotAllowed { .. })
+    ));
+
+    let evil_alg_digest = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:evil="urn:evil" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod evil:Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&evil_alg_digest, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // R2-M1: `evil:PrefixList` does not satisfy required unprefixed `PrefixList`.
+    let evil_plist = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:evil="urn:evil" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"><ec:InclusiveNamespaces xmlns:ec="{XML_EXC_C14N_NS}" evil:PrefixList="samlp"/></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference URI="#r1"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&evil_plist, &certs, &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // R2-M1: `evil:Type` is ignored (unlike unprefixed `Type`, which is rejected).
+    let evil_type_tpl = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:evil="urn:evil" ID="r1"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{rsa_alg}"/><ds:Reference URI="#r1" evil:Type="http://www.w3.org/2000/09/xmldsig#Object"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    let evil_type_signed = sign_xml(&evil_type_tpl, &rsa_key(), &policy).unwrap();
+    assert!(verify_and_extract_signed(&evil_type_signed, &certs, &policy).is_ok());
+
+    // R2-M13: algorithm-mismatched EC key must not mask `KeyTooSmall` from an RSA-1024 key.
+    let resp = signed_response_xml();
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &[alt_rsa_cert(), ec_cert()], &policy),
+        Err(CryptoError::KeyTooSmall {
+            bits: 1024,
+            min_bits: 2048
+        })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &[ec_cert(), alt_rsa_cert()], &policy),
+        Err(CryptoError::KeyTooSmall {
+            bits: 1024,
+            min_bits: 2048
+        })
+    ));
+
+    // Conversely, an unrelated RSA-1024 cert must not report `KeyTooSmall` on an ECDSA signature.
+    let ec_alg = SignatureAlgorithm::EcdsaSha256.uri();
+    let ec_tpl = format!(
+        r##"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r-ec"><ds:Signature xmlns:ds="{XML_DSIG_NS}"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="{TRANSFORM_EXCL_C14N}"/><ds:SignatureMethod Algorithm="{ec_alg}"/><ds:Reference URI="#r-ec"><ds:Transforms><ds:Transform Algorithm="{TRANSFORM_ENVELOPED}"/></ds:Transforms><ds:DigestMethod Algorithm="{DIGEST_SHA256}"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/></ds:Signature></samlp:Response>"##
+    );
+    let ec_priv = PrivateKey::generate(crate::KeySpec::EcP256).unwrap();
+    let ec_signed = sign_xml(&ec_tpl, &ec_priv, &policy).unwrap();
+    assert!(matches!(
+        verify_and_extract_signed(&ec_signed, &[alt_rsa_cert(), rsa_cert()], &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+}
+
+#[test]
+fn verify_and_extract_self_signed_and_sign_xml_edge_cases() {
+    let policy = SignaturePolicy::default();
+    let key = rsa_key();
+    let cert = rsa_cert();
+    let rsa_b64 = encode_base64_compact(RSA_CERT_DER);
+    let ec_b64 = encode_base64_compact(EC_CERT_DER);
+
+    // Self-signed round-trip with multiple embedded certs (picks matched cert).
+    let sig_with_keyinfo = standard_sig_template("#resp1").replacen(
+        "</ds:Signature>",
+        &format!(
+            "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>{ec_b64}</ds:X509Certificate><ds:X509Certificate>{rsa_b64}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>"
+        ),
+        1,
+    );
+    let tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1">{sig_with_keyinfo}</samlp:Response>"#
+    );
+    let signed = sign_xml(&tpl, &key, &policy).unwrap();
+    let (verified, extracted) = verify_and_extract_self_signed(&signed, 4, &policy).unwrap();
+    assert!(verified.root_was_signed());
+    assert!(!verified.has_signed_direct_assertion());
+    assert!(verified.xml().contains("resp1"));
+    assert_eq!(extracted, cert);
+
+    // Self-signed dual-signed response (outer Response + direct-child Assertion) reports `true`.
+    let self_assertion_sig = standard_sig_template("#a1");
+    let self_assertion_tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1"><saml:Assertion ID="a1">{self_assertion_sig}</saml:Assertion></samlp:Response>"#
+    );
+    let self_assertion_signed = sign_xml(&self_assertion_tpl, &key, &policy).unwrap();
+    let self_dual_tpl = self_assertion_signed.replacen(
+        "><saml:Assertion",
+        &format!(">{sig_with_keyinfo}<saml:Assertion"),
+        1,
+    );
+    let self_dual_signed = sign_xml(&self_dual_tpl, &key, &policy).unwrap();
+    let (self_dual_verified, self_dual_cert) =
+        verify_and_extract_self_signed(&self_dual_signed, 4, &policy).unwrap();
+    assert!(self_dual_verified.root_was_signed());
+    assert!(self_dual_verified.has_signed_direct_assertion());
+    assert_eq!(self_dual_cert, cert);
+
+    assert!(matches!(
+        verify_and_extract_self_signed(&signed, 1, &policy),
+        Err(CryptoError::TooManyCertificates { actual: 2, max: 1 })
+    ));
+    assert!(matches!(
+        verify_and_extract_self_signed(&signed_response_xml(), 4, &policy),
+        Err(CryptoError::EmptyCertificates)
+    ));
+    assert!(matches!(
+        verify_and_extract_self_signed(
+            &format!(r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1"/>"#),
+            4,
+            &policy
+        ),
+        Err(CryptoError::MissingSignature)
+    ));
+    let bad_cert_xml = signed.replacen(&ec_b64, "!!!not-base64!!!", 1);
+    assert!(matches!(
+        verify_and_extract_self_signed(&bad_cert_xml, 4, &policy),
+        Err(CryptoError::InvalidCertificate { .. })
+    ));
+
+    // `sign_xml` rejects an existing sibling SHA-1 signature under default policy.
+    let sha1_filled = sig_template(
+        "#a1",
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::RsaSha1.uri(),
+        &[TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N],
+        DigestAlgorithm::Sha1.uri(),
+    )
+    .replacen(
+        "<ds:DigestValue/>",
+        "<ds:DigestValue>AAAA</ds:DigestValue>",
+        1,
+    )
+    .replacen(
+        "<ds:SignatureValue/>",
+        "<ds:SignatureValue>BBBB</ds:SignatureValue>",
+        1,
+    );
+    let outer_tpl = standard_sig_template("#resp1");
+    let sibling_sha1 = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="resp1">{outer_tpl}<saml:Assertion ID="a1">{sha1_filled}</saml:Assertion></samlp:Response>"#
+    );
+    assert!(matches!(
+        sign_xml(&sibling_sha1, &key, &policy),
+        Err(CryptoError::SignatureAlgorithmNotAllowed { .. })
+    ));
+
+    // BOM + bare `\r` *before* self-closing template slots splices at exact offsets.
+    let bom_cr_before = format!(
+        "\u{FEFF}<samlp:Response xmlns:samlp=\"{SAML_PROTOCOL_NS}\" xmlns:saml=\"{SAML_ASSERTION_NS}\" ID=\"resp1\"><saml:Issuer>a\r&amp;\rb</saml:Issuer>{outer_tpl}</samlp:Response>"
+    );
+    let signed_bom_cr = sign_xml(&bom_cr_before, &key, &policy).unwrap();
+    assert!(!signed_bom_cr.starts_with('\u{FEFF}'));
+    assert!(signed_bom_cr.contains("a\r&amp;\rb"));
+    let verified_bom_cr =
+        verify_and_extract_signed(&signed_bom_cr, std::slice::from_ref(&cert), &policy).unwrap();
+    assert!(verified_bom_cr.xml().contains("a\n&amp;\nb"));
+
+    // Whitespace-only slots are treated as empty and replaced cleanly.
+    let ws_sig = standard_sig_template("#resp1")
+        .replacen(
+            "<ds:DigestValue/>",
+            "<ds:DigestValue> \t\r\n </ds:DigestValue>",
+            1,
+        )
+        .replacen(
+            "<ds:SignatureValue/>",
+            "<ds:SignatureValue>\n  </ds:SignatureValue>",
+            1,
+        );
+    let ws_tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1">{ws_sig}</samlp:Response>"#
+    );
+    let signed_ws = sign_xml(&ws_tpl, &key, &policy).unwrap();
+    assert!(verify_and_extract_signed(&signed_ws, &[cert], &policy).is_ok());
+
+    // Processing instruction inside an empty slot is rejected.
+    let pi_dv_sig = standard_sig_template("#resp1").replacen(
+        "<ds:DigestValue/>",
+        "<ds:DigestValue><?pi data?></ds:DigestValue>",
+        1,
+    );
+    let pi_dv_tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1">{pi_dv_sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        sign_xml(&pi_dv_tpl, &key, &policy),
+        Err(CryptoError::InvalidSignatureTemplate(_))
+    ));
+    let pi_sv_sig = standard_sig_template("#resp1").replacen(
+        "<ds:SignatureValue/>",
+        "<ds:SignatureValue><?pi?></ds:SignatureValue>",
+        1,
+    );
+    let pi_sv_tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="resp1">{pi_sv_sig}</samlp:Response>"#
+    );
+    assert!(matches!(
+        sign_xml(&pi_sv_tpl, &key, &policy),
+        Err(CryptoError::InvalidSignatureTemplate(_))
+    ));
+}
+
+#[test]
+fn rejects_long_attr_and_xmlns_prefix_comparison_bombs() {
+    let default_bytes = 4 * 1024 * 1024;
+    let default_nodes = DEFAULT_MAX_XML_NODES;
+
+    // 500 unprefixed 500-byte attributes (~252 KiB input, ~62.4M pairwise bytes > ~16.1M budget).
+    let attr_pad = "a".repeat(496);
+    let mut long_attrs = String::from("<r");
+    for i in 0..500 {
+        let _ = write!(&mut long_attrs, " {attr_pad}{i:04}=\"1\"");
+    }
+    let long_attrs_closed = format!("{long_attrs}/>");
+    for bad in [long_attrs_closed.as_str(), long_attrs.as_str()] {
+        assert!(matches!(
+            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            Err(CryptoError::InvalidXml(msg)) if msg.contains("budget")
+        ));
+    }
+
+    // 256 shared-prefix 2000-byte `xmlns:` declarations (~515 KiB input, ~65.3M bytes > ~33.0M).
+    let ns_pad = "p".repeat(1996);
+    let mut long_xmlns = String::from("<r");
+    for i in 0..MAX_XMLNS_PER_ELEMENT {
+        let _ = write!(&mut long_xmlns, " xmlns:{ns_pad}{i:04}=\"u\"");
+    }
+    let long_xmlns_closed = format!("{long_xmlns}/>");
+    for bad in [long_xmlns_closed.as_str(), long_xmlns.as_str()] {
+        assert!(matches!(
+            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            Err(CryptoError::InvalidXml(msg)) if msg.contains("budget")
+        ));
+    }
+
+    // R9-M1: unprefixed `<a/>` elements are charged `in_scope` on `StartTagEvent::Name`.
+    let mut ns_open = String::new();
+    let mut ns_close = String::new();
+    let levels = MAX_XMLNS_IN_SCOPE / MAX_XMLNS_PER_ELEMENT;
+    assert_eq!(levels * MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_IN_SCOPE);
+    for level in 0..levels {
+        ns_open.push_str("<r");
+        for i in 0..MAX_XMLNS_PER_ELEMENT {
+            let idx = level * MAX_XMLNS_PER_ELEMENT + i;
+            let _ = write!(&mut ns_open, " xmlns:p{idx}=\"u\"");
+        }
+        ns_open.push('>');
+        ns_close.push_str("</r>");
+    }
+    let single_unprefixed = format!("{ns_open}<a/>{ns_close}");
+    assert!(
+        parse_check(
+            &single_unprefixed,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        )
+        .is_ok()
+    );
+    // 15_000 * 1024 = 15.36M > 12 MiB floor (and input ~75 KiB < 192 KiB).
+    let many_unprefixed = format!("{ns_open}{}{ns_close}", "<a/>".repeat(15_000));
+    assert!(matches!(
+        prepare_xml(
+            &many_unprefixed,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(msg)) if msg.contains("budget")
+    ));
+}
+
+#[test]
+fn handles_pi_targets_xml_decl_whitespace_duplicate_xmlns_xml_and_misc_edge_cases() {
+    let policy = SignaturePolicy::default();
+    let key = rsa_key();
+    let cert = rsa_cert();
+
+    // Invalid PI targets rejected in both prolog and body.
+    for bad in [
+        "<?pi=1?><r/>",
+        "<r><?pi=1?></r>",
+        "<?pi?x?><r/>",
+        "<r><?pi?x?></r>",
+        "<?pi:sub?><r/>",
+        "<r><?pi:sub?></r>",
+        "<?xml=1?><r/>",
+        "<r><?xml?></r>",
+        "<?pi\u{00A0}x?><r/>",
+        "<r><?pi©x?></r>",
+        "<?xml\u{00A0}x?><r/>",
+        "<?1pi?><r/>",
+        "<?-pi?><r/>",
+        "<?.pi?><r/>",
+    ] {
+        assert!(
+            matches!(
+                prepare_xml(bad, 4096, DEFAULT_MAX_XML_NODES, DEFAULT_MAX_XML_DEPTH),
+                Err(CryptoError::InvalidXml(_))
+            ),
+            "expected InvalidXml for {bad}"
+        );
+    }
+
+    // Valid non-space XML declaration whitespace is accepted and preserved by `sign_xml`.
+    for ok in [
+        "<?xml\nversion=\"1.0\"?><r/>",
+        "<?xml\tversion=\"1.0\"?><r/>",
+        "<?xml\r\nversion=\"1.0\"?><r/>",
+    ] {
+        assert!(
+            parse_check(ok, 4096, DEFAULT_MAX_XML_NODES, DEFAULT_MAX_XML_DEPTH).is_ok(),
+            "expected Ok for {ok:?}"
+        );
+    }
+    let sig = standard_sig_template("#r1");
+    let nl_decl_tpl = format!("<?xml\nversion=\"1.0\"?><Root ID=\"r1\">{sig}</Root>");
+    let nl_decl_signed = sign_xml(&nl_decl_tpl, &key, &policy).unwrap();
+    assert!(nl_decl_signed.starts_with("<?xml\nversion=\"1.0\"?>"));
+    let nl_decl_verified =
+        verify_and_extract_signed(&nl_decl_signed, std::slice::from_ref(&cert), &policy).unwrap();
+    assert_eq!(nl_decl_verified.root_namespace(), None);
+
+    // Duplicate `xmlns:xml` on the same element is rejected; redeclaration on a child is allowed.
+    let dup_xml_ns = format!(r#"<r xmlns:xml="{XML_NAMESPACE}" xmlns:xml="{XML_NAMESPACE}"/>"#);
+    assert!(matches!(
+        prepare_xml(
+            &dup_xml_ns,
+            4096,
+            DEFAULT_MAX_XML_NODES,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
+    let nested_xml_ns =
+        format!(r#"<r xmlns:xml="{XML_NAMESPACE}"><c xmlns:xml="{XML_NAMESPACE}"/></r>"#);
+    assert!(
+        parse_check(
+            &nested_xml_ns,
+            4096,
+            DEFAULT_MAX_XML_NODES,
+            DEFAULT_MAX_XML_DEPTH,
+        )
+        .is_ok()
+    );
+
+    // `<Root xmlns="">` reports `root_namespace() == None` rather than `Some("")`.
+    let empty_ns_tpl = format!(r#"<Root xmlns="" ID="r1">{sig}</Root>"#);
+    let empty_ns_signed = sign_xml(&empty_ns_tpl, &key, &policy).unwrap();
+    let empty_ns_verified = verify_and_extract_signed(&empty_ns_signed, &[cert], &policy).unwrap();
+    assert!(empty_ns_verified.root_was_signed());
+    assert_eq!(empty_ns_verified.root_local_name(), "Root");
+    assert_eq!(empty_ns_verified.root_namespace(), None);
+
+    // `sign_xml` reports `KeyAlgorithmMismatch` before `KeyTooSmall` for RSA-1024 + ECDSA-SHA256.
+    let ec_sig = sig_template(
+        "#r1",
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::EcdsaSha256.uri(),
+        &[TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N],
+        DIGEST_SHA256,
+    );
+    let ec_tpl = format!(r#"<Root ID="r1">{ec_sig}</Root>"#);
+    assert!(matches!(
+        sign_xml(&ec_tpl, &alt_rsa_key(), &policy),
+        Err(CryptoError::KeyAlgorithmMismatch)
+    ));
+}
+
+#[test]
+fn rsa_sha224_and_inclusive_with_comments_round_trip() {
+    use samael_core::ns::TRANSFORM_INCL_C14N_WITH_COMMENTS;
+
+    let key = rsa_key();
+    let cert = rsa_cert();
+    let policy = SignaturePolicy::default()
+        .allow_signature_algorithm(SignatureAlgorithm::RsaSha224)
+        .allow_digest_algorithm(DigestAlgorithm::Sha224)
+        .allow_canonicalization_algorithm(C14nAlgorithm::InclusiveWithComments);
+
+    let sig = sig_template(
+        "#r224",
+        TRANSFORM_INCL_C14N_WITH_COMMENTS,
+        SignatureAlgorithm::RsaSha224.uri(),
+        &[TRANSFORM_ENVELOPED, TRANSFORM_INCL_C14N_WITH_COMMENTS],
+        DigestAlgorithm::Sha224.uri(),
+    );
+    let tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r224">{sig}<!-- ref comment --></samlp:Response>"#
+    );
+    // Default policy rejects RsaSha224.
+    assert!(matches!(
+        sign_xml(&tpl, &key, &SignaturePolicy::default()),
+        Err(CryptoError::SignatureAlgorithmNotAllowed { .. })
+    ));
+    let signed = sign_xml(&tpl, &key, &policy).unwrap();
+    let verified = verify_and_extract_signed(&signed, &[cert], &policy).unwrap();
+    assert!(verified.root_was_signed());
+    assert!(!verified.xml().contains("ref comment"));
+
+    // Comment inside SignedInfo is signed under InclusiveWithComments; mutating it invalidates sig.
+    let si_comment_tpl = tpl.replace("<ds:Reference ", "<!-- si-comment --><ds:Reference ");
+    let si_comment_signed = sign_xml(&si_comment_tpl, &key, &policy).unwrap();
+    assert!(verify_and_extract_signed(&si_comment_signed, &[rsa_cert()], &policy).is_ok());
+    let si_comment_tampered = si_comment_signed.replace("si-comment", "tampered!!");
+    assert!(matches!(
+        verify_and_extract_signed(&si_comment_tampered, &[rsa_cert()], &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // P-521 XMLDSig sign_prehash / verify_prehash with raw 64-byte SHA-512 digest.
+    let p521_key = PrivateKey::generate(KeySpec::EcP521).unwrap();
+    let p521_sig = sig_template(
+        "#r521",
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::EcdsaSha512.uri(),
+        &[TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N],
+        DigestAlgorithm::Sha512.uri(),
+    );
+    let p521_tpl = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r521">{p521_sig}</samlp:Response>"#
+    );
+    let p521_signed = sign_xml(&p521_tpl, &p521_key, &SignaturePolicy::default()).unwrap();
+    assert!(
+        verify_and_extract_signed_with_keys(
+            &p521_signed,
+            &[p521_key.public_key()],
+            &SignaturePolicy::default(),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn inclusive_c14n_many_inherited_xml_attrs_is_linear_and_overrides_apex() {
+    let key = rsa_key();
+    let cert = rsa_cert();
+    let policy = SignaturePolicy::default();
+
+    let mut xml = format!(r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}">"#);
+    let depth = 8usize;
+    let attrs_per_level = 200usize;
+    for level in 0..depth {
+        write!(xml, "<n{level}").unwrap();
+        for i in 0..attrs_per_level {
+            let idx = level * attrs_per_level + i;
+            write!(xml, r#" xml:a{idx}="v{idx}""#).unwrap();
+        }
+        xml.push('>');
+    }
+    let sig = sig_template(
+        "#t1",
+        TRANSFORM_EXCL_C14N,
+        SignatureAlgorithm::RsaSha256.uri(),
+        &[TRANSFORM_ENVELOPED],
+        DIGEST_SHA256,
+    );
+    write!(
+        xml,
+        r#"<Target ID="t1" xml:a0="overridden" xml:a1599="last-override">{sig}ok</Target>"#
+    )
+    .unwrap();
+    for level in (0..depth).rev() {
+        write!(xml, "</n{level}>").unwrap();
+    }
+    xml.push_str("</samlp:Response>");
+
+    let canon = c14n_by_id(&xml, "t1", C14nMode::Inclusive, false, "");
+    assert!(canon.contains(r#"xml:a0="overridden""#));
+    assert!(!canon.contains(r#"xml:a0="v0""#));
+    assert!(canon.contains(r#"xml:a1599="last-override""#));
+    assert!(canon.contains(r#"xml:a500="v500""#));
+
+    let signed = sign_xml(&xml, &key, &policy).unwrap();
+    // Target is not a direct-child Assertion, so structurally rejected after verifying digest/sig.
+    assert!(matches!(
+        verify_and_extract_signed(&signed, &[cert], &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+}
+
+#[test]
+fn verify_and_extract_signed_or_unsigned_encrypted_outcomes() {
+    let cert = rsa_cert();
+    let policy = SignaturePolicy::default();
+
+    let signed = signed_response_xml();
+    assert!(matches!(
+        verify_and_extract_signed_or_unsigned_encrypted(
+            &signed,
+            std::slice::from_ref(&cert),
+            &policy
+        ),
+        Ok(VerifyResponseOutcome::Verified(_))
+    ));
+
+    let unsigned_enc = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}"><saml:EncryptedAssertion/></samlp:Response>"#
+    );
+    assert_eq!(
+        verify_and_extract_signed_or_unsigned_encrypted(
+            &unsigned_enc,
+            std::slice::from_ref(&cert),
+            &policy
+        )
+        .unwrap(),
+        VerifyResponseOutcome::UnsignedEncryptedResponse
+    );
+
+    // Depth exceeding DEFAULT_MAX_XML_DEPTH before EncryptedAssertion returns MissingSignature.
+    let deep_policy = SignaturePolicy::default().with_max_xml_depth(DEFAULT_MAX_XML_DEPTH + 16);
+    let extra = DEFAULT_MAX_XML_DEPTH + 2;
+    let mut deep_xml = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}">"#
+    );
+    for _ in 0..extra {
+        deep_xml.push_str("<d>");
+    }
+    for _ in 0..extra {
+        deep_xml.push_str("</d>");
+    }
+    deep_xml.push_str("<saml:EncryptedAssertion/></samlp:Response>");
+    assert!(matches!(
+        verify_and_extract_signed_or_unsigned_encrypted(&deep_xml, &[cert], &deep_policy),
+        Err(CryptoError::MissingSignature)
+    ));
+}
+
+mod prop_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::OnceLock;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn shared_cert() -> &'static Certificate {
+        static CERT: OnceLock<Certificate> = OnceLock::new();
+        CERT.get_or_init(rsa_cert)
+    }
+
+    fn assert_verify_never_panics(input: &str) {
+        let cert = shared_cert();
+        let policy = SignaturePolicy::default()
+            .with_max_xml_bytes(1024)
+            .with_max_xml_nodes(128)
+            .with_max_xml_depth(16)
+            .with_max_canonical_bytes(2048);
+        let _ = verify_and_extract_signed(input, std::slice::from_ref(cert), &policy);
+        let _ = verify_and_extract_self_signed(input, 4, &policy);
+        let _ = verify_and_extract_signed_or_unsigned_encrypted(
+            input,
+            std::slice::from_ref(cert),
+            &policy,
+        );
+    }
+
+    fn utf8_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(any::<char>(), 0..=256)
+            .prop_map(|cs| cs.into_iter().collect::<String>())
+    }
+
+    fn xml_like_strategy() -> impl Strategy<Value = String> {
+        const TOKENS: &[&str] = &[
+            "<",
+            ">",
+            "/>",
+            "</",
+            "a",
+            "ds:Signature",
+            "samlp:Response",
+            "saml:Assertion",
+            "saml:EncryptedAssertion",
+            "SignedInfo",
+            "Reference",
+            "Transforms",
+            "Transform",
+            "DigestMethod",
+            "DigestValue",
+            "SignatureValue",
+            "KeyInfo",
+            "X509Certificate",
+            "ID",
+            "URI",
+            "Algorithm",
+            "xmlns",
+            "xmlns:ds",
+            "xmlns:samlp",
+            "xmlns:saml",
+            "=",
+            "\"",
+            "'",
+            " ",
+            "\r",
+            "\n",
+            "&",
+            "&amp;",
+            "&lt;",
+            "&#xD;",
+            "<!--",
+            "-->",
+            "<?",
+            "?>",
+            "<!DOCTYPE",
+            "#a",
+            XML_DSIG_NS,
+            SAML_PROTOCOL_NS,
+            SAML_ASSERTION_NS,
+        ];
+        prop::collection::vec(prop::sample::select(TOKENS), 0..=40).prop_map(|parts| parts.concat())
+    }
+
+    const PREFIXES: &[&str] = &["", "p", "q", "r"];
+    const NAMES: &[&str] = &["a", "b", "c"];
+    const URIS: &[&str] = &["urn:one", "urn:two", "urn:three"];
+    const PREFIX_LISTS: &[&str] = &["", "#default", "p", "p q", "#default r missing"];
+
+    #[derive(Clone, Debug)]
+    enum AttrSpec {
+        Normal {
+            prefix: &'static str,
+            name: &'static str,
+            val: String,
+            single_quote: bool,
+        },
+        XmlLang(&'static str),
+        XmlSpace(&'static str),
+    }
+
+    #[derive(Clone, Debug)]
+    struct ElemSpec {
+        decls: Vec<(&'static str, Option<&'static str>)>,
+        prefix: &'static str,
+        name: &'static str,
+        attrs: Vec<AttrSpec>,
+        self_closing: bool,
+        children: Vec<ChildSpec>,
+    }
+
+    #[derive(Clone, Debug)]
+    enum ChildSpec {
+        Elem(ElemSpec),
+        Text(String),
+        Comment(&'static str),
+    }
+
+    fn attr_val_strategy() -> impl Strategy<Value = String> {
+        const PARTS: &[&str] = &[
+            "x", " ", "&amp;", "&lt;", ">", "&quot;", "&apos;", "\r", "\n", "\t", "&#xD;", "&#xA;",
+        ];
+        prop::collection::vec(prop::sample::select(PARTS), 0..=8).prop_map(|parts| parts.concat())
+    }
+
+    fn text_strategy() -> impl Strategy<Value = String> {
+        const PARTS: &[&str] = &[
+            "txt", " ", "&amp;", "&lt;", "&gt;", ">", "\"", "'", "\r", "\n", "\r\n", "&#xD;",
+        ];
+        prop::collection::vec(prop::sample::select(PARTS), 0..=8).prop_map(|parts| parts.concat())
+    }
+
+    fn attr_spec_strategy() -> impl Strategy<Value = AttrSpec> {
+        prop_oneof![
+            3 => (
+                prop::sample::select(PREFIXES),
+                prop::sample::select(NAMES),
+                attr_val_strategy(),
+                any::<bool>(),
+            )
+                .prop_map(|(prefix, name, val, single_quote)| AttrSpec::Normal {
+                    prefix,
+                    name,
+                    val,
+                    single_quote,
+                }),
+            1 => prop::sample::select(&["en", "fr", "en-US", ""]).prop_map(AttrSpec::XmlLang),
+            1 => prop::sample::select(&["default", "preserve"]).prop_map(AttrSpec::XmlSpace),
+        ]
+    }
+
+    fn elem_spec_strategy() -> impl Strategy<Value = ElemSpec> {
+        let leaf = elem_with_children(Just(Vec::new()).boxed());
+        leaf.prop_recursive(3, 16, 4, |inner| {
+            let child = prop_oneof![
+                2 => inner.prop_map(ChildSpec::Elem),
+                2 => text_strategy().prop_map(ChildSpec::Text),
+                1 => prop::sample::select(&["", " note ", "a-b", "line1\rline2"])
+                    .prop_map(ChildSpec::Comment),
+            ];
+            elem_with_children(prop::collection::vec(child, 0..=4).boxed())
+        })
+    }
+
+    fn elem_with_children(
+        children: BoxedStrategy<Vec<ChildSpec>>,
+    ) -> impl Strategy<Value = ElemSpec> {
+        let decl = (
+            prop::sample::select(PREFIXES),
+            prop::option::of(prop::sample::select(URIS)),
+        );
+        (
+            prop::collection::vec(decl, 0..=4),
+            prop::sample::select(PREFIXES),
+            prop::sample::select(NAMES),
+            prop::collection::vec(attr_spec_strategy(), 0..=5),
+            any::<bool>(),
+            children,
+        )
+            .prop_map(
+                |(decls, prefix, name, attrs, self_closing, children)| ElemSpec {
+                    decls,
+                    prefix,
+                    name,
+                    attrs,
+                    self_closing,
+                    children,
+                },
+            )
+    }
+
+    fn render_elem(
+        elem: &ElemSpec,
+        parent_bound: &HashMap<&'static str, &'static str>,
+        flip_style: bool,
+        out: &mut String,
+    ) {
+        let mut bound = parent_bound.clone();
+        let mut seen_decls = HashSet::new();
+        let mut items = Vec::new();
+        let default_q = if flip_style { '\'' } else { '"' };
+        for &(prefix, uri) in &elem.decls {
+            if !seen_decls.insert(prefix) {
+                continue;
+            }
+            if prefix.is_empty() {
+                let u = match uri {
+                    Some(u) => {
+                        bound.insert("", u);
+                        u
+                    }
+                    None => {
+                        bound.remove("");
+                        ""
+                    }
+                };
+                items.push(format!(" xmlns={default_q}{u}{default_q}"));
+            } else if let Some(u) = uri {
+                // XML Namespaces 1.0 forbids unbinding a non-default prefix with `""`.
+                bound.insert(prefix, u);
+                items.push(format!(" xmlns:{prefix}={default_q}{u}{default_q}"));
+            }
+        }
+
+        let tag = if !elem.prefix.is_empty() && bound.contains_key(elem.prefix) {
+            format!("{}:{}", elem.prefix, elem.name)
+        } else {
+            elem.name.to_owned()
+        };
+
+        let mut seen_attrs: HashSet<(&str, &str)> = HashSet::new();
+        for attr in &elem.attrs {
+            match attr {
+                AttrSpec::Normal {
+                    prefix,
+                    name,
+                    val,
+                    single_quote,
+                } => {
+                    let (qname, ns_uri) = if !prefix.is_empty()
+                        && let Some(&u) = bound.get(prefix)
+                    {
+                        (format!("{prefix}:{name}"), u)
+                    } else {
+                        ((*name).to_owned(), "")
+                    };
+                    if !seen_attrs.insert((ns_uri, *name)) {
+                        continue;
+                    }
+                    let q = if *single_quote ^ flip_style {
+                        '\''
+                    } else {
+                        '"'
+                    };
+                    items.push(format!(" {qname}={q}{val}{q}"));
+                }
+                AttrSpec::XmlLang(lang) => {
+                    if !seen_attrs.insert((XML_NAMESPACE, "lang")) {
+                        continue;
+                    }
+                    items.push(format!(" xml:lang={default_q}{lang}{default_q}"));
+                }
+                AttrSpec::XmlSpace(space) => {
+                    if !seen_attrs.insert((XML_NAMESPACE, "space")) {
+                        continue;
+                    }
+                    items.push(format!(" xml:space={default_q}{space}{default_q}"));
+                }
+            }
+        }
+        if flip_style {
+            items.reverse();
+        }
+
+        out.push('<');
+        out.push_str(&tag);
+        for item in &items {
+            out.push_str(item);
+        }
+
+        if elem.children.is_empty() && (elem.self_closing ^ flip_style) {
+            out.push_str("/>");
+            return;
+        }
+        out.push('>');
+        for child in &elem.children {
+            match child {
+                ChildSpec::Elem(child_elem) => render_elem(child_elem, &bound, flip_style, out),
+                ChildSpec::Text(text) => out.push_str(text),
+                ChildSpec::Comment(body) => {
+                    out.push_str("<!--");
+                    out.push_str(body);
+                    out.push_str("-->");
+                }
+            }
+        }
+        out.push_str("</");
+        out.push_str(&tag);
+        out.push('>');
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: 128,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn verify_never_panics_on_arbitrary_utf8(input in utf8_strategy()) {
+            assert_verify_never_panics(&input);
+        }
+
+        #[test]
+        fn verify_never_panics_on_xml_like_strings(input in xml_like_strategy()) {
+            assert_verify_never_panics(&input);
+        }
+
+        #[test]
+        fn c14n_is_idempotent_for_inclusive_and_exclusive(
+            root in elem_spec_strategy(),
+            with_comments in any::<bool>(),
+            prefix_list in prop::sample::select(PREFIX_LISTS),
+        ) {
+            let empty = HashMap::new();
+            let mut xml = String::new();
+            let mut flipped_xml = String::new();
+            render_elem(&root, &empty, false, &mut xml);
+            render_elem(&root, &empty, true, &mut flipped_xml);
+
+            let prepared = prepare_xml(&xml, 1024 * 1024, 100_000, 128).unwrap();
+            let doc = parse_prepared_xml(&prepared, 100_000).unwrap();
+            let first_child = doc
+                .root_element()
+                .children()
+                .find(roxmltree::Node::is_element);
+
+            for (mode, plist) in [
+                (C14nMode::Inclusive, ""),
+                (C14nMode::Exclusive, prefix_list),
+            ] {
+                let once = c14n_elem(&doc, doc.root_element(), mode, with_comments, plist, false);
+                let twice = c14n_str(&once, mode, with_comments, plist, false);
+                let flipped = c14n_str(&flipped_xml, mode, with_comments, plist, false);
+                prop_assert_eq!(
+                    &once,
+                    &twice,
+                    "C14N not idempotent (mode={:?}, with_comments={}, plist={:?}) for:\n{}",
+                    mode,
+                    with_comments,
+                    plist,
+                    xml
+                );
+                prop_assert_eq!(
+                    &once,
+                    &flipped,
+                    "C14N not style-invariant (mode={:?}, with_comments={}, plist={:?}) for:\nA={}\nB={}",
+                    mode,
+                    with_comments,
+                    plist,
+                    xml,
+                    flipped_xml
+                );
+
+                if let Some(child) = first_child {
+                    let child_once = c14n_elem(&doc, child, mode, with_comments, plist, false);
+                    let child_twice = c14n_str(&child_once, mode, with_comments, plist, false);
+                    prop_assert_eq!(
+                        child_once,
+                        child_twice,
+                        "child C14N not idempotent (mode={:?}, with_comments={}, plist={:?}) for:\n{}",
+                        mode,
+                        with_comments,
+                        plist,
+                        xml
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,58 @@
+[package]
+name = "samael-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+description = "Pure-Rust cryptography, C14N, XMLDSig, and XML-Enc for samael"
+keywords.workspace = true
+categories.workspace = true
+exclude = ["/tests/"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["xmlenc", "sha1"]
+xmlenc = ["dep:aes", "dep:aes-gcm", "dep:cbc"]
+sha1 = ["dep:sha1"]
+rsa-1-5 = ["xmlenc"]
+cert-builder = []
+
+[dependencies]
+samael-core = { workspace = true }
+base64 = { workspace = true }
+jiff = { workspace = true }
+thiserror = { workspace = true }
+roxmltree = { workspace = true }
+rsa = { workspace = true }
+p256 = { workspace = true }
+p384 = { workspace = true }
+p521 = { workspace = true }
+signature = { workspace = true }
+sha2 = { workspace = true }
+x509-cert = { workspace = true }
+pkcs8 = { workspace = true }
+pkcs1 = { workspace = true }
+sec1 = { workspace = true }
+spki = { workspace = true }
+der = { workspace = true }
+getrandom = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+
+# Optional dependencies
+sha1 = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

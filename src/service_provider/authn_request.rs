@@ -1,25 +1,66 @@
-use super::Error;
-use crate::crypto::{rfc3986_percent_encode, sign_url};
-use crate::schema::AuthnRequest;
-use crate::traits::ToXml;
-use base64::{engine::general_purpose, Engine as _};
-use flate2::{write::DeflateEncoder, Compression};
-use openssl::pkey::{PKey, Private};
-use std::io::Write;
-use url::Url;
+//! SAML 2.0 HTTP-POST and HTTP-Redirect binding helpers for [`AuthnRequest`].
 
-fn validate_destination_url(dest: &str) -> Result<Url, Error> {
-    let url: Url = dest.parse()?;
-    if !matches!(url.scheme(), "https" | "http") {
-        return Err(Error::InvalidDestinationUrl(format!(
-            "unsupported destination URL scheme: {}",
-            url.scheme()
-        )));
-    }
-    Ok(url)
+use std::io::Write;
+
+use flate2::{Compression, write::DeflateEncoder};
+use samael_core::algorithms::SignatureAlgorithm;
+use samael_core::cert_encoding::encode_base64_compact;
+use samael_core::traits::{ToXml, XmlWriter};
+use samael_core::url::{
+    ParsedHttpUrl, QueryParamError, append_query_params, for_each_decoded_query_param,
+    is_reserved_saml_param_ignore_ascii_case, rfc3986_percent_encode, validate_http_url,
+};
+use samael_crypto::{
+    PrivateKey, SignaturePolicy, SigningCredentials, default_policy, sign_url, sign_url_with,
+};
+use samael_schema::AuthnRequest;
+
+use super::Error;
+
+mod sealed {
+    pub trait Sealed {}
+
+    impl Sealed for super::AuthnRequest {}
 }
 
-fn html_escape(input: &str) -> String {
+/// Encoded form fields for submitting a SAML 2.0 [`AuthnRequest`] via the HTTP-POST binding.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PostBinding {
+    /// Validated IdP SSO destination URL (`action` attribute of the HTML `<form>`).
+    pub action: String,
+    /// Single-line standard Base64-encoded `AuthnRequest` XML document (including the leading
+    /// `<?xml ...?>` declaration).
+    pub saml_request: String,
+    /// Optional `RelayState` form field (`None` when an empty string was passed).
+    pub relay_state: Option<String>,
+}
+
+fn require_destination(req: &AuthnRequest) -> Result<(&str, ParsedHttpUrl<'_>), Error> {
+    let dest = req
+        .destination
+        .as_deref()
+        .ok_or(Error::MissingDestination)?;
+    let parsed = validate_http_url(dest).map_err(Error::InvalidDestinationUrl)?;
+    Ok((dest, parsed))
+}
+
+fn reject_existing_saml_params(query: &str) -> Result<(), Error> {
+    for_each_decoded_query_param(query, |raw_name, decoded_name, _| {
+        if is_reserved_saml_param_ignore_ascii_case(raw_name)
+            || is_reserved_saml_param_ignore_ascii_case(decoded_name)
+        {
+            return Err(decoded_name.to_owned());
+        }
+        Ok(())
+    })
+    .map_err(|err| match err {
+        QueryParamError::Semicolon => Error::DestinationContainsReservedParams(";".to_owned()),
+        QueryParamError::Decode(url_err) => Error::InvalidDestinationUrl(url_err),
+        QueryParamError::Callback(name) => Error::DestinationContainsReservedParams(name),
+    })
+}
+
+pub(super) fn html_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -28,32 +69,35 @@ fn html_escape(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#x27;"),
+            '\r' => out.push_str("&#x0D;"),
+            '\n' => out.push_str("&#x0A;"),
             _ => out.push(ch),
         }
     }
     out
 }
 
-impl AuthnRequest {
-    pub fn post(&self, relay_state: &str) -> Result<Option<String>, Error> {
-        let Some(dest) = self.destination.as_deref() else {
-            return Ok(None);
-        };
-        validate_destination_url(dest)?;
+fn build_post_payload(dest: &str, xml: &str, relay_state: &str) -> PostBinding {
+    PostBinding {
+        action: dest.to_owned(),
+        saml_request: encode_base64_compact(xml.as_bytes()),
+        relay_state: (!relay_state.is_empty()).then(|| relay_state.to_owned()),
+    }
+}
 
-        let encoded = general_purpose::STANDARD.encode(self.to_xml_document()?.as_bytes());
-        let escaped_dest = html_escape(dest);
-        let relay_state_input = if relay_state.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\n                <input type=\"hidden\" name=\"RelayState\" value=\"{}\" />",
-                html_escape(relay_state)
-            )
-        };
+fn render_post_form(binding: &PostBinding) -> String {
+    let escaped_dest = html_escape(&binding.action);
+    let encoded = &binding.saml_request;
+    let relay_state_input = match binding.relay_state.as_deref() {
+        None => String::new(),
+        Some(relay_state) => format!(
+            "\n                <input type=\"hidden\" name=\"RelayState\" value=\"{}\" />",
+            html_escape(relay_state)
+        ),
+    };
 
-        Ok(Some(format!(
-            r#"
+    format!(
+        r#"
             <form method="post" action="{escaped_dest}" id="SAMLRequestForm">
                 <input type="hidden" name="SAMLRequest" value="{encoded}" />{relay_state_input}
                 <input id="SAMLSubmitButton" type="submit" value="Submit" />
@@ -63,53 +107,192 @@ impl AuthnRequest {
                 document.getElementById('SAMLRequestForm').submit();
             </script>
         "#
-        )))
+    )
+}
+
+/// Extension methods for encoding an [`AuthnRequest`] using SAML 2.0 HTTP-POST or
+/// HTTP-Redirect bindings.
+pub trait AuthnRequestBindingExt: sealed::Sealed {
+    /// Builds the structured HTTP-POST form payload for this request (serialized with a leading
+    /// `<?xml ...?>` declaration).
+    ///
+    /// An empty `relay_state` yields `relay_state: None`. Returns [`Error::MissingDestination`]
+    /// if `self.destination` is `None`.
+    fn post_payload(&self, relay_state: &str) -> Result<PostBinding, Error>;
+
+    /// Enveloped-signs this request with `credentials` under [`SignaturePolicy::default`]
+    /// (serialized with a leading `<?xml ...?>` declaration) and returns the structured
+    /// HTTP-POST form payload.
+    ///
+    /// An empty `relay_state` yields `relay_state: None`. See
+    /// [`Self::signed_post_payload_with_policy`] for signature-template handling and
+    /// [`Error::MissingDestination`].
+    fn signed_post_payload(
+        &self,
+        relay_state: &str,
+        credentials: &SigningCredentials,
+    ) -> Result<PostBinding, Error>;
+
+    /// Like [`Self::signed_post_payload`], validating the signature template and key against
+    /// `policy`.
+    ///
+    /// If `self.signature` is `Some`, serializes `self` as-is (expecting an empty
+    /// `<ds:Signature>` template; already-signed templates fail) and signs it, preserving
+    /// any caller-supplied `<ds:KeyInfo>`. If `self.signature` is `None`, inserts a
+    /// template built from `credentials` referencing `self.id` without modifying `self`.
+    /// An empty `relay_state` yields `relay_state: None`. Returns [`Error::MissingDestination`]
+    /// if `self.destination` is `None`.
+    fn signed_post_payload_with_policy(
+        &self,
+        relay_state: &str,
+        credentials: &SigningCredentials,
+        policy: &SignaturePolicy,
+    ) -> Result<PostBinding, Error>;
+
+    /// Renders an auto-submitting HTML `<form>` carrying this request via HTTP-POST (serialized
+    /// with a leading `<?xml ...?>` declaration).
+    ///
+    /// An empty `relay_state` omits the `RelayState` hidden input. Returns
+    /// [`Error::MissingDestination`] if `self.destination` is `None`.
+    fn post(&self, relay_state: &str) -> Result<String, Error>;
+
+    /// Enveloped-signs this request with `creds` under [`SignaturePolicy::default`] (serialized
+    /// with a leading `<?xml ...?>` declaration) and renders an auto-submitting HTML `<form>`
+    /// carrying it via HTTP-POST.
+    ///
+    /// If `self.signature` is `Some`, serializes `self` as-is (expecting an empty
+    /// `<ds:Signature>` template; already-signed templates fail) and signs it, preserving
+    /// any caller-supplied `<ds:KeyInfo>`. If `self.signature` is `None`, inserts a
+    /// template built from `creds` referencing `self.id` without modifying `self`.
+    /// An empty `relay_state` omits the `RelayState` hidden input. Returns
+    /// [`Error::MissingDestination`] if `self.destination` is `None`.
+    fn signed_post(&self, relay_state: &str, creds: &SigningCredentials) -> Result<String, Error>;
+
+    /// Like [`Self::signed_post`], validating the signature template and key against
+    /// `policy`.
+    fn signed_post_with_policy(
+        &self,
+        relay_state: &str,
+        creds: &SigningCredentials,
+        policy: &SignaturePolicy,
+    ) -> Result<String, Error>;
+
+    /// Builds a SAML 2.0 HTTP-Redirect URL by stripping any embedded `<ds:Signature>`,
+    /// DEFLATE-compressing, Base64-encoding, and RFC 3986 percent-encoding the request.
+    ///
+    /// Preserves any existing non-SAML query parameters and `#fragment`, and rejects `;` in the
+    /// query string as well as pre-existing SAML parameter names (`SAMLRequest`, `SAMLResponse`,
+    /// `RelayState`, `SigAlg`, `Signature`) matched ASCII case-insensitively (both raw and after
+    /// single form percent-decoding) with [`Error::DestinationContainsReservedParams`]. Returns
+    /// [`Error::MissingDestination`] if `self.destination` is `None`.
+    fn redirect(&self, relay_state: &str) -> Result<String, Error>;
+
+    /// Like [`Self::redirect`], additionally signing the redirect query string per SAML
+    /// Bindings 2.0 §3.4.4.1 using `key`'s default signature algorithm and
+    /// [`SignaturePolicy::default`] (including the 2048-bit minimum RSA key size).
+    ///
+    /// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6). Use
+    /// [`Self::signed_redirect_with`] to select a different signature algorithm or policy.
+    /// Returns [`Error::MissingDestination`] if `self.destination` is `None`.
+    fn signed_redirect(&self, relay_state: &str, key: &PrivateKey) -> Result<String, Error>;
+
+    /// Like [`Self::signed_redirect`], signing with `alg` and enforcing `policy`.
+    fn signed_redirect_with(
+        &self,
+        relay_state: &str,
+        private_key: &PrivateKey,
+        alg: SignatureAlgorithm,
+        policy: &SignaturePolicy,
+    ) -> Result<String, Error>;
+}
+
+impl AuthnRequestBindingExt for AuthnRequest {
+    fn post_payload(&self, relay_state: &str) -> Result<PostBinding, Error> {
+        let (dest, _) = require_destination(self)?;
+        let xml = self.to_xml_document()?;
+        Ok(build_post_payload(dest, &xml, relay_state))
     }
 
-    pub fn redirect(&self, relay_state: &str) -> Result<Option<Url>, Error> {
-        let Some(destination) = self.destination.as_deref() else {
-            return Ok(None);
-        };
-        let mut url = validate_destination_url(destination)?;
+    fn signed_post_payload(
+        &self,
+        relay_state: &str,
+        credentials: &SigningCredentials,
+    ) -> Result<PostBinding, Error> {
+        self.signed_post_payload_with_policy(relay_state, credentials, default_policy())
+    }
+
+    fn signed_post_payload_with_policy(
+        &self,
+        relay_state: &str,
+        credentials: &SigningCredentials,
+        policy: &SignaturePolicy,
+    ) -> Result<PostBinding, Error> {
+        let (dest, _) = require_destination(self)?;
+        let signed = crate::ext::sign_authn_request_xml(self, credentials, policy, true)?;
+        Ok(build_post_payload(dest, &signed, relay_state))
+    }
+
+    fn post(&self, relay_state: &str) -> Result<String, Error> {
+        Ok(render_post_form(&self.post_payload(relay_state)?))
+    }
+
+    fn signed_post(&self, relay_state: &str, creds: &SigningCredentials) -> Result<String, Error> {
+        self.signed_post_with_policy(relay_state, creds, default_policy())
+    }
+
+    fn signed_post_with_policy(
+        &self,
+        relay_state: &str,
+        creds: &SigningCredentials,
+        policy: &SignaturePolicy,
+    ) -> Result<String, Error> {
+        Ok(render_post_form(&self.signed_post_payload_with_policy(
+            relay_state,
+            creds,
+            policy,
+        )?))
+    }
+
+    fn redirect(&self, relay_state: &str) -> Result<String, Error> {
+        let (dest, parsed) = require_destination(self)?;
+        if let Some(query) = parsed.query {
+            reject_existing_saml_params(query)?;
+        }
 
         // SAML2 Bindings §3.4.4.1: remove any enveloped <ds:Signature> before DEFLATE
         // compression and Base64 encoding for the HTTP-Redirect binding.
-        let xml = if self.signature.is_some() {
-            let mut unsigned = self.clone();
-            unsigned.signature = None;
-            unsigned.to_xml()?
-        } else {
-            self.to_xml()?
-        };
+        let mut xml_buf = Vec::with_capacity(512);
+        let mut writer = XmlWriter::new(&mut xml_buf);
+        self.write_xml_with_signature(&mut writer, None)?;
 
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(xml.as_bytes())?;
+        encoder.write_all(&xml_buf)?;
         let compressed = encoder.finish()?;
-        let encoded = general_purpose::STANDARD.encode(&compressed);
+        let encoded = encode_base64_compact(&compressed);
 
-        let mut query = url.query().unwrap_or_default().to_string();
-        if !query.is_empty() {
-            query.push('&');
-        }
-        query.push_str("SAMLRequest=");
-        query.push_str(&rfc3986_percent_encode(&encoded));
+        let mut params = String::from("SAMLRequest=");
+        params.push_str(&rfc3986_percent_encode(&encoded));
         if !relay_state.is_empty() {
-            query.push_str("&RelayState=");
-            query.push_str(&rfc3986_percent_encode(relay_state));
+            params.push_str("&RelayState=");
+            params.push_str(&rfc3986_percent_encode(relay_state));
         }
-        url.set_query(Some(&query));
 
-        Ok(Some(url))
+        Ok(append_query_params(dest, &params))
     }
 
-    pub fn signed_redirect(
+    fn signed_redirect(&self, relay_state: &str, key: &PrivateKey) -> Result<String, Error> {
+        let unsigned = self.redirect(relay_state)?;
+        Ok(sign_url(&unsigned, key)?)
+    }
+
+    fn signed_redirect_with(
         &self,
         relay_state: &str,
-        private_key: &PKey<Private>,
-    ) -> Result<Option<Url>, Error> {
-        let Some(url) = self.redirect(relay_state)? else {
-            return Ok(None);
-        };
-        Ok(Some(sign_url(url, private_key)?))
+        private_key: &PrivateKey,
+        alg: SignatureAlgorithm,
+        policy: &SignaturePolicy,
+    ) -> Result<String, Error> {
+        let unsigned = self.redirect(relay_state)?;
+        Ok(sign_url_with(&unsigned, private_key, alg, policy)?)
     }
 }

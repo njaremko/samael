@@ -1,0 +1,46 @@
+[package]
+name = "samael-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+samael-core = { path = "../crates/samael-core" }
+samael-metadata = { path = "../crates/samael-metadata" }
+samael-schema = { path = "../crates/samael-schema" }
+samael-crypto = { path = "../crates/samael-crypto", default-features = false }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "xml_de"
+path = "fuzz_targets/xml_de.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url"
+path = "fuzz_targets/url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xmldsig"
+path = "fuzz_targets/xmldsig.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url_verify"
+path = "fuzz_targets/url_verify.rs"
+test = false
+doc = false
+bench = false
