@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -33,25 +33,33 @@
         };
         craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.rust-toolchain);
         inherit (pkgs) lib;
-        samaelEnv = import ./nix/samael-env.nix { inherit pkgs lib; };
+
         root = toString ./.;
         relPathOf = path: lib.removePrefix (root + "/") (toString path);
-        isBaseSource = path: type:
-          craneLib.filterCargoSources path type || relPathOf path == "bindings.h";
-        src = lib.cleanSourceWith {
-          src = ./.;
-          filter = isBaseSource;
-        };
-        testSrc = lib.cleanSourceWith {
+        mkSrc = extra: lib.cleanSourceWith {
           src = ./.;
           filter = path: type:
             let
               relPath = relPathOf path;
             in
-            isBaseSource path type
-            || relPath == "test_vectors"
-            || lib.hasPrefix "test_vectors/" relPath;
+            relPath != "fuzz"
+            && !lib.hasPrefix "fuzz/" relPath
+            && (
+              craneLib.filterCargoSources path type
+              || relPath == "README.md"
+              || relPath == "LICENSE"
+              || lib.hasSuffix "/LICENSE" relPath
+              || extra relPath
+            );
         };
+        src = mkSrc (_: false);
+        testSrc = mkSrc (relPath:
+          relPath == "clippy.toml"
+          || relPath == "CHANGELOG.md"
+          || relPath == "MIGRATING.md"
+          || relPath == "test_vectors"
+          || lib.hasPrefix "test_vectors/" relPath
+        );
         auditSrc = lib.cleanSourceWith {
           src = ./.;
           filter = path: _type:
@@ -63,32 +71,27 @@
             || relPath == ".cargo"
             || relPath == ".cargo/audit.toml";
         };
+
         cargoFile = builtins.fromTOML (builtins.readFile ./Cargo.toml);
-        commonArgs = samaelEnv.env // {
-          pname = "samael";
-          inherit src;
-          version = cargoFile.package.version;
-
-          nativeBuildInputs = samaelEnv.nativeBuildInputs;
-          buildInputs = samaelEnv.buildInputs;
-        };
-        noDefaultArgs = {
-          pname = "samael";
-          inherit src;
-          version = cargoFile.package.version;
-          cargoExtraArgs = "--locked --no-default-features";
-
-          nativeBuildInputs = samaelEnv.noDefaultNativeBuildInputs;
-          buildInputs = samaelEnv.noDefaultBuildInputs;
-        };
-        msrvVersion = "${cargoFile.package.rust-version}.0";
+        version = cargoFile.workspace.package.version;
+        rustVersion = cargoFile.workspace.package.rust-version;
+        msrvVersion = if builtins.length (lib.splitString "." rustVersion) == 2 then "${rustVersion}.0" else rustVersion;
         craneLibMsrv = (crane.mkLib pkgs).overrideToolchain (p: p.rust-bin.stable.${msrvVersion}.default);
+
+        commonArgs = {
+          pname = "samael";
+          inherit src version;
+          strictDeps = true;
+          RUSTFLAGS = "-D warnings";
+          cargoExtraArgs = "--locked --workspace --all-features";
+        };
+
         # Build *just* the cargo dependencies so CI and checks can reuse them.
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-        noDefaultCargoArtifacts = craneLib.buildDepsOnly noDefaultArgs;
         msrvCargoArtifacts = craneLibMsrv.buildDepsOnly (commonArgs // {
+          RUSTFLAGS = "";
           doCheck = false;
-          buildPhaseCargoCommand = "cargoWithProfile check --locked";
+          buildPhaseCargoCommand = "cargoWithProfile check --locked --workspace --all-features";
         });
         samael = craneLib.buildPackage (commonArgs // {
           inherit cargoArtifacts;
@@ -100,58 +103,50 @@
         packages.default = samael;
 
         # `nix develop`
-        devShells.default = craneLib.devShell (samaelEnv.env // {
+        devShells.default = craneLib.devShell {
           inputsFrom = [ samael ];
           packages = with pkgs; [
             cargo-audit
             cargo-nextest
+            # Only used by fixture generation scripts and the `#[ignore]` `xmlsec_interop` differential test.
+            openssl
+            xmlsec
           ];
-        });
+        };
 
         checks = {
-          # Build the crate as part of `nix flake check`
+          # Build the workspace as part of `nix flake check`
           inherit samael;
 
-          # Run clippy (denying warnings) with default features
+          # Run clippy (denying warnings) across all targets and features
           samael-clippy = craneLib.cargoClippy (commonArgs // {
             src = testSrc;
             inherit cargoArtifacts;
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           });
 
-          # Run clippy (denying warnings) without default features (isolated from xmlsec/libxml2/libclang)
-          samael-no-default-features-clippy = craneLib.cargoClippy (noDefaultArgs // {
-            src = testSrc;
-            cargoArtifacts = noDefaultCargoArtifacts;
-            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-          });
-
-          # Build docs (denying warnings)
-          # `samael-doctest` is omitted while the crate has no doctests; `cargoDoc`
-          # runs on both feature sets, and `samael-doctest` can be re-added once doctests exist.
+          # Build docs on stable (denying warnings; docs.rs additionally passes --cfg docsrs on nightly)
           samael-doc = craneLib.cargoDoc (commonArgs // {
             inherit cargoArtifacts;
-            RUSTDOCFLAGS = "-D warnings";
-          });
-
-          # Build docs without default features (mirroring docs.rs)
-          samael-no-default-features-doc = craneLib.cargoDoc (noDefaultArgs // {
-            cargoArtifacts = noDefaultCargoArtifacts;
+            cargoDocExtraArgs = "--no-deps";
             RUSTDOCFLAGS = "-D warnings";
           });
 
           # Check formatting
           samael-fmt = craneLib.cargoFmt {
-            inherit src;
+            pname = "samael";
+            inherit src version;
+            cargoExtraArgs = "--all";
           };
 
           # Audit dependencies against the locked advisory-db
           samael-audit = craneLib.cargoAudit {
+            pname = "samael";
             src = auditSrc;
-            inherit advisory-db;
+            inherit version advisory-db;
           };
 
-          # Run tests with cargo-nextest (default features)
+          # Run tests with cargo-nextest across the workspace
           samael-nextest = craneLib.cargoNextest (commonArgs // {
             src = testSrc;
             inherit cargoArtifacts;
@@ -159,17 +154,95 @@
             partitionType = "count";
           });
 
-          # Run tests without default features (isolated from xmlsec/libxml2/libclang)
-          samael-no-default-features = craneLib.cargoTest (noDefaultArgs // {
+          # Verify feature matrix compilation, dependency isolation, unit tests, doctests, and packaging
+          samael-features = craneLib.mkCargoDerivation (commonArgs // {
             src = testSrc;
-            cargoArtifacts = noDefaultCargoArtifacts;
+            inherit cargoArtifacts;
+            pnameSuffix = "-features";
+            doCheck = false;
+            doInstallCargoArtifacts = false;
+            buildPhaseCargoCommand = ''
+              assert_no_match() {
+                local label="$1"
+                local pattern="$2"
+                local input="$3"
+                if printf '%s\n' "$input" | grep -Eq "$pattern"; then
+                  echo "ERROR: $label matched forbidden dependency pattern: $pattern" >&2
+                  printf '%s\n' "$input" | grep -E "$pattern" >&2
+                  exit 1
+                fi
+              }
+
+              cargoWithProfile check --locked --offline -p samael --no-default-features
+              cargoWithProfile check --locked --offline -p samael
+              for features in sha1 metadata schema metadata,schema crypto crypto,sha1 cert-builder cert-builder,sp xmlenc xmlenc,sha1 xmlenc,rsa-1-5 schema,xmlenc schema,crypto rsa-1-5 schema,rsa-1-5 sp sp,sha1 sp,rsa-1-5 idp idp,sha1 idp,rsa-1-5 sp,idp; do
+                cargoWithProfile check --locked --offline -p samael --no-default-features -F "$features"
+              done
+
+              cargoWithProfile check --locked --offline -p samael-crypto --no-default-features
+              cargoWithProfile check --locked --offline -p samael-crypto
+              for features in cert-builder cert-builder,xmlenc xmlenc sha1 rsa-1-5 xmlenc,sha1; do
+                cargoWithProfile check --locked --offline -p samael-crypto --no-default-features -F "$features"
+              done
+
+              meta_schema_tree="$(cargo tree --locked --offline -e normal --prefix none -f '{p}' -p samael --no-default-features -F metadata,schema)"
+              assert_no_match "metadata,schema" \
+                '^(samael-crypto|rsa|p256|p384|p521|aes|aes-gcm|cbc|sha1|sha2|x509-cert|pkcs1|pkcs8|sec1|spki|der|signature|zeroize|subtle|const-oid|roxmltree|getrandom|flate2|url|openssl|openssl-sys) v' \
+                "$meta_schema_tree"
+
+              idp_tree="$(cargo tree --locked --offline -e normal --prefix none -f '{p}' -p samael --no-default-features -F idp)"
+              assert_no_match "idp" \
+                '^(flate2|aes|aes-gcm|cbc|sha1) v' \
+                "$idp_tree"
+
+              sp_tree="$(cargo tree --locked --offline -e normal --prefix none -f '{p} [{f}]' -p samael --no-default-features -F sp)"
+              assert_no_match "sp (without sha1)" '^sha1 v' "$sp_tree"
+              assert_no_match "sp (without cert-builder or rsa-1-5)" '^samael-crypto v.*(\[|,)(cert-builder|rsa-1-5)(,|\])' "$sp_tree"
+
+              cargoWithProfile test --locked --offline -p samael --no-default-features --lib
+              cargoWithProfile test --locked --offline -p samael --no-default-features -F sp --lib
+              cargoWithProfile test --locked --offline -p samael --no-default-features -F idp --lib
+              cargoWithProfile test --locked --offline -p samael-crypto --no-default-features --lib
+              cargoWithProfile test --locked --offline -p samael-crypto --no-default-features -F cert-builder --lib
+              cargoWithProfile test --locked --offline -p samael-crypto --no-default-features -F xmlenc --lib
+              cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,sha1 --test schema_crypto
+              cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F idp,xmlenc --test xmlsec_interop
+              cargoWithProfile test --locked --offline --workspace --all-features --doc
+              cargo package --locked --offline --no-verify --allow-dirty --registry crates-io -p samael-core
+              for pkg in samael-core samael-metadata samael-schema samael-crypto samael; do
+                pkg_list="$(cargo package --locked --offline --allow-dirty --list -p "$pkg")"
+                printf '%s\n' "$pkg_list" | grep -qx 'LICENSE' || { echo "ERROR: $pkg package missing LICENSE" >&2; exit 1; }
+                printf '%s\n' "$pkg_list" | grep -qx 'README.md' || { echo "ERROR: $pkg package missing README.md" >&2; exit 1; }
+                assert_no_match "$pkg package" '^(test_vectors|tests|fuzz|clippy\.toml|flake\.)' "$pkg_list"
+                if [ "$pkg" = "samael" ]; then
+                  printf '%s\n' "$pkg_list" | grep -qx 'CHANGELOG.md' || { echo "ERROR: $pkg package missing CHANGELOG.md" >&2; exit 1; }
+                  printf '%s\n' "$pkg_list" | grep -qx 'MIGRATING.md' || { echo "ERROR: $pkg package missing MIGRATING.md" >&2; exit 1; }
+                fi
+              done
+            '';
+          });
+
+          # Run the `#[ignore]` xmlsec1/openssl CLI differential interoperability test
+          samael-xmlsec-diff = craneLib.mkCargoDerivation (commonArgs // {
+            src = testSrc;
+            inherit cargoArtifacts;
+            pnameSuffix = "-xmlsec-diff";
+            nativeBuildInputs = with pkgs; [
+              openssl
+              xmlsec
+            ];
+            doCheck = false;
+            doInstallCargoArtifacts = false;
+            buildPhaseCargoCommand = "cargoWithProfile test --locked --offline -p samael --all-features --test xmlsec_interop -- --ignored";
           });
 
           # Verify compilation against the declared MSRV
           samael-msrv = craneLibMsrv.mkCargoDerivation (commonArgs // {
             cargoArtifacts = msrvCargoArtifacts;
             pnameSuffix = "-msrv";
-            buildPhaseCargoCommand = "cargoWithProfile check --locked";
+            RUSTFLAGS = "";
+            doCheck = false;
+            buildPhaseCargoCommand = "cargoWithProfile check --locked --offline --workspace --all-features";
             doInstallCargoArtifacts = false;
           });
         };
