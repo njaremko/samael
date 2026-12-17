@@ -115,6 +115,11 @@ name = "xmlsec_interop"
 path = "tests/xmlsec_interop.rs"
 required-features = ["idp", "xmlenc"]
 
+[[test]]
+name = "sso_dst"
+path = "tests/sso_dst/main.rs"
+required-features = ["sp", "idp", "sha1"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

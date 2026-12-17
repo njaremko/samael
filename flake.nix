@@ -207,6 +207,9 @@
               cargoWithProfile test --locked --offline -p samael-crypto --no-default-features -F xmlenc --lib
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,sha1 --test schema_crypto
               cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F idp,xmlenc --test xmlsec_interop
+              cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F sp,idp,sha1 --test sso_dst
+              getrandom_hits="$(grep -rnE '\b(getrandom|SysRng)\b' crates/*/src src | grep -v '^crates/samael-crypto/src/rng\.rs:' | grep -v '^[^:]*:[0-9]*:[[:space:]]*//' | grep -Ev '^[^:]+/(tests\.rs):' || true)"
+              assert_no_match "non-test getrandom outside samael-crypto/src/rng.rs" '.' "$getrandom_hits"
               cargoWithProfile test --locked --offline --workspace --all-features --doc
               cargo package --locked --offline --no-verify --allow-dirty --registry crates-io -p samael-core
               for pkg in samael-core samael-metadata samael-schema samael-crypto samael; do
