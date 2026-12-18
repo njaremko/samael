@@ -1257,7 +1257,7 @@ fn strip_xml_decl(xml: &str) -> &str {
 }
 
 #[test]
-#[ignore = "requires xmlsec1 CLI"]
+#[ignore = "requires openssl CLI"]
 fn self_signed_certs_verified_by_openssl() {
     let dir = TempDir::new("openssl-cert");
     let now: Timestamp = "2025-06-01T00:00:00Z".parse().unwrap();

@@ -4,16 +4,15 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::io::Read as _;
 
 use base64::{Engine as _, engine::general_purpose};
-use flate2::read::DeflateDecoder;
 use samael::crypto::{
-    Certificate, ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, UrlVerifier,
-    decode_base64_xml_bounded, percent_decode_form_strict,
+    Certificate, ContentEncryptionAlgorithm, CryptoError, DEFAULT_MAX_XML_BYTES,
+    decode_base64_xml_bounded, rfc3986_percent_encode,
 };
 use samael::idp::{
-    AuthnResponseParams, IdentityProvider, ResponseAttribute, SpMetadata, UnverifiedAuthnRequest,
+    AuthnResponseParams, Error as IdpError, IdentityProvider, ResponseAttribute, SpMetadata,
+    UnverifiedAuthnRequest,
 };
 use samael::metadata::{Binding, EntityDescriptor};
 use samael::ns::{NAMEID_FORMAT_ENTITY, SAML_STATUS_SUCCESS};
@@ -23,6 +22,7 @@ use samael::service_provider::{
     ServiceProvider, SpConfig,
 };
 use samael::timing::{IssueInstantStatus, TimingPolicy, truncate_millis};
+use samael::traits::ParseError;
 use samael::{SignedDuration, Timestamp};
 
 use crate::attacker::{
@@ -274,7 +274,7 @@ struct SpActor {
 enum RequestPayload {
     Post {
         saml_request_b64: String,
-        html_form: Option<String>,
+        from_html_form: bool,
         signed: bool,
     },
     Redirect {
@@ -299,13 +299,11 @@ enum RequestOriginTag {
 
 #[derive(Clone, Debug)]
 struct DeliveredRequest {
-    sp_idx_hint: usize,
     idp_idx: usize,
     payload: RequestPayload,
     origin: RequestOriginTag,
     use_self_signed_path: bool,
-    expected_relay_state: Option<String>,
-    expect_entropy_fault: bool,
+    expected_raw_relay_state: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -331,7 +329,66 @@ struct DeliveredResponse {
     signed_with_ca_cert: bool,
     signed_with_expired_cert: bool,
     expect_non_xmldsig_case1b: bool,
-    expect_unsigned_rejected: bool,
+}
+
+impl DeliveredResponse {
+    fn new(
+        sp_idx: usize,
+        idp_idx: usize,
+        xml: String,
+        origin: DeliveryOrigin,
+        mode: ResponseMode,
+    ) -> Self {
+        Self {
+            sp_idx,
+            idp_idx,
+            xml,
+            via_post_b64: false,
+            whitespace_wrap_b64: false,
+            origin,
+            mode,
+            signer_key_kind: None,
+            used_sha1: false,
+            used_rsa_1_5: false,
+            used_cbc: false,
+            used_sibling_key: false,
+            used_decoy_key: false,
+            used_fallback_key: false,
+            has_multi_valued_attrs: false,
+            is_idp_initiated: true,
+            check_opaque_case3_if_gate_passes: false,
+            expected_in_response_to: None,
+            signed_with_ca_cert: false,
+            signed_with_expired_cert: false,
+            expect_non_xmldsig_case1b: false,
+        }
+    }
+
+    fn from_captured(cap: &CapturedResponse, origin: DeliveryOrigin) -> Self {
+        Self {
+            sp_idx: cap.sp_idx,
+            idp_idx: cap.idp_idx,
+            xml: cap.built.xml.clone(),
+            via_post_b64: false,
+            whitespace_wrap_b64: false,
+            origin,
+            mode: cap.built.mode,
+            signer_key_kind: Some(cap.signer_key_kind),
+            used_sha1: cap.built.used_sha1,
+            used_rsa_1_5: cap.built.key_wrap.is_some_and(KeyWrapSpec::is_rsa_1_5),
+            used_cbc: cap.built.content_alg.is_some_and(|a| !a.is_aead()),
+            used_sibling_key: cap.built.used_sibling_key,
+            used_decoy_key: cap.built.used_decoy_key,
+            used_fallback_key: cap.built.used_fallback_decryption_key,
+            has_multi_valued_attrs: cap.has_multi_valued_attrs,
+            is_idp_initiated: cap.is_idp_initiated,
+            check_opaque_case3_if_gate_passes: false,
+            expected_in_response_to: cap.in_response_to.clone(),
+            signed_with_ca_cert: false,
+            signed_with_expired_cert: false,
+            expect_non_xmldsig_case1b: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +457,7 @@ struct CapturedRequest {
     signed_redirect_url: Option<String>,
     post_xml: Option<String>,
     signed: bool,
+    expected_raw_relay_state: Option<String>,
 }
 
 /// Complete deterministic SSO simulation world.
@@ -524,7 +582,7 @@ impl SimWorld {
                 ),
                 timing,
                 enforce_sp_cert_validity: workload_rng.chance_bps(5_000),
-                allow_rsa1024: true,
+                allow_rsa1024: profile == FaultProfile::Clean || workload_rng.chance_bps(7_500),
                 allow_sha1: buggify.is_active(BuggifySite::AllowSha1Policy)
                     || workload_rng.chance_bps(2_500),
                 sp_views: BTreeMap::new(),
@@ -551,8 +609,9 @@ impl SimWorld {
             let enforce_certificate_validity = workload_rng.chance_bps(5_000);
             let allow_sha1 =
                 buggify.is_active(BuggifySite::AllowSha1Policy) || workload_rng.chance_bps(3_000);
-            let allow_rsa1024 = true;
-            let accept_idp_initiated = true;
+            let allow_rsa1024 = profile == FaultProfile::Clean || workload_rng.chance_bps(7_500);
+            let accept_idp_initiated =
+                profile == FaultProfile::Clean || workload_rng.chance_bps(7_500);
             let timing =
                 TimingPolicy::new(SignedDuration::from_secs(60), SignedDuration::from_secs(30))
                     .expect("valid SP timing policy");
@@ -908,6 +967,21 @@ impl SimWorld {
                     self.emit_idp_initiated_response(None)?;
                 }
             }
+            FaultProfile::AdversarialHeavy => {
+                if roll < 14 {
+                    self.emit_sp_initiated_request(true)?;
+                } else if roll < 28 {
+                    self.emit_idp_initiated_response(None)?;
+                } else if roll < 36 {
+                    self.maybe_rotate_or_refresh();
+                } else if roll < 42 {
+                    self.maybe_perturb_clock();
+                } else if roll < 46 {
+                    self.maybe_inject_entropy_fault()?;
+                } else {
+                    self.emit_adversarial_step(step)?;
+                }
+            }
             _ => {
                 if roll < 22 {
                     self.emit_sp_initiated_request(true)?;
@@ -918,7 +992,7 @@ impl SimWorld {
                 } else if roll < 68 {
                     self.maybe_perturb_clock();
                 } else if roll < 74 {
-                    self.maybe_inject_entropy_fault();
+                    self.maybe_inject_entropy_fault()?;
                 } else {
                     self.emit_adversarial_step(step)?;
                 }
@@ -933,7 +1007,11 @@ impl SimWorld {
         let use_redirect = self.workload_rng.chance_bps(5_000);
         let signed = self.workload_rng.chance_bps(6_500);
         let relay = if self.workload_rng.chance_bps(7_500) {
-            format!("relay-{}-{sp_idx}", self.workload_rng.next_u32() % 10_000)
+            if self.workload_rng.chance_bps(2_500) {
+                "a/b?c=1".to_owned()
+            } else {
+                format!("relay-{}-{sp_idx}", self.workload_rng.next_u32() % 10_000)
+            }
         } else {
             String::new()
         };
@@ -1039,9 +1117,19 @@ impl SimWorld {
                     }
                 }
             }
+            let (url_or_query, is_raw_query) = if origin_tag
+                != RequestOriginTag::EquivTrailingFragment
+                && self.workload_rng.chance_bps(2_500)
+                && let Some((_, query_and_frag)) = url.split_once('?')
+            {
+                let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
+                (query.to_owned(), true)
+            } else {
+                (url, false)
+            };
             let p = RequestPayload::Redirect {
-                url_or_query: url,
-                is_raw_query: false,
+                url_or_query,
+                is_raw_query,
                 signed,
             };
             self.record_and_schedule_request(
@@ -1094,7 +1182,7 @@ impl SimWorld {
             (
                 RequestPayload::Post {
                     saml_request_b64: b64,
-                    html_form: Some(html),
+                    from_html_form: true,
                     signed,
                 },
                 None,
@@ -1136,7 +1224,7 @@ impl SimWorld {
             (
                 RequestPayload::Post {
                     saml_request_b64: b64,
-                    html_form: None,
+                    from_html_form: false,
                     signed,
                 },
                 None,
@@ -1197,6 +1285,9 @@ impl SimWorld {
             "sp{sp_idx}->idp{idp_idx} req {} signed={signed}",
             req.id
         ));
+        let is_redirect = matches!(payload, RequestPayload::Redirect { .. });
+        let expected_raw_relay_state =
+            (is_redirect && !relay.is_empty()).then(|| rfc3986_percent_encode(relay));
         if self.captured_requests.len() < 32
             && (captured_redirect.is_some() || captured_post_xml.is_some())
         {
@@ -1206,6 +1297,7 @@ impl SimWorld {
                 signed_redirect_url: captured_redirect,
                 post_xml: captured_post_xml,
                 signed,
+                expected_raw_relay_state: expected_raw_relay_state.clone(),
             });
         }
         let delay = if self.profile == FaultProfile::Clean {
@@ -1219,13 +1311,11 @@ impl SimWorld {
             self.schedule(
                 delay,
                 EventKind::DeliverRequest(Box::new(DeliveredRequest {
-                    sp_idx_hint: sp_idx,
                     idp_idx,
                     payload,
                     origin,
                     use_self_signed_path,
-                    expected_relay_state: (!relay.is_empty()).then(|| relay.to_owned()),
-                    expect_entropy_fault: false,
+                    expected_raw_relay_state,
                 })),
             );
         }
@@ -1529,35 +1619,29 @@ impl SimWorld {
         self.transcript.update_u64(mode as u64);
 
         let is_idp_initiated = in_response_to.is_none();
-        let delivery = DeliveredResponse {
+        let mut delivery = DeliveredResponse::new(
             sp_idx,
             idp_idx,
-            xml: built.xml.clone(),
-            via_post_b64: self.workload_rng.chance_bps(5_000),
-            whitespace_wrap_b64: !is_healed
-                && self.profile != FaultProfile::Clean
-                && self.buggify.fire(BuggifySite::XmlWhitespaceInBase64),
-            origin: DeliveryOrigin::Honest {
+            built.xml.clone(),
+            DeliveryOrigin::Honest {
                 assertion_id: built.assertion_id.clone(),
             },
             mode,
-            signer_key_kind: Some(signer_entry.kind),
-            used_sha1: built.used_sha1,
-            used_rsa_1_5,
-            used_cbc,
-            used_sibling_key: built.used_sibling_key,
-            used_decoy_key: built.used_decoy_key,
-            used_fallback_key: built.used_fallback_decryption_key,
-            has_multi_valued_attrs: multi_valued,
-            is_idp_initiated,
-            check_opaque_case3_if_gate_passes: false,
-            expected_in_response_to: in_response_to.clone(),
-            signed_with_ca_cert: false,
-            signed_with_expired_cert: false,
-            expect_non_xmldsig_case1b: false,
-            expect_unsigned_rejected: self.sps[sp_idx].require_assertions_signed
-                && !mode.inner_signed(),
-        };
+        );
+        delivery.via_post_b64 = self.workload_rng.chance_bps(5_000);
+        delivery.whitespace_wrap_b64 = !is_healed
+            && self.profile != FaultProfile::Clean
+            && self.buggify.fire(BuggifySite::XmlWhitespaceInBase64);
+        delivery.signer_key_kind = Some(signer_entry.kind);
+        delivery.used_sha1 = built.used_sha1;
+        delivery.used_rsa_1_5 = used_rsa_1_5;
+        delivery.used_cbc = used_cbc;
+        delivery.used_sibling_key = built.used_sibling_key;
+        delivery.used_decoy_key = built.used_decoy_key;
+        delivery.used_fallback_key = built.used_fallback_decryption_key;
+        delivery.has_multi_valued_attrs = multi_valued;
+        delivery.is_idp_initiated = is_idp_initiated;
+        delivery.expected_in_response_to = in_response_to.clone();
 
         if !is_healed && self.captured_responses.len() < 48 {
             self.captured_responses.push(CapturedResponse {
@@ -1710,30 +1794,10 @@ impl SimWorld {
                         .iter()
                         .find(|c| c.built.assertion_id == aid && c.sp_idx == j)
                     {
-                        let delivery = DeliveredResponse {
-                            sp_idx: j,
-                            idp_idx: cap.idp_idx,
-                            xml: cap.built.xml.clone(),
-                            via_post_b64: false,
-                            whitespace_wrap_b64: false,
-                            origin: DeliveryOrigin::Replay { assertion_id: aid },
-                            mode: cap.built.mode,
-                            signer_key_kind: Some(cap.signer_key_kind),
-                            used_sha1: cap.built.used_sha1,
-                            used_rsa_1_5: false,
-                            used_cbc: false,
-                            used_sibling_key: false,
-                            used_decoy_key: false,
-                            used_fallback_key: false,
-                            has_multi_valued_attrs: cap.has_multi_valued_attrs,
-                            is_idp_initiated: cap.is_idp_initiated,
-                            check_opaque_case3_if_gate_passes: false,
-                            expected_in_response_to: cap.in_response_to.clone(),
-                            signed_with_ca_cert: false,
-                            signed_with_expired_cert: false,
-                            expect_non_xmldsig_case1b: false,
-                            expect_unsigned_rejected: false,
-                        };
+                        let delivery = DeliveredResponse::from_captured(
+                            cap,
+                            DeliveryOrigin::Replay { assertion_id: aid },
+                        );
                         self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                     }
                 }
@@ -1766,9 +1830,9 @@ impl SimWorld {
         }
     }
 
-    fn maybe_inject_entropy_fault(&mut self) {
+    fn maybe_inject_entropy_fault(&mut self) -> Result<(), String> {
         if !self.profile.faults_enabled() {
-            return;
+            return Ok(());
         }
         let target_sp = self.workload_rng.chance_bps(5_000);
         let sched_roll = self.workload_rng.gen_range_u64(3);
@@ -1780,8 +1844,9 @@ impl SimWorld {
                 _ => FaultSchedule::FailWithBps(5_000),
             };
             self.sps[j].entropy.set_schedule(sched);
-            let _ = self.emit_sp_initiated_request(false);
+            let res = self.emit_sp_initiated_request(false);
             self.sps[j].entropy.heal();
+            res?;
         } else {
             let i = self.workload_rng.gen_range_usize(self.idps.len());
             let sched = match sched_roll {
@@ -1790,9 +1855,11 @@ impl SimWorld {
                 _ => FaultSchedule::FailWithBps(5_000),
             };
             self.idps[i].entropy.set_schedule(sched);
-            let _ = self.emit_idp_initiated_response(None);
+            let res = self.emit_idp_initiated_response(None);
             self.idps[i].entropy.heal();
+            res?;
         }
+        Ok(())
     }
 
     fn emit_adversarial_step(&mut self, _step: usize) -> Result<(), String> {
@@ -1814,118 +1881,51 @@ impl SimWorld {
         let cap_idx = self
             .attacker_rng
             .gen_range_usize(self.captured_responses.len());
-        let cap = &self.captured_responses[cap_idx];
-        let base = cap.built.clone();
-        let sp_idx = cap.sp_idx;
-        let idp_idx = cap.idp_idx;
-        let in_response_to = cap.in_response_to.clone();
-        let is_idp_initiated = cap.is_idp_initiated;
-        let has_multi = cap.has_multi_valued_attrs;
-        let signer_kind = cap.signer_key_kind;
+        let sp_idx = self.captured_responses[cap_idx].sp_idx;
+        let idp_idx = self.captured_responses[cap_idx].idp_idx;
 
         // Cross-SP or Cross-IdP forwarding.
         let sub_roll = self.attacker_rng.gen_range_u64(100);
         if sub_roll < 12 {
             let other_sp = (sp_idx + 1) % self.sps.len();
             if other_sp != sp_idx {
-                self.schedule(
-                    0,
-                    EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                        sp_idx: other_sp,
-                        idp_idx,
-                        xml: base.xml,
-                        via_post_b64: false,
-                        whitespace_wrap_b64: false,
-                        origin: DeliveryOrigin::CrossSp {
-                            intended_sp_idx: sp_idx,
-                        },
-                        mode: base.mode,
-                        signer_key_kind: Some(signer_kind),
-                        used_sha1: base.used_sha1,
-                        used_rsa_1_5: false,
-                        used_cbc: false,
-                        used_sibling_key: false,
-                        used_decoy_key: false,
-                        used_fallback_key: false,
-                        has_multi_valued_attrs: has_multi,
-                        is_idp_initiated,
-                        check_opaque_case3_if_gate_passes: false,
-                        expected_in_response_to: in_response_to,
-                        signed_with_ca_cert: false,
-                        signed_with_expired_cert: false,
-                        expect_non_xmldsig_case1b: false,
-                        expect_unsigned_rejected: false,
-                    })),
+                let mut delivery = DeliveredResponse::from_captured(
+                    &self.captured_responses[cap_idx],
+                    DeliveryOrigin::CrossSp {
+                        intended_sp_idx: sp_idx,
+                    },
                 );
+                delivery.sp_idx = other_sp;
+                self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                 return;
             }
         } else if sub_roll < 24 {
             let other_idp = (idp_idx + 1) % self.idps.len();
             if other_idp != idp_idx {
-                self.schedule(
-                    0,
-                    EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                        sp_idx,
-                        idp_idx: other_idp,
-                        xml: base.xml,
-                        via_post_b64: false,
-                        whitespace_wrap_b64: false,
-                        origin: DeliveryOrigin::CrossIdp {
-                            actual_idp_idx: idp_idx,
-                        },
-                        mode: base.mode,
-                        signer_key_kind: Some(signer_kind),
-                        used_sha1: base.used_sha1,
-                        used_rsa_1_5: false,
-                        used_cbc: false,
-                        used_sibling_key: false,
-                        used_decoy_key: false,
-                        used_fallback_key: false,
-                        has_multi_valued_attrs: has_multi,
-                        is_idp_initiated,
-                        check_opaque_case3_if_gate_passes: false,
-                        expected_in_response_to: in_response_to,
-                        signed_with_ca_cert: false,
-                        signed_with_expired_cert: false,
-                        expect_non_xmldsig_case1b: false,
-                        expect_unsigned_rejected: false,
-                    })),
+                let mut delivery = DeliveredResponse::from_captured(
+                    &self.captured_responses[cap_idx],
+                    DeliveryOrigin::CrossIdp {
+                        actual_idp_idx: idp_idx,
+                    },
                 );
+                delivery.idp_idx = other_idp;
+                self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                 return;
             }
         } else if sub_roll < 36 {
             // Replay existing assertion.
-            self.schedule(
-                0,
-                EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                    sp_idx,
-                    idp_idx,
-                    xml: base.xml,
-                    via_post_b64: false,
-                    whitespace_wrap_b64: false,
-                    origin: DeliveryOrigin::Honest {
-                        assertion_id: base.assertion_id,
-                    },
-                    mode: base.mode,
-                    signer_key_kind: Some(signer_kind),
-                    used_sha1: base.used_sha1,
-                    used_rsa_1_5: false,
-                    used_cbc: false,
-                    used_sibling_key: false,
-                    used_decoy_key: false,
-                    used_fallback_key: false,
-                    has_multi_valued_attrs: has_multi,
-                    is_idp_initiated,
-                    check_opaque_case3_if_gate_passes: false,
-                    expected_in_response_to: in_response_to,
-                    signed_with_ca_cert: false,
-                    signed_with_expired_cert: false,
-                    expect_non_xmldsig_case1b: false,
-                    expect_unsigned_rejected: false,
-                })),
+            let cap = &self.captured_responses[cap_idx];
+            let delivery = DeliveredResponse::from_captured(
+                cap,
+                DeliveryOrigin::Honest {
+                    assertion_id: cap.built.assertion_id.clone(),
+                },
             );
+            self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
             return;
         }
+
+        let base = self.captured_responses[cap_idx].built.clone();
 
         let target_sp_rsa_pub = self.sps[sp_idx]
             .decryption_key_ids
@@ -1995,6 +1995,9 @@ impl SimWorld {
         {
             candidates.push(ResponseAttackKind::SignWithCaCert);
         }
+        if self.sps[sp_idx].require_assertions_signed {
+            candidates.push(ResponseAttackKind::Case1bNonXmldsigSignature);
+        }
 
         let permissive = policy_for(true, true);
         let idp_creds = self
@@ -2036,35 +2039,15 @@ impl SimWorld {
                 effective_mode: mutated.effective_mode,
             },
         };
-        let signed_with_ca = mutated.kind == ResponseAttackKind::SignWithCaCert;
-
-        self.schedule(
-            0,
-            EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                sp_idx,
-                idp_idx,
-                xml: mutated.xml,
-                via_post_b64: false,
-                whitespace_wrap_b64: false,
-                origin,
-                mode: mutated.effective_mode.unwrap_or(base.mode),
-                signer_key_kind: Some(signer_kind),
-                used_sha1: base.used_sha1,
-                used_rsa_1_5: base.key_wrap.is_some_and(KeyWrapSpec::is_rsa_1_5),
-                used_cbc: base.content_alg.is_some_and(|a| !a.is_aead()),
-                used_sibling_key: base.used_sibling_key,
-                used_decoy_key: base.used_decoy_key,
-                used_fallback_key: base.used_fallback_decryption_key,
-                has_multi_valued_attrs: has_multi,
-                is_idp_initiated,
-                check_opaque_case3_if_gate_passes: mutated.opaque_case3,
-                expected_in_response_to: in_response_to,
-                signed_with_ca_cert: signed_with_ca,
-                signed_with_expired_cert: false,
-                expect_non_xmldsig_case1b: false,
-                expect_unsigned_rejected: false,
-            })),
-        );
+        let mut delivery =
+            DeliveredResponse::from_captured(&self.captured_responses[cap_idx], origin);
+        delivery.xml = mutated.xml;
+        delivery.mode = mutated.effective_mode.unwrap_or(base.mode);
+        delivery.check_opaque_case3_if_gate_passes = mutated.opaque_case3;
+        delivery.signed_with_ca_cert = mutated.kind == ResponseAttackKind::SignWithCaCert;
+        delivery.expect_non_xmldsig_case1b =
+            mutated.kind == ResponseAttackKind::Case1bNonXmldsigSignature;
+        self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
     }
 
     fn is_case3_outer_gate_passing(
@@ -2149,10 +2132,10 @@ impl SimWorld {
                     RedirectAttackKind::QueryHash => RequestOriginTag::InvalidatingQueryHash,
                     _ => RequestOriginTag::InvalidatingRedirect,
                 };
+                let expected_raw_relay_state = cap.expected_raw_relay_state.clone();
                 self.schedule(
                     0,
                     EventKind::DeliverRequest(Box::new(DeliveredRequest {
-                        sp_idx_hint: sp_idx,
                         idp_idx,
                         payload: RequestPayload::Redirect {
                             url_or_query: mutated,
@@ -2161,8 +2144,7 @@ impl SimWorld {
                         },
                         origin,
                         use_self_signed_path: false,
-                        expected_relay_state: None,
-                        expect_entropy_fault: false,
+                        expected_raw_relay_state,
                     })),
                 );
                 return;
@@ -2202,18 +2184,16 @@ impl SimWorld {
                 self.schedule(
                     0,
                     EventKind::DeliverRequest(Box::new(DeliveredRequest {
-                        sp_idx_hint: sp_idx,
                         idp_idx,
                         payload: RequestPayload::Post {
                             saml_request_b64: general_purpose::STANDARD
                                 .encode(mutated_xml.as_bytes()),
-                            html_form: None,
+                            from_html_form: false,
                             signed: cap.signed || kind == AuthnRequestAttackKind::SignWithCaCert,
                         },
                         origin,
                         use_self_signed_path: false,
-                        expected_relay_state: None,
-                        expect_entropy_fault: false,
+                        expected_raw_relay_state: None,
                     })),
                 );
             }
@@ -2244,10 +2224,12 @@ impl SimWorld {
                 // - When `require_assertions_signed == true`, MUST be rejected (`AssertionNotSigned`).
                 // - When `require_assertions_signed == false`, outer IdP signature covers it, and
                 //   `assertion_was_signed()` MUST remain `false` (and `assertion.signature.is_none()`).
-                let target_sp = self
-                    .sps
-                    .iter()
-                    .position(|s| s.require_assertions_signed)
+                let target_sp = (0..self.sps.len())
+                    .map(|k| (sp_idx + k) % self.sps.len())
+                    .find(|&j| {
+                        self.sps[j].require_assertions_signed && self.sps[j].accept_idp_initiated
+                    })
+                    .or_else(|| self.sps.iter().position(|s| s.require_assertions_signed))
                     .filter(|_| self.attacker_rng.chance_bps(7_000))
                     .unwrap_or(sp_idx);
                 let sp_pub = self
@@ -2323,34 +2305,16 @@ impl SimWorld {
                             effective_mode: None,
                         }
                     };
-                    self.schedule(
-                        0,
-                        EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                            sp_idx: target_sp,
-                            idp_idx,
-                            xml: built.xml,
-                            via_post_b64: false,
-                            whitespace_wrap_b64: false,
-                            origin,
-                            mode: ResponseMode::Case1b,
-                            signer_key_kind: None,
-                            used_sha1: false,
-                            used_rsa_1_5: false,
-                            used_cbc: false,
-                            used_sibling_key: false,
-                            used_decoy_key: false,
-                            used_fallback_key: false,
-                            has_multi_valued_attrs: false,
-                            is_idp_initiated: true,
-                            check_opaque_case3_if_gate_passes: false,
-                            expected_in_response_to: None,
-                            signed_with_ca_cert: false,
-                            signed_with_expired_cert: false,
-                            expect_non_xmldsig_case1b: self.sps[target_sp]
-                                .require_assertions_signed,
-                            expect_unsigned_rejected: self.sps[target_sp].require_assertions_signed,
-                        })),
+                    let mut delivery = DeliveredResponse::new(
+                        target_sp,
+                        idp_idx,
+                        built.xml,
+                        origin,
+                        ResponseMode::Case1b,
                     );
+                    delivery.expect_non_xmldsig_case1b =
+                        self.sps[target_sp].require_assertions_signed;
+                    self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                 }
             }
             1 => {
@@ -2389,41 +2353,30 @@ impl SimWorld {
                         &mut self.encrypt_rng,
                         &mut self.attacker_rng,
                     ) {
-                        self.schedule(
-                            0,
-                            EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                                sp_idx,
-                                idp_idx,
-                                xml: built.xml,
-                                via_post_b64: false,
-                                whitespace_wrap_b64: false,
-                                origin: DeliveryOrigin::Invalidating {
-                                    attack: ResponseAttackKind::SignWithCaCert,
-                                },
-                                mode: ResponseMode::Case1a,
-                                signer_key_kind: Some(KeyKind::Rsa1024),
-                                used_sha1: false,
-                                used_rsa_1_5: false,
-                                used_cbc: false,
-                                used_sibling_key: false,
-                                used_decoy_key: false,
-                                used_fallback_key: false,
-                                has_multi_valued_attrs: false,
-                                is_idp_initiated: true,
-                                check_opaque_case3_if_gate_passes: false,
-                                expected_in_response_to: None,
-                                signed_with_ca_cert: true,
-                                signed_with_expired_cert: false,
-                                expect_non_xmldsig_case1b: false,
-                                expect_unsigned_rejected: false,
-                            })),
+                        let mut delivery = DeliveredResponse::new(
+                            sp_idx,
+                            idp_idx,
+                            built.xml,
+                            DeliveryOrigin::Invalidating {
+                                attack: ResponseAttackKind::SignWithCaCert,
+                            },
+                            ResponseMode::Case1a,
                         );
+                        delivery.signer_key_kind = Some(KeyKind::Rsa1024);
+                        delivery.signed_with_ca_cert = true;
+                        self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                     }
                 }
             }
             2 => {
                 // Expired cert when SP enforces certificate validity.
-                if let Some(enf_sp) = self.sps.iter().position(|s| s.enforce_certificate_validity) {
+                if let Some(enf_sp) = (0..self.sps.len())
+                    .map(|k| (sp_idx + k) % self.sps.len())
+                    .find(|&j| {
+                        self.sps[j].enforce_certificate_validity && self.sps[j].accept_idp_initiated
+                    })
+                    .or_else(|| self.sps.iter().position(|s| s.enforce_certificate_validity))
+                {
                     self.install_idp_metadata(
                         idp_idx,
                         Some(enf_sp),
@@ -2465,35 +2418,18 @@ impl SimWorld {
                         &mut self.encrypt_rng,
                         &mut self.attacker_rng,
                     ) {
-                        self.schedule(
-                            0,
-                            EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                                sp_idx: enf_sp,
-                                idp_idx,
-                                xml: built.xml,
-                                via_post_b64: false,
-                                whitespace_wrap_b64: false,
-                                origin: DeliveryOrigin::Invalidating {
-                                    attack: ResponseAttackKind::FlipSignatureValueByte,
-                                },
-                                mode: ResponseMode::Case1aInnerSigned,
-                                signer_key_kind: Some(KeyKind::EcP256),
-                                used_sha1: false,
-                                used_rsa_1_5: false,
-                                used_cbc: false,
-                                used_sibling_key: false,
-                                used_decoy_key: false,
-                                used_fallback_key: false,
-                                has_multi_valued_attrs: false,
-                                is_idp_initiated: true,
-                                check_opaque_case3_if_gate_passes: false,
-                                expected_in_response_to: None,
-                                signed_with_ca_cert: false,
-                                signed_with_expired_cert: true,
-                                expect_non_xmldsig_case1b: false,
-                                expect_unsigned_rejected: false,
-                            })),
+                        let mut delivery = DeliveredResponse::new(
+                            enf_sp,
+                            idp_idx,
+                            built.xml,
+                            DeliveryOrigin::Invalidating {
+                                attack: ResponseAttackKind::SignWithInvalidValidityCert,
+                            },
+                            ResponseMode::Case1aInnerSigned,
                         );
+                        delivery.signer_key_kind = Some(KeyKind::EcP256);
+                        delivery.signed_with_expired_cert = true;
+                        self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                     }
                 }
             }
@@ -2537,9 +2473,9 @@ impl SimWorld {
                     None,
                     ResponseMode::Case1a,
                 )))?;
-                // Restore fresh metadata right after delivery.
+                // Restore fresh metadata strictly after the max DeliverResponse delay (2_000 ms).
                 self.schedule(
-                    1,
+                    2_500,
                     EventKind::RefreshIdpMetadata {
                         idp_idx,
                         target_sp: Some(sp_idx),
@@ -2551,24 +2487,43 @@ impl SimWorld {
             }
             4 => {
                 // Case 3 with disallowed AES-CBC (or rsa-1_5) -> must collapse to opaque DecryptionFailed.
-                let sp_pub = self
-                    .keys
-                    .get(self.sps[sp_idx].decryption_key_ids[0])
-                    .rsa_pub
-                    .as_ref()
-                    .expect("rsa pub");
                 let creds = self
                     .keys
                     .get(self.idps[idp_idx].active_key_id)
                     .creds
                     .clone();
                 #[cfg(feature = "rsa-1-5")]
-                let do_rsa15 =
-                    self.attacker_rng.chance_bps(5_000) || self.sps[sp_idx].allow_unsigned_cbc;
+                let do_rsa15 = self.attacker_rng.chance_bps(5_000)
+                    || self.sps.iter().all(|s| s.allow_unsigned_cbc);
                 #[cfg(not(feature = "rsa-1-5"))]
                 let do_rsa15 = false;
 
-                if do_rsa15 || !self.sps[sp_idx].allow_unsigned_cbc {
+                let target_sp = (0..self.sps.len())
+                    .map(|k| (sp_idx + k) % self.sps.len())
+                    .find(|&j| {
+                        self.sps[j].accept_idp_initiated
+                            && (do_rsa15 || !self.sps[j].allow_unsigned_cbc)
+                    })
+                    .or_else(|| {
+                        (0..self.sps.len())
+                            .map(|k| (sp_idx + k) % self.sps.len())
+                            .find(|&j| do_rsa15 || !self.sps[j].allow_unsigned_cbc)
+                    });
+                if let Some(target_sp) = target_sp {
+                    let sp_pub = self
+                        .keys
+                        .get(self.sps[target_sp].decryption_key_ids[0])
+                        .rsa_pub
+                        .as_ref()
+                        .expect("rsa pub");
+                    let p = AuthnResponseParams::new(
+                        &idp_entity,
+                        &self.sps[target_sp].entity_id,
+                        &self.sps[target_sp].acs_url,
+                        "alice@example.com",
+                    )
+                    .validity(SignedDuration::from_secs(120));
+                    let target_now = ts_from_ms(self.sps[target_sp].clock.peek_ms(self.sim_ms));
                     #[cfg(feature = "rsa-1-5")]
                     let (wrap, alg, attack_kind) = if do_rsa15 {
                         (
@@ -2608,43 +2563,26 @@ impl SimWorld {
                     };
                     if let Ok(built) = build_response_at_with_rng(
                         &self.idps[idp_idx].idp,
-                        &params,
+                        &p,
                         &opts,
-                        now,
+                        target_now,
                         &policy,
                         &mut self.encrypt_rng,
                         &mut self.attacker_rng,
                     ) {
-                        let opaque_flag = true;
-                        self.schedule(
-                            0,
-                            EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                                sp_idx,
-                                idp_idx,
-                                xml: built.xml,
-                                via_post_b64: false,
-                                whitespace_wrap_b64: false,
-                                origin: DeliveryOrigin::Invalidating {
-                                    attack: attack_kind,
-                                },
-                                mode: ResponseMode::Case3,
-                                signer_key_kind: None,
-                                used_sha1: false,
-                                used_rsa_1_5: do_rsa15,
-                                used_cbc: !alg.is_aead(),
-                                used_sibling_key: false,
-                                used_decoy_key: false,
-                                used_fallback_key: false,
-                                has_multi_valued_attrs: false,
-                                is_idp_initiated: true,
-                                check_opaque_case3_if_gate_passes: opaque_flag,
-                                expected_in_response_to: None,
-                                signed_with_ca_cert: false,
-                                signed_with_expired_cert: false,
-                                expect_non_xmldsig_case1b: false,
-                                expect_unsigned_rejected: false,
-                            })),
+                        let mut delivery = DeliveredResponse::new(
+                            target_sp,
+                            idp_idx,
+                            built.xml,
+                            DeliveryOrigin::Invalidating {
+                                attack: attack_kind,
+                            },
+                            ResponseMode::Case3,
                         );
+                        delivery.used_rsa_1_5 = do_rsa15;
+                        delivery.used_cbc = !alg.is_aead();
+                        delivery.check_opaque_case3_if_gate_passes = true;
+                        self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                     }
                 }
             }
@@ -2664,30 +2602,13 @@ impl SimWorld {
                 };
                 self.schedule(
                     0,
-                    EventKind::DeliverResponse(Box::new(DeliveredResponse {
+                    EventKind::DeliverResponse(Box::new(DeliveredResponse::new(
                         sp_idx,
                         idp_idx,
-                        xml: xml.to_owned(),
-                        via_post_b64: false,
-                        whitespace_wrap_b64: false,
-                        origin: DeliveryOrigin::Invalidating { attack: kind },
-                        mode: ResponseMode::Case1a,
-                        signer_key_kind: None,
-                        used_sha1: false,
-                        used_rsa_1_5: false,
-                        used_cbc: false,
-                        used_sibling_key: false,
-                        used_decoy_key: false,
-                        used_fallback_key: false,
-                        has_multi_valued_attrs: false,
-                        is_idp_initiated: true,
-                        check_opaque_case3_if_gate_passes: false,
-                        expected_in_response_to: None,
-                        signed_with_ca_cert: false,
-                        signed_with_expired_cert: false,
-                        expect_non_xmldsig_case1b: false,
-                        expect_unsigned_rejected: false,
-                    })),
+                        xml.to_owned(),
+                        DeliveryOrigin::Invalidating { attack: kind },
+                        ResponseMode::Case1a,
+                    ))),
                 );
             }
             6 => {
@@ -2695,23 +2616,21 @@ impl SimWorld {
                 self.schedule(
                     0,
                     EventKind::DeliverRequest(Box::new(DeliveredRequest {
-                        sp_idx_hint: sp_idx,
                         idp_idx,
                         payload: RequestPayload::Post {
                             saml_request_b64: general_purpose::STANDARD
                                 .encode(crate::fixtures::LOGOUT_REQUEST_XML.as_bytes()),
-                            html_form: None,
+                            from_html_form: false,
                             signed: false,
                         },
                         origin: RequestOriginTag::InvalidatingWrongRoot,
                         use_self_signed_path: false,
-                        expected_relay_state: None,
-                        expect_entropy_fault: false,
+                        expected_raw_relay_state: None,
                     })),
                 );
             }
             7 => {
-                // Direct signed Redirect raw query containing `#` (tested via `verify_request_query`).
+                // Direct signed Redirect raw query containing `#` (tested via `UnverifiedAuthnRequest::from_redirect_query`).
                 let sp_key = self.keys.get(self.sps[sp_idx].signing_key_id).clone();
                 let dest = self.idps[idp_idx].redirect_url.clone();
                 let req_res = {
@@ -2736,7 +2655,6 @@ impl SimWorld {
                     self.schedule(
                         0,
                         EventKind::DeliverRequest(Box::new(DeliveredRequest {
-                            sp_idx_hint: sp_idx,
                             idp_idx,
                             payload: RequestPayload::Redirect {
                                 url_or_query: mutated_query,
@@ -2745,14 +2663,25 @@ impl SimWorld {
                             },
                             origin: RequestOriginTag::InvalidatingQueryHash,
                             use_self_signed_path: false,
-                            expected_relay_state: None,
-                            expect_entropy_fault: false,
+                            expected_raw_relay_state: None,
                         })),
                     );
                 }
             }
             _ => {
                 // Direct `EquivCommentInNameId` or `EquivCase2MutateOuterWrapper` on a fresh Case 2 assertion.
+                let target_sp = (0..self.sps.len())
+                    .map(|k| (sp_idx + k) % self.sps.len())
+                    .find(|&j| self.sps[j].accept_idp_initiated)
+                    .unwrap_or(sp_idx);
+                let p = AuthnResponseParams::new(
+                    &idp_entity,
+                    &self.sps[target_sp].entity_id,
+                    &self.sps[target_sp].acs_url,
+                    "alice@example.com",
+                )
+                .validity(SignedDuration::from_secs(120));
+                let target_now = ts_from_ms(self.sps[target_sp].clock.peek_ms(self.sim_ms));
                 let creds = self
                     .keys
                     .get(self.idps[idp_idx].active_key_id)
@@ -2770,9 +2699,9 @@ impl SimWorld {
                 };
                 if let Ok(built) = build_response_at_with_rng(
                     &self.idps[idp_idx].idp,
-                    &params,
+                    &p,
                     &opts,
-                    now,
+                    target_now,
                     &policy,
                     &mut self.encrypt_rng,
                     &mut self.attacker_rng,
@@ -2781,7 +2710,7 @@ impl SimWorld {
                         assertion_id: built.assertion_id.clone(),
                         response_id: built.response_id.clone(),
                         idp_idx,
-                        target_sp_idx: sp_idx,
+                        target_sp_idx: target_sp,
                         subject_name_id: "alice@example.com".to_owned(),
                         attributes: BTreeMap::new(),
                         in_response_to: None,
@@ -2809,42 +2738,23 @@ impl SimWorld {
                         wrong_rsa_pub: wrong_pub,
                         permissive_policy: &policy,
                         honest_outer_creds: None,
-                        allow_unsigned_cbc: self.sps[sp_idx].allow_unsigned_cbc,
+                        allow_unsigned_cbc: self.sps[target_sp].allow_unsigned_cbc,
                     };
                     if let Some(m) = mutate_response(&built, kind, &ctx, &mut self.attacker_rng) {
-                        self.schedule(
-                            0,
-                            EventKind::DeliverResponse(Box::new(DeliveredResponse {
-                                sp_idx,
-                                idp_idx,
-                                xml: m.xml,
-                                via_post_b64: false,
-                                whitespace_wrap_b64: false,
-                                origin: DeliveryOrigin::EquivMutated {
-                                    assertion_id: built.assertion_id,
-                                    attack: kind,
-                                    effective_mode: m.effective_mode,
-                                },
-                                mode: ResponseMode::Case2,
-                                signer_key_kind: Some(
-                                    self.keys.get(self.idps[idp_idx].active_key_id).kind,
-                                ),
-                                used_sha1: false,
-                                used_rsa_1_5: false,
-                                used_cbc: false,
-                                used_sibling_key: false,
-                                used_decoy_key: false,
-                                used_fallback_key: false,
-                                has_multi_valued_attrs: false,
-                                is_idp_initiated: true,
-                                check_opaque_case3_if_gate_passes: false,
-                                expected_in_response_to: None,
-                                signed_with_ca_cert: false,
-                                signed_with_expired_cert: false,
-                                expect_non_xmldsig_case1b: false,
-                                expect_unsigned_rejected: false,
-                            })),
+                        let mut delivery = DeliveredResponse::new(
+                            target_sp,
+                            idp_idx,
+                            m.xml,
+                            DeliveryOrigin::EquivMutated {
+                                assertion_id: built.assertion_id,
+                                attack: kind,
+                                effective_mode: m.effective_mode,
+                            },
+                            ResponseMode::Case2,
                         );
+                        delivery.signer_key_kind =
+                            Some(self.keys.get(self.idps[idp_idx].active_key_id).kind);
+                        self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
                     }
                 }
             }
@@ -2913,7 +2823,9 @@ impl SimWorld {
             Accepted {
                 sp_idx: usize,
                 request_id: String,
+                sp_entity_id: String,
                 acs_url: String,
+                acs_binding: String,
                 signed: bool,
                 redirect: bool,
                 self_signed: bool,
@@ -2921,187 +2833,167 @@ impl SimWorld {
                 has_acs_index_and_url: bool,
                 has_acs_index_and_binding: bool,
                 verified_cert: Option<Certificate>,
+                signing_cert_index: Option<usize>,
+                expected_cert_at_index: Option<Certificate>,
             },
-            Rejected(&'static str),
+            Rejected(ReqRejectKind),
         }
 
-        let outcome = match req.payload {
+        let (expected_dest, is_redirect, signed, from_html_form, parsed) = match &req.payload {
             RequestPayload::Post {
-                ref saml_request_b64,
-                ref html_form,
+                saml_request_b64,
+                from_html_form,
                 signed,
-            } => {
-                let expected_dest = self.idps[idp_idx].post_url.clone();
-                match UnverifiedAuthnRequest::from_post(saml_request_b64) {
-                    Err(_) => VerifiedReqOutcome::Rejected("parse_post"),
-                    Ok(unverified) => {
-                        let issuer_opt = unverified.unverified_issuer().map(str::to_owned);
-                        let matched_sp = issuer_opt
-                            .as_deref()
-                            .and_then(|iss| self.sps.iter().position(|s| s.entity_id == iss));
-                        match matched_sp {
-                            None => VerifiedReqOutcome::Rejected("unknown_sp"),
-                            Some(sp_idx) => {
-                                let view = self.idps[idp_idx].sp_views[&sp_idx].clone();
-                                if signed {
-                                    let ver_res = if req.use_self_signed_path {
-                                        unverified.verify_self_signed(&policy).and_then(|ss| {
-                                            let active = view.metadata.signing_certs_at(idp_now)?;
-                                            ss.trust_with(|cert| {
-                                                if active.iter().any(|c| c == cert) {
-                                                    Ok(())
-                                                } else {
-                                                    Err(samael::idp::Error::NoCertificate)
-                                                }
-                                            })
-                                        })
-                                    } else {
-                                        unverified.verify_with_sp_at(
-                                            &view.metadata,
-                                            &policy,
-                                            idp_now,
-                                        )
-                                    };
-                                    match ver_res.and_then(|v| {
-                                        v.validate_at(
-                                            &view.metadata,
-                                            &expected_dest,
-                                            timing,
-                                            idp_now,
-                                        )
-                                    }) {
-                                        Ok(val) => VerifiedReqOutcome::Accepted {
-                                            sp_idx,
-                                            request_id: val.request().id.clone(),
-                                            acs_url: val.acs_url().to_owned(),
-                                            signed: true,
-                                            redirect: false,
-                                            self_signed: req.use_self_signed_path,
-                                            html_form: html_form.is_some(),
-                                            has_acs_index_and_url: val
-                                                .request()
-                                                .assertion_consumer_service_index
-                                                .is_some()
-                                                && val
-                                                    .request()
-                                                    .assertion_consumer_service_url
-                                                    .is_some(),
-                                            has_acs_index_and_binding: val
-                                                .request()
-                                                .assertion_consumer_service_index
-                                                .is_some()
-                                                && val.request().protocol_binding.is_some(),
-                                            verified_cert: Some(val.signing_cert().clone()),
-                                        },
-                                        Err(_) => {
-                                            VerifiedReqOutcome::Rejected("verify_or_validate_post")
+            } => (
+                self.idps[idp_idx].post_url.clone(),
+                false,
+                *signed,
+                *from_html_form,
+                UnverifiedAuthnRequest::from_post(saml_request_b64),
+            ),
+            RequestPayload::Redirect {
+                url_or_query,
+                is_raw_query,
+                signed,
+            } => (
+                self.idps[idp_idx].redirect_url.clone(),
+                true,
+                *signed,
+                false,
+                if *is_raw_query {
+                    UnverifiedAuthnRequest::from_redirect_query(url_or_query)
+                } else {
+                    UnverifiedAuthnRequest::from_redirect_url(url_or_query)
+                },
+            ),
+        };
+
+        let outcome = match parsed {
+            Err(err) => VerifiedReqOutcome::Rejected(classify_idp_req_err(&err)),
+            Ok(unverified) => {
+                if unverified.is_redirect() != is_redirect {
+                    return Err(format!(
+                        "IdP {idp_idx} UnverifiedAuthnRequest::is_redirect()={} != expected {is_redirect}",
+                        unverified.is_redirect()
+                    ));
+                }
+                if !is_invalidating
+                    && unverified.unverified_raw_relay_state()
+                        != req.expected_raw_relay_state.as_deref()
+                {
+                    return Err(format!(
+                        "IdP {idp_idx} unverified_raw_relay_state()={:?} != expected {:?} (origin={:?})",
+                        unverified.unverified_raw_relay_state(),
+                        req.expected_raw_relay_state,
+                        req.origin
+                    ));
+                }
+                let issuer_opt = unverified.unverified_issuer().map(str::to_owned);
+                let matched_sp = issuer_opt
+                    .as_deref()
+                    .and_then(|iss| self.sps.iter().position(|s| s.entity_id == iss));
+                match matched_sp {
+                    None => VerifiedReqOutcome::Rejected(ReqRejectKind::UnknownSp),
+                    Some(sp_idx) => {
+                        let view = self.idps[idp_idx].sp_views[&sp_idx].clone();
+                        if signed {
+                            let self_signed = !is_redirect && req.use_self_signed_path;
+                            let ver_res = if self_signed {
+                                unverified.verify_self_signed(&policy).and_then(|ss| {
+                                    let active = view.metadata.signing_certs_at(idp_now)?;
+                                    ss.trust_with(|cert| {
+                                        if active.iter().any(|c| c == cert) {
+                                            Ok(())
+                                        } else {
+                                            Err(IdpError::NoCertificate)
                                         }
+                                    })
+                                })
+                            } else {
+                                unverified.verify_with_sp_at(&view.metadata, &policy, idp_now)
+                            };
+                            match ver_res {
+                                Err(err) => {
+                                    VerifiedReqOutcome::Rejected(classify_idp_req_err(&err))
+                                }
+                                Ok(verified) => {
+                                    if verified.is_redirect() != is_redirect {
+                                        return Err(format!(
+                                            "IdP {idp_idx} VerifiedAuthnRequest::is_redirect()={} != expected {is_redirect}",
+                                            verified.is_redirect()
+                                        ));
                                     }
-                                } else {
-                                    let r = unverified.unverified_request();
-                                    match validate_unsigned_authn_request(
-                                        r,
+                                    if !is_invalidating
+                                        && verified.raw_relay_state()
+                                            != req.expected_raw_relay_state.as_deref()
+                                    {
+                                        return Err(format!(
+                                            "IdP {idp_idx} verified raw_relay_state()={:?} != expected {:?} (origin={:?})",
+                                            verified.raw_relay_state(),
+                                            req.expected_raw_relay_state,
+                                            req.origin
+                                        ));
+                                    }
+                                    match verified.validate_at(
                                         &view.metadata,
                                         &expected_dest,
                                         timing,
                                         idp_now,
                                     ) {
-                                        Ok(acs_url) => VerifiedReqOutcome::Accepted {
-                                            sp_idx,
-                                            request_id: r.id.clone(),
-                                            acs_url,
-                                            signed: false,
-                                            redirect: false,
-                                            self_signed: false,
-                                            html_form: html_form.is_some(),
-                                            has_acs_index_and_url: r
-                                                .assertion_consumer_service_index
-                                                .is_some()
-                                                && r.assertion_consumer_service_url.is_some(),
-                                            has_acs_index_and_binding: r
-                                                .assertion_consumer_service_index
-                                                .is_some()
-                                                && r.protocol_binding.is_some(),
-                                            verified_cert: None,
-                                        },
-                                        Err(tag) => VerifiedReqOutcome::Rejected(tag),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            RequestPayload::Redirect {
-                ref url_or_query,
-                is_raw_query,
-                signed,
-            } => {
-                let expected_dest = self.idps[idp_idx].redirect_url.clone();
-                let sp_idx = req.sp_idx_hint;
-                let view = self.idps[idp_idx].sp_views[&sp_idx].clone();
-                if signed {
-                    match view.metadata.signing_certs_at(idp_now) {
-                        Err(_) => VerifiedReqOutcome::Rejected("redirect_certs_expired"),
-                        Ok(certs) => match UrlVerifier::from_certificates(&certs) {
-                            Err(_) => VerifiedReqOutcome::Rejected("redirect_verifier_init"),
-                            Ok(verifier) => {
-                                let verifier = verifier.with_policy(policy.clone());
-                                let vq_res = if is_raw_query {
-                                    verifier.verify_request_query(url_or_query)
-                                } else {
-                                    verifier.verify_request_url(url_or_query)
-                                };
-                                match vq_res {
-                                    Err(_) => VerifiedReqOutcome::Rejected("redirect_sig_invalid"),
-                                    Ok(vq) => {
-                                        let matched_cert =
-                                            certs.get(vq.matched_key_index()).cloned();
-                                        match decode_redirect_authn_request(vq.payload()) {
-                                            Err(tag) => VerifiedReqOutcome::Rejected(tag),
-                                            Ok(unverified) => {
-                                                let r = unverified.unverified_request();
-                                                match validate_unsigned_authn_request(
-                                                    r,
-                                                    &view.metadata,
-                                                    &expected_dest,
-                                                    timing,
-                                                    idp_now,
-                                                ) {
-                                                    Ok(acs_url) => VerifiedReqOutcome::Accepted {
-                                                        sp_idx,
-                                                        request_id: r.id.clone(),
-                                                        acs_url,
-                                                        signed: true,
-                                                        redirect: true,
-                                                        self_signed: false,
-                                                        html_form: false,
-                                                        has_acs_index_and_url: r
-                                                            .assertion_consumer_service_index
-                                                            .is_some()
-                                                            && r.assertion_consumer_service_url
-                                                                .is_some(),
-                                                        has_acs_index_and_binding: r
-                                                            .assertion_consumer_service_index
-                                                            .is_some()
-                                                            && r.protocol_binding.is_some(),
-                                                        verified_cert: matched_cert,
-                                                    },
-                                                    Err(tag) => VerifiedReqOutcome::Rejected(tag),
-                                                }
+                                        Err(err) => {
+                                            VerifiedReqOutcome::Rejected(classify_idp_req_err(&err))
+                                        }
+                                        Ok(val) => {
+                                            if val.is_redirect() != is_redirect {
+                                                return Err(format!(
+                                                    "IdP {idp_idx} ValidatedAuthnRequest::is_redirect()={} != expected {is_redirect}",
+                                                    val.is_redirect()
+                                                ));
+                                            }
+                                            if !is_invalidating
+                                                && val.raw_relay_state()
+                                                    != req.expected_raw_relay_state.as_deref()
+                                            {
+                                                return Err(format!(
+                                                    "IdP {idp_idx} validated raw_relay_state()={:?} != expected {:?} (origin={:?})",
+                                                    val.raw_relay_state(),
+                                                    req.expected_raw_relay_state,
+                                                    req.origin
+                                                ));
+                                            }
+                                            let r = val.request();
+                                            let signing_cert_index = val.signing_cert_index();
+                                            let expected_cert_at_index = signing_cert_index
+                                                .and_then(|i| {
+                                                    view.metadata.signing_cert(i).cloned()
+                                                });
+                                            VerifiedReqOutcome::Accepted {
+                                                sp_idx,
+                                                request_id: r.id.clone(),
+                                                sp_entity_id: val.sp_entity_id().to_owned(),
+                                                acs_url: val.acs_url().to_owned(),
+                                                acs_binding: val.acs_binding().to_owned(),
+                                                signed: true,
+                                                redirect: is_redirect,
+                                                self_signed,
+                                                html_form: from_html_form,
+                                                has_acs_index_and_url: r
+                                                    .assertion_consumer_service_index
+                                                    .is_some()
+                                                    && r.assertion_consumer_service_url.is_some(),
+                                                has_acs_index_and_binding: r
+                                                    .assertion_consumer_service_index
+                                                    .is_some()
+                                                    && r.protocol_binding.is_some(),
+                                                verified_cert: Some(val.signing_cert().clone()),
+                                                signing_cert_index,
+                                                expected_cert_at_index,
                                             }
                                         }
                                     }
                                 }
                             }
-                        },
-                    }
-                } else {
-                    match extract_unsigned_redirect_payload(url_or_query, is_raw_query)
-                        .and_then(decode_redirect_authn_request)
-                    {
-                        Err(tag) => VerifiedReqOutcome::Rejected(tag),
-                        Ok(unverified) => {
+                        } else {
                             let r = unverified.unverified_request();
                             match validate_unsigned_authn_request(
                                 r,
@@ -3110,14 +3002,16 @@ impl SimWorld {
                                 timing,
                                 idp_now,
                             ) {
-                                Ok(acs_url) => VerifiedReqOutcome::Accepted {
+                                Ok((acs_url, acs_binding)) => VerifiedReqOutcome::Accepted {
                                     sp_idx,
                                     request_id: r.id.clone(),
+                                    sp_entity_id: view.metadata.entity_id().to_owned(),
                                     acs_url,
+                                    acs_binding,
                                     signed: false,
-                                    redirect: true,
+                                    redirect: is_redirect,
                                     self_signed: false,
-                                    html_form: false,
+                                    html_form: from_html_form,
                                     has_acs_index_and_url: r
                                         .assertion_consumer_service_index
                                         .is_some()
@@ -3127,8 +3021,12 @@ impl SimWorld {
                                         .is_some()
                                         && r.protocol_binding.is_some(),
                                     verified_cert: None,
+                                    signing_cert_index: None,
+                                    expected_cert_at_index: None,
                                 },
-                                Err(tag) => VerifiedReqOutcome::Rejected(tag),
+                                Err(tag) => {
+                                    VerifiedReqOutcome::Rejected(ReqRejectKind::Unsigned(tag))
+                                }
                             }
                         }
                     }
@@ -3136,14 +3034,13 @@ impl SimWorld {
             }
         };
 
-        let _ = req.expected_relay_state;
-        let _ = req.expect_entropy_fault;
-
         match outcome {
             VerifiedReqOutcome::Accepted {
                 sp_idx,
                 request_id,
+                sp_entity_id,
                 acs_url,
+                acs_binding,
                 signed,
                 redirect,
                 self_signed,
@@ -3151,6 +3048,8 @@ impl SimWorld {
                 has_acs_index_and_url,
                 has_acs_index_and_binding,
                 verified_cert,
+                signing_cert_index,
+                expected_cert_at_index,
             } => {
                 let view = &self.idps[idp_idx].sp_views[&sp_idx];
                 let all_descs_expired = view.desc_valid_until.is_some_and(|v| v <= idp_now);
@@ -3161,7 +3060,10 @@ impl SimWorld {
                         is_invalidating_attack: is_invalidating,
                         debug_origin: &format!("{:?}", req.origin),
                         sp_idx,
+                        expected_sp_entity_id: view.metadata.entity_id(),
+                        sp_entity_id: &sp_entity_id,
                         resolved_acs_url: &acs_url,
+                        acs_binding: &acs_binding,
                         request_id: &request_id,
                         has_acs_index_and_url,
                         has_acs_index_and_binding,
@@ -3171,6 +3073,9 @@ impl SimWorld {
                         was_signed_and_verified: signed,
                         enforce_certificate_validity: self.idps[idp_idx].enforce_sp_cert_validity,
                         verified_signing_cert: verified_cert.as_ref(),
+                        signing_cert_index,
+                        expected_cert_at_index,
+                        self_signed,
                         ca_certs_dropped_from_sp_metadata: &view.ca_certs_dropped,
                     },
                     &mut self.probes,
@@ -3223,32 +3128,60 @@ impl SimWorld {
                     )?;
                 }
             }
-            VerifiedReqOutcome::Rejected(tag) => {
+            VerifiedReqOutcome::Rejected(kind) => {
                 self.transcript.update_tag("idp_err");
-                self.transcript.update_tag(tag);
+                self.transcript.update_tag(kind.tag());
+                if matches!(kind, ReqRejectKind::MetadataExpired) {
+                    self.probes.record(Probe::SometimesRejectedExpiredMetadata);
+                }
                 match req.origin {
                     RequestOriginTag::InvalidatingRedirect => {
-                        self.probes
-                            .record(Probe::SometimesRejectedRedirectUrlAttack);
+                        if matches!(
+                            kind,
+                            ReqRejectKind::Parse
+                                | ReqRejectKind::Redirect
+                                | ReqRejectKind::NoSignature
+                                | ReqRejectKind::Crypto
+                        ) {
+                            self.probes
+                                .record(Probe::SometimesRejectedRedirectUrlAttack);
+                        }
                     }
                     RequestOriginTag::InvalidatingQueryHash => {
-                        self.probes
-                            .record(Probe::SometimesRejectedRedirectQueryHash);
+                        if matches!(kind, ReqRejectKind::Redirect) {
+                            self.probes
+                                .record(Probe::SometimesRejectedRedirectQueryHash);
+                        }
                     }
                     RequestOriginTag::InvalidatingAuthn => {
-                        self.probes
-                            .record(Probe::SometimesRejectedAuthnRequestAttack);
+                        if matches!(
+                            kind,
+                            ReqRejectKind::Parse
+                                | ReqRejectKind::Crypto
+                                | ReqRejectKind::Validation
+                                | ReqRejectKind::UnknownSp
+                                | ReqRejectKind::Unsigned(_)
+                        ) {
+                            self.probes
+                                .record(Probe::SometimesRejectedAuthnRequestAttack);
+                        }
                     }
                     RequestOriginTag::InvalidatingWrongRoot => {
-                        self.probes
-                            .record(Probe::SometimesRejectedWrongRootLogoutRequest);
+                        if matches!(kind, ReqRejectKind::Parse | ReqRejectKind::Validation) {
+                            self.probes
+                                .record(Probe::SometimesRejectedWrongRootLogoutRequest);
+                        }
                     }
                     RequestOriginTag::InvalidatingDtd => {
-                        self.probes.record(Probe::SometimesRejectedDtd);
+                        if matches!(kind, ReqRejectKind::Dtd) {
+                            self.probes.record(Probe::SometimesRejectedDtd);
+                        }
                     }
                     RequestOriginTag::InvalidatingCaCert => {
-                        self.probes
-                            .record(Probe::SometimesRejectedCaCertWhenLeafPresent);
+                        if matches!(kind, ReqRejectKind::Crypto | ReqRejectKind::NoCert) {
+                            self.probes
+                                .record(Probe::SometimesRejectedCaCertWhenLeafPresent);
+                        }
                     }
                     RequestOriginTag::Honest
                         if self.cfg.require_all_honest_succeed || self.healed_phase =>
@@ -3256,7 +3189,7 @@ impl SimWorld {
                         if self.healed_phase {
                             self.probes.record(Probe::NeverHealedLivenessFailed);
                         }
-                        return Err(format!("honest request rejected: {tag}"));
+                        return Err(format!("honest request rejected: {kind:?}"));
                     }
                     _ => {}
                 }
@@ -3378,6 +3311,7 @@ impl SimWorld {
                     &SpAcceptContext {
                         sp_idx,
                         idp_idx,
+                        expected_idp_entity_id: &self.idps[idp_idx].entity_id,
                         sp_now,
                         origin: &resp.origin,
                         require_assertions_signed: self.sps[sp_idx].require_assertions_signed,
@@ -3525,34 +3459,51 @@ impl SimWorld {
                     .record(Probe::SometimesRejectedTighterEntitiesDescriptor);
             }
         }
-        if matches!(
-            err,
-            SpError::Crypto(samael::crypto::CryptoError::RandomGenerationFailed(_))
-        ) {
+        let is_entropy_err = matches!(err, SpError::Crypto(CryptoError::RandomGenerationFailed(_)));
+        if is_entropy_err {
             self.probes.record(Probe::SometimesRejectedEntropyFault);
         }
-        if matches!(err, SpError::AssertionNotSigned)
-            || (resp.expect_unsigned_rejected && matches!(err, SpError::AssertionNotSigned))
-        {
+        if matches!(err, SpError::AssertionNotSigned) {
             self.probes
                 .record(Probe::SometimesRejectedUnsignedWhenRequired);
         }
-        if resp.signed_with_ca_cert {
+        if resp.signed_with_ca_cert
+            && matches!(
+                err,
+                SpError::SignatureValidation(_) | SpError::MissingIdpSigningCertificates
+            )
+        {
             self.probes
                 .record(Probe::SometimesRejectedCaCertWhenLeafPresent);
         }
-        if resp.signed_with_expired_cert {
+        if resp.signed_with_expired_cert
+            && matches!(
+                err,
+                SpError::SignatureValidation(_) | SpError::MissingIdpSigningCertificates
+            )
+        {
             self.probes
                 .record(Probe::SometimesRejectedExpiredCertEnforced);
         }
-        if resp.expect_non_xmldsig_case1b {
+        if resp.expect_non_xmldsig_case1b && matches!(err, SpError::AssertionNotSigned) {
             self.probes
                 .record(Probe::SometimesRejectedNonXmldsigSigInCase1b);
         }
 
         match &resp.origin {
             DeliveryOrigin::Honest { assertion_id } | DeliveryOrigin::Replay { assertion_id } => {
-                if self.oracle.was_accepted(resp.sp_idx, assertion_id) {
+                if self.oracle.was_accepted(resp.sp_idx, assertion_id)
+                    && matches!(
+                        err,
+                        SpError::ResponseInResponseToInvalid { .. }
+                            | SpError::AssertionInResponseToInvalid { .. }
+                            | SpError::ResponseExpired { .. }
+                            | SpError::AssertionExpired { .. }
+                            | SpError::AssertionSubjectConfirmationExpired { .. }
+                            | SpError::AssertionConditionExpired { .. }
+                            | SpError::DecryptionFailed
+                    )
+                {
                     self.probes.record(Probe::SometimesRejectedReplay);
                     if self.sps[resp.sp_idx].last_jump_was_backward {
                         self.probes
@@ -3561,30 +3512,96 @@ impl SimWorld {
                 }
             }
             DeliveryOrigin::CrossSp { .. } => {
-                self.probes.record(Probe::SometimesRejectedCrossSp);
+                if matches!(
+                    err,
+                    SpError::DestinationValidationError { .. }
+                        | SpError::AssertionRecipientMismatch { .. }
+                        | SpError::AssertionConditionAudienceRestrictionFailed { .. }
+                        | SpError::ResponseInResponseToInvalid { .. }
+                        | SpError::AssertionInResponseToInvalid { .. }
+                        | SpError::ResponseIssuerMismatch { .. }
+                        | SpError::AssertionIssuerMismatch { .. }
+                        | SpError::SignatureValidation(_)
+                        | SpError::DecryptionFailed
+                ) {
+                    self.probes.record(Probe::SometimesRejectedCrossSp);
+                }
             }
             DeliveryOrigin::CrossIdp { .. } => {
-                self.probes.record(Probe::SometimesRejectedCrossIdp);
+                if matches!(
+                    err,
+                    SpError::SignatureValidation(_)
+                        | SpError::ResponseIssuerMismatch { .. }
+                        | SpError::AssertionIssuerMismatch { .. }
+                        | SpError::MissingIdpSigningCertificates
+                        | SpError::DecryptionFailed
+                ) {
+                    self.probes.record(Probe::SometimesRejectedCrossIdp);
+                }
             }
             DeliveryOrigin::Invalidating { attack } => match attack {
                 ResponseAttackKind::XswWrapInForgedOuter
                 | ResponseAttackKind::XswInjectSecondUnsignedAssertion
                 | ResponseAttackKind::Case2AddSiblingEncryptedAssertion => {
-                    self.probes.record(Probe::SometimesRejectedXsw);
+                    if !is_entropy_err
+                        && matches!(
+                            err,
+                            SpError::SignatureValidation(_)
+                                | SpError::ParseSamlResponse(_)
+                                | SpError::ParseSamlAssertion(_)
+                                | SpError::ResponseContainsMultipleAssertions
+                                | SpError::ResponseMissingAssertion
+                                | SpError::ResponseMissingStatus
+                                | SpError::ResponseIssuerMismatch { .. }
+                                | SpError::DestinationValidationError { .. }
+                                | SpError::DecryptionFailed
+                                | SpError::Crypto(_)
+                        )
+                    {
+                        self.probes.record(Probe::SometimesRejectedXsw);
+                    }
                 }
                 ResponseAttackKind::XswStaticAncestor
                 | ResponseAttackKind::XswStaticObject
                 | ResponseAttackKind::XswStaticXpath
                 | ResponseAttackKind::XswStaticXpointer => {
-                    self.probes
-                        .record(Probe::SometimesRejectedStaticAttackVector);
+                    if !is_entropy_err
+                        && matches!(
+                            err,
+                            SpError::SignatureValidation(_)
+                                | SpError::ParseSamlResponse(_)
+                                | SpError::ParseSamlAssertion(_)
+                                | SpError::DecryptionFailed
+                                | SpError::ResponseIssuerMismatch { .. }
+                                | SpError::AssertionIssuerMismatch { .. }
+                                | SpError::DestinationValidationError { .. }
+                                | SpError::ResponseExpired { .. }
+                                | SpError::AssertionExpired { .. }
+                                | SpError::Crypto(_)
+                        )
+                    {
+                        self.probes
+                            .record(Probe::SometimesRejectedStaticAttackVector);
+                    }
                 }
                 ResponseAttackKind::StripOuterSignature
                 | ResponseAttackKind::StripInnerSignature
                 | ResponseAttackKind::FlipSignatureValueByte
                 | ResponseAttackKind::TextChangingCommentInNameId => {
-                    self.probes
-                        .record(Probe::SometimesRejectedTamperedSignature);
+                    if !is_entropy_err
+                        && matches!(
+                            err,
+                            SpError::SignatureValidation(_)
+                                | SpError::AssertionNotSigned
+                                | SpError::DecryptionFailed
+                                | SpError::ParseSamlResponse(_)
+                                | SpError::ParseSamlAssertion(_)
+                                | SpError::Crypto(_)
+                        )
+                    {
+                        self.probes
+                            .record(Probe::SometimesRejectedTamperedSignature);
+                    }
                 }
                 ResponseAttackKind::SwapInResponseTo
                 | ResponseAttackKind::SwapRecipient
@@ -3595,15 +3612,38 @@ impl SimWorld {
                 | ResponseAttackKind::NonSuccessStatusCode
                 | ResponseAttackKind::RemoveAuthnInstant
                 | ResponseAttackKind::AddNotBeforeOnBearer => {
-                    self.probes.record(Probe::SometimesRejectedFieldSwap);
+                    if matches!(
+                        err,
+                        SpError::SignatureValidation(_)
+                            | SpError::DecryptionFailed
+                            | SpError::ResponseInResponseToInvalid { .. }
+                            | SpError::AssertionInResponseToInvalid { .. }
+                            | SpError::AssertionRecipientMismatch { .. }
+                            | SpError::DestinationValidationError { .. }
+                            | SpError::AssertionConditionAudienceRestrictionFailed { .. }
+                            | SpError::ResponseIssuerMismatch { .. }
+                            | SpError::AssertionIssuerMismatch { .. }
+                            | SpError::InvalidIssuerFormat { .. }
+                            | SpError::ResponseBadStatusCode { .. }
+                            | SpError::AssertionMissingAuthnInstant
+                            | SpError::AssertionInvalidValidityWindow
+                            | SpError::ParseSamlResponse(_)
+                            | SpError::ParseSamlAssertion(_)
+                    ) {
+                        self.probes.record(Probe::SometimesRejectedFieldSwap);
+                    }
                 }
                 #[cfg(feature = "rsa-1-5")]
                 ResponseAttackKind::XmlEncRsa15InCase3 => {
-                    self.probes.record(Probe::SometimesRejectedRsa15InCase3);
+                    if matches!(err, SpError::DecryptionFailed) {
+                        self.probes.record(Probe::SometimesRejectedRsa15InCase3);
+                    }
                 }
                 ResponseAttackKind::XmlEncAesCbcDisallowedCase3 => {
-                    self.probes
-                        .record(Probe::SometimesRejectedCbcInCase3Disallowed);
+                    if matches!(err, SpError::DecryptionFailed) {
+                        self.probes
+                            .record(Probe::SometimesRejectedCbcInCase3Disallowed);
+                    }
                 }
                 ResponseAttackKind::XmlEncFlipCiphertextByte
                 | ResponseAttackKind::XmlEncFlipIvByte
@@ -3612,15 +3652,49 @@ impl SimWorld {
                 | ResponseAttackKind::XmlEncWrongKey
                 | ResponseAttackKind::XmlEncOaepParamsNonEmpty
                 | ResponseAttackKind::XmlEncTooManyEncryptedKeys => {
-                    self.probes.record(Probe::SometimesRejectedXmlEncTamper);
+                    if !is_entropy_err
+                        && matches!(
+                            err,
+                            SpError::DecryptionFailed
+                                | SpError::SignatureValidation(_)
+                                | SpError::EncryptedAssertionKeyMethodUnsupported { .. }
+                                | SpError::EncryptedAssertionValueMethodUnsupported { .. }
+                                | SpError::ParseSamlAssertion(_)
+                                | SpError::ParseSamlResponse(_)
+                                | SpError::Crypto(_)
+                        )
+                    {
+                        self.probes.record(Probe::SometimesRejectedXmlEncTamper);
+                    }
                 }
                 #[cfg(feature = "rsa-1-5")]
                 ResponseAttackKind::XmlEncRsa15DisallowedCase1b
                 | ResponseAttackKind::XmlEncOaepParamsEmptyOnRsa15 => {
-                    self.probes.record(Probe::SometimesRejectedXmlEncTamper);
+                    if !is_entropy_err
+                        && matches!(
+                            err,
+                            SpError::DecryptionFailed
+                                | SpError::SignatureValidation(_)
+                                | SpError::EncryptedAssertionKeyMethodUnsupported { .. }
+                                | SpError::EncryptedAssertionValueMethodUnsupported { .. }
+                                | SpError::ParseSamlAssertion(_)
+                                | SpError::ParseSamlResponse(_)
+                                | SpError::Crypto(_)
+                        )
+                    {
+                        self.probes.record(Probe::SometimesRejectedXmlEncTamper);
+                    }
                 }
                 ResponseAttackKind::DtdInjection => {
-                    self.probes.record(Probe::SometimesRejectedDtd);
+                    if matches!(
+                        err,
+                        SpError::ParseSamlResponse(ParseError::DtdNotAllowed)
+                            | SpError::ParseSamlAssertion(ParseError::DtdNotAllowed)
+                            | SpError::SignatureValidation(CryptoError::DtdNotAllowed)
+                            | SpError::Crypto(CryptoError::DtdNotAllowed)
+                    ) {
+                        self.probes.record(Probe::SometimesRejectedDtd);
+                    }
                 }
                 _ => {}
             },
@@ -3652,6 +3726,7 @@ impl SimWorld {
         for idp in &mut self.idps {
             idp.clock.zero();
             idp.entropy.heal();
+            idp.allow_rsa1024 = true;
             idp.published_key_ids = vec![idp.active_key_id];
         }
         for sp in &mut self.sps {
@@ -3661,8 +3736,9 @@ impl SimWorld {
             sp.published_signing_key_ids = vec![sp.signing_key_id];
             // Retire fallback decryption keys to the active primary for steady-state healed checks.
             sp.decryption_key_ids.truncate(1);
-            // Temporarily relax require_assertions_signed so Case 1a and 1b liveness can succeed.
+            // Temporarily relax require_assertions_signed and allow_rsa1024 so steady-state liveness succeeds.
             sp.require_assertions_signed = false;
+            sp.allow_rsa1024 = true;
             sp.accept_idp_initiated = true;
         }
         for j in 0..self.sps.len() {
@@ -3721,9 +3797,17 @@ impl SimWorld {
                             req.redirect("healed")
                         }
                         .map_err(|e| format!("healed redirect failed: {e:?}"))?;
+                        let (url_or_query, is_raw_query) = if self.workload_rng.chance_bps(2_500)
+                            && let Some((_, query_and_frag)) = url.split_once('?')
+                        {
+                            let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
+                            (query.to_owned(), true)
+                        } else {
+                            (url, false)
+                        };
                         RequestPayload::Redirect {
-                            url_or_query: url,
-                            is_raw_query: false,
+                            url_or_query,
+                            is_raw_query,
                             signed,
                         }
                     } else {
@@ -3740,7 +3824,7 @@ impl SimWorld {
                         .map_err(|e| format!("healed post_payload failed: {e:?}"))?;
                         RequestPayload::Post {
                             saml_request_b64: pb.saml_request,
-                            html_form: None,
+                            from_html_form: false,
                             signed,
                         }
                     };
@@ -3755,13 +3839,12 @@ impl SimWorld {
                         },
                     );
                     self.handle_deliver_request(DeliveredRequest {
-                        sp_idx_hint: j,
                         idp_idx: i,
                         payload,
                         origin: RequestOriginTag::Honest,
                         use_self_signed_path: false,
-                        expected_relay_state: Some("healed".to_owned()),
-                        expect_entropy_fault: false,
+                        expected_raw_relay_state: redirect
+                            .then(|| rfc3986_percent_encode("healed")),
                     })?;
                 }
 
@@ -3840,56 +3923,50 @@ fn build_sp_config(
         .expect("valid SpConfig")
 }
 
-fn decode_redirect_authn_request(
-    raw_percent_encoded: &str,
-) -> Result<UnverifiedAuthnRequest<'static>, &'static str> {
-    let b64 = percent_decode_form_strict(raw_percent_encoded).map_err(|_| "redirect_pct")?;
-    let compressed =
-        decode_base64_xml_bounded(&b64, DEFAULT_MAX_XML_BYTES).map_err(|_| "redirect_b64")?;
-    let mut inflated = Vec::new();
-    DeflateDecoder::new(&compressed[..])
-        .take(DEFAULT_MAX_XML_BYTES as u64 + 1)
-        .read_to_end(&mut inflated)
-        .map_err(|_| "redirect_inflate")?;
-    if inflated.len() > DEFAULT_MAX_XML_BYTES {
-        return Err("redirect_too_large");
-    }
-    let xml = String::from_utf8(inflated).map_err(|_| "redirect_utf8")?;
-    UnverifiedAuthnRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES)
-        .map(UnverifiedAuthnRequest::into_owned)
-        .map_err(|_| "redirect_parse_xml")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReqRejectKind {
+    Parse,
+    Dtd,
+    Redirect,
+    NoSignature,
+    NoCert,
+    Crypto,
+    MetadataExpired,
+    Validation,
+    UnknownSp,
+    Unsigned(&'static str),
 }
 
-fn extract_unsigned_redirect_payload(
-    url_or_query: &str,
-    is_raw_query: bool,
-) -> Result<&str, &'static str> {
-    let query = if is_raw_query {
-        if url_or_query.contains('#') || url_or_query.starts_with('?') {
-            return Err("unsigned_redirect_bad_query");
-        }
-        url_or_query
-    } else {
-        let (_, rest) = url_or_query
-            .split_once('?')
-            .ok_or("unsigned_redirect_no_q")?;
-        rest.split('#').next().unwrap_or(rest)
-    };
-    if query.contains(';') {
-        return Err("unsigned_redirect_semicolon");
-    }
-    let mut found: Option<&str> = None;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "SAMLRequest"
-        {
-            if found.is_some() {
-                return Err("unsigned_redirect_dup");
-            }
-            found = Some(v);
+impl ReqRejectKind {
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Parse => "parse",
+            Self::Dtd => "dtd",
+            Self::Redirect => "redirect",
+            Self::NoSignature => "no_signature",
+            Self::NoCert => "no_cert",
+            Self::Crypto => "crypto",
+            Self::MetadataExpired => "metadata_expired",
+            Self::Validation => "validation",
+            Self::UnknownSp => "unknown_sp",
+            Self::Unsigned(tag) => tag,
         }
     }
-    found.ok_or("unsigned_redirect_missing")
+}
+
+fn classify_idp_req_err(err: &IdpError) -> ReqRejectKind {
+    match err {
+        IdpError::ParseAuthnRequest(ParseError::DtdNotAllowed)
+        | IdpError::ParseMetadata(ParseError::DtdNotAllowed)
+        | IdpError::Crypto(CryptoError::DtdNotAllowed) => ReqRejectKind::Dtd,
+        IdpError::ParseAuthnRequest(_) | IdpError::ParseMetadata(_) => ReqRejectKind::Parse,
+        IdpError::RedirectVerification(_) => ReqRejectKind::Redirect,
+        IdpError::NoSignature => ReqRejectKind::NoSignature,
+        IdpError::NoCertificate | IdpError::TooManyCertificates { .. } => ReqRejectKind::NoCert,
+        IdpError::Crypto(_) | IdpError::InvalidCertificateEncoding => ReqRejectKind::Crypto,
+        IdpError::MetadataExpired { .. } => ReqRejectKind::MetadataExpired,
+        _ => ReqRejectKind::Validation,
+    }
 }
 
 fn validate_unsigned_authn_request(
@@ -3898,7 +3975,7 @@ fn validate_unsigned_authn_request(
     expected_dest: &str,
     timing: TimingPolicy,
     now: Timestamp,
-) -> Result<String, &'static str> {
+) -> Result<(String, String), &'static str> {
     if req.version.trim() != "2.0" {
         return Err("req_version");
     }
@@ -3925,7 +4002,7 @@ fn validate_unsigned_authn_request(
     let acs = sp_meta
         .acs_for_request_at(req, now)
         .map_err(|_| "req_acs_invalid")?;
-    Ok(acs.location.clone())
+    Ok((acs.location.clone(), acs.binding.clone()))
 }
 
 fn sp_error_tag(err: &SpError) -> &'static str {

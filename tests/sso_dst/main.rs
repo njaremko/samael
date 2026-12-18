@@ -16,6 +16,7 @@ use samael::crypto::{
     sign_xml_with_rng,
 };
 use samael::idp::{AuthnResponseParams, Error as IdpError, IdentityProvider, ResponseAttribute};
+use samael::metadata::HTTP_POST_BINDING;
 use samael::ns::{TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N, XML_DSIG_NS};
 use samael::schema::Assertion;
 use samael::service_provider::{
@@ -31,7 +32,9 @@ use crate::fixtures::{
     EncOpts, KeyBank, KeyWrapSpec, ResponseBuildOpts, ResponseMode, build_idp_entity_descriptor,
     build_response_at_with_rng, encrypt_content_with_rng, wrap_in_entities_descriptor,
 };
-use crate::oracle::{DeliveryOrigin, IdpAcceptContext, IssuedAssertion, Oracle, SpAcceptContext};
+use crate::oracle::{
+    DeliveryOrigin, IdpAcceptContext, IssuedAssertion, IssuedRequest, Oracle, SpAcceptContext,
+};
 use crate::sim::{
     EPOCH_MS, FaultSchedule, FaultyEntropy, Probe, Probes, SimRng, StreamTag, ts_from_ms,
 };
@@ -58,7 +61,9 @@ fn parse_u64_env(name: &str) -> Option<u64> {
 }
 
 fn parse_usize_env(name: &str, default: usize) -> usize {
-    parse_u64_env(name).map_or(default, |v| v as usize)
+    parse_u64_env(name).map_or(default, |v| {
+        usize::try_from(v).unwrap_or_else(|e| panic!("{name}={v} exceeds usize: {e}"))
+    })
 }
 
 fn run_seed_capture(cfg: RunConfig) -> Result<SeedReport, String> {
@@ -215,8 +220,8 @@ fn sso_dst_campaign() {
 
 #[test]
 fn sso_dst_determinism() {
-    // Pick 4 seeds spanning mixed RSA+EC+XML-Enc+faults+attacker profiles.
-    for seed in [0u64, 1, 2, 4] {
+    // Pick 6 seeds spanning all 6 fault profiles (including RSA+EC+XML-Enc+faults+attacker).
+    for seed in [0u64, 1, 2, 3, 4, 5] {
         let cfg = RunConfig {
             seed,
             steps: 48,
@@ -1023,6 +1028,7 @@ fn sso_dst_oracle_mutation_check() {
         let mut ctx = SpAcceptContext {
             sp_idx: 0,
             idp_idx: 0,
+            expected_idp_entity_id: "https://idp-0.example",
             sp_now: now,
             origin: &origin,
             require_assertions_signed: false,
@@ -1210,6 +1216,7 @@ fn sso_dst_oracle_mutation_check() {
         &SpAcceptContext {
             sp_idx: 0,
             idp_idx: 0,
+            expected_idp_entity_id: "https://idp-0.example",
             sp_now: now,
             origin: &origin_ca,
             require_assertions_signed: false,
@@ -1225,32 +1232,199 @@ fn sso_dst_oracle_mutation_check() {
     );
     assert!(res.is_err() && p_ca.count(Probe::NeverAcceptedCaCertWhenLeafPresent) == 1);
 
-    // 14. IdP accepted invalid ACS URL or conflicting ACSIndex + ACSURL.
+    // 14. IdP oracle mutation checks covering every IdP `Never*` probe.
+    let mut idp_oracle = Oracle::new();
+    idp_oracle.record_request(
+        "_req1".to_owned(),
+        IssuedRequest {
+            sp_idx: 0,
+            idp_idx: 0,
+            signed: true,
+            acs_url: "https://sp-0.example/acs".to_owned(),
+            signing_cert: Some(ec.cert.clone()),
+        },
+    );
     let mut registered = BTreeSet::new();
     let _ = registered.insert("https://sp-0.example/acs".to_owned());
+    let make_idp_ctx = || IdpAcceptContext {
+        idp_idx: 0,
+        idp_now: now,
+        is_invalidating_attack: false,
+        debug_origin: "Honest",
+        sp_idx: 0,
+        expected_sp_entity_id: "https://sp-0.example",
+        sp_entity_id: "https://sp-0.example",
+        resolved_acs_url: "https://sp-0.example/acs",
+        acs_binding: HTTP_POST_BINDING,
+        request_id: "_req1",
+        has_acs_index_and_url: false,
+        has_acs_index_and_binding: false,
+        sp_metadata_valid_until: None,
+        sp_metadata_all_descs_expired: false,
+        registered_acs_urls: &registered,
+        was_signed_and_verified: true,
+        enforce_certificate_validity: false,
+        verified_signing_cert: Some(&ec.cert),
+        signing_cert_index: Some(0),
+        expected_cert_at_index: Some(ec.cert.clone()),
+        self_signed: false,
+        ca_certs_dropped_from_sp_metadata: &[],
+    };
+
+    // Baseline signed IdP accept passes.
     let mut p_idp = Probes::default();
-    let res = oracle.check_idp_accept(
-        &IdpAcceptContext {
-            idp_idx: 0,
-            idp_now: now,
-            is_invalidating_attack: false,
-            debug_origin: "Honest",
-            sp_idx: 0,
-            resolved_acs_url: "https://sp-0.example/acs#frag",
-            request_id: "_req1",
-            has_acs_index_and_url: false,
-            has_acs_index_and_binding: false,
-            sp_metadata_valid_until: None,
-            sp_metadata_all_descs_expired: false,
-            registered_acs_urls: &registered,
-            was_signed_and_verified: false,
-            enforce_certificate_validity: false,
-            verified_signing_cert: None,
-            ca_certs_dropped_from_sp_metadata: &[],
-        },
-        &mut p_idp,
+    let res = idp_oracle.check_idp_accept(&make_idp_ctx(), &mut p_idp);
+    assert!(res.is_ok(), "baseline IdP oracle accept failed: {res:?}");
+    assert!(p_idp.never_violations().is_empty());
+
+    // Baseline self-signed IdP accept (signing_cert_index == None) passes.
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.self_signed = true;
+    ctx.signing_cert_index = None;
+    ctx.expected_cert_at_index = None;
+    assert!(idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_ok());
+    assert!(p_idp.never_violations().is_empty());
+
+    // Invalid ACS URL (fragment), conflicting ACSIndex+ACSURL, and non-HTTP-POST binding.
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.resolved_acs_url = "https://sp-0.example/acs#frag";
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedInvalidAcs) == 1
     );
-    assert!(res.is_err() && p_idp.count(Probe::NeverIdpAcceptedInvalidAcs) == 1);
+
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.has_acs_index_and_url = true;
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedInvalidAcs) == 1
+    );
+
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.acs_binding = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Artifact";
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedInvalidAcs) == 1
+    );
+
+    // Invalidating request accepted.
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.is_invalidating_attack = true;
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedInvalidatingRequest) == 1
+    );
+
+    // Expired SP metadata accepted.
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.sp_metadata_valid_until = Some(now);
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverAcceptedExpiredMetadata) == 1
+    );
+
+    // Unknown request ID, mismatched sp_entity_id, missing verified cert, and wrong cert.
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.request_id = "_unknown";
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedUnknownOrWrongSp) == 1
+    );
+
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.sp_entity_id = "https://sp-1.example";
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedUnknownOrWrongSp) == 1
+    );
+
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.verified_signing_cert = None;
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedUnknownOrWrongSp) == 1
+    );
+
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.verified_signing_cert = Some(&other_ec.cert);
+    ctx.expected_cert_at_index = Some(other_ec.cert.clone());
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedUnknownOrWrongSp) == 1
+    );
+
+    // Wrong signing_cert_index (missing index, mismatched cert, or Some on self-signed).
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.signing_cert_index = None;
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverWrongSigningCertIndex) == 1
+    );
+
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.expected_cert_at_index = Some(other_ec.cert.clone());
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverWrongSigningCertIndex) == 1
+    );
+
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.self_signed = true;
+    ctx.signing_cert_index = Some(0);
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverWrongSigningCertIndex) == 1
+    );
+
+    // Expired SP cert accepted when validity is enforced.
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.enforce_certificate_validity = true;
+    ctx.idp_now = ec
+        .cert
+        .not_after()
+        .checked_add(SignedDuration::from_secs(10))
+        .expect("+10s");
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverIdpAcceptedInvalidCertWhenEnforced) == 1
+    );
+
+    // Dropped CA cert accepted for SP request.
+    let mut p_idp = Probes::default();
+    let mut ctx = make_idp_ctx();
+    ctx.ca_certs_dropped_from_sp_metadata = &dropped;
+    assert!(
+        idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
+            && p_idp.count(Probe::NeverAcceptedCaCertWhenLeafPresent) == 1
+    );
+
+    // 15. SP accepted assertion whose issuer entity ID disagrees with bound IdP.
+    let (res, p) = run_accept(
+        base_issued(),
+        false,
+        DeliveryOrigin::Honest {
+            assertion_id: built.assertion_id.clone(),
+        },
+        Some(&ec.cert),
+        &|c| {
+            c.expected_idp_entity_id = "https://idp-other.example";
+        },
+    );
+    assert!(res.is_err() && p.count(Probe::NeverAcceptedWrongIdp) == 1);
 }
 
 #[ignore = "long 1000-seed DST campaign"]

@@ -10,7 +10,7 @@ use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use base64::{Engine as _, engine::general_purpose};
 use cbc::cipher::block_padding::NoPadding;
 use cbc::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
-use flate2::read::DeflateDecoder;
+use flate2::bufread::DeflateDecoder;
 use getrandom::SysRng;
 use rsa::pkcs8::DecodePublicKey as _;
 use rsa::traits::RandomizedEncryptor as _;
@@ -18,8 +18,9 @@ use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
 use samael::crypto::{
-    AlgorithmUri, ContentEncryptionAlgorithm, MgfAlgorithm, XMLENC_ELEMENT_TYPE, XMLENC_RSA_1_5,
-    XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P, sign_url_with,
+    AlgorithmUri, ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, MgfAlgorithm,
+    XMLENC_ELEMENT_TYPE, XMLENC_RSA_1_5, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
+    percent_decode_form_strict, sign_url_with,
 };
 use samael::prelude::*;
 use samael::schema::{
@@ -129,24 +130,6 @@ fn load_sp_rsa() -> PrivateKey {
 fn rsa_pub_from_private(key: &PrivateKey) -> rsa::PublicKey {
     let spki = key.public_key().to_spki_der().unwrap();
     rsa::PublicKey::from_public_key_der(&spki).unwrap()
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = (bytes[i + 1] as char).to_digit(16).unwrap() as u8;
-            let lo = (bytes[i + 2] as char).to_digit(16).unwrap() as u8;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap()
 }
 
 fn extract_hidden_input<'a>(html: &'a str, name: &str) -> Option<&'a str> {
@@ -490,9 +473,12 @@ fn redirect_and_signed_redirect_bindings() -> Result<(), Box<dyn std::error::Err
         .find_map(|pair| pair.strip_prefix("SAMLRequest="))
         .expect("missing SAMLRequest query parameter");
     assert!(query.contains("RelayState=state%2Fwith%20spaces"));
-    let compressed = general_purpose::STANDARD.decode(percent_decode(raw_saml_req))?;
+    let compressed = general_purpose::STANDARD.decode(percent_decode_form_strict(raw_saml_req)?)?;
     let mut inflated = String::new();
-    DeflateDecoder::new(&compressed[..]).read_to_string(&mut inflated)?;
+    DeflateDecoder::new(&compressed[..])
+        .take(DEFAULT_MAX_XML_BYTES as u64 + 1)
+        .read_to_string(&mut inflated)?;
+    assert!(inflated.len() <= DEFAULT_MAX_XML_BYTES);
     let parsed_redirect: AuthnRequest = inflated.parse()?;
     assert!(parsed_redirect.signature.is_none());
     assert_eq!(parsed_redirect.id, req.id);
@@ -722,7 +708,6 @@ fn decrypt_rsa_oaep_mgf1p_and_oaep_1_1_variants() {
     ));
 }
 
-#[cfg(feature = "sha1")]
 #[test]
 fn decrypt_rsa_oaep_mgf1p_rejects_explicit_mgf1sha1() {
     let (key, _, _) = load_idp_rsa();

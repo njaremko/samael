@@ -1,13 +1,24 @@
 //! Adversarial mutation operators for SAML 2.0 `Response`s, HTTP-Redirect URLs/queries,
 //! and `AuthnRequest`s.
 
+use std::io::{Read as _, Write as _};
+use std::sync::OnceLock;
+
 use base64::{Engine as _, engine::general_purpose};
+use flate2::Compression;
+use flate2::bufread::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use samael::crypto::{
-    ContentEncryptionAlgorithm, SignatureAlgorithm, SignaturePolicy, SigningCredentials,
+    ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, SignatureAlgorithm, SignaturePolicy,
+    SigningCredentials, XMLENC_ELEMENT_TYPE, percent_decode_form_strict, rfc3986_percent_encode,
     sign_xml_with_rng,
 };
 use samael::ns::SAML_STATUS_SUCCESS;
-use samael::schema::{AuthnRequest, Response};
+use samael::schema::{
+    AuthnRequest, CipherData, CipherValue, EncryptedAssertion, EncryptedData, EncryptedKeyInfo,
+    EncryptionMethod, Response,
+};
+use samael::signature::{DigestValue, Signature};
 use samael::traits::ToXml as _;
 
 use crate::fixtures::{
@@ -100,6 +111,8 @@ pub enum ResponseAttackKind {
     DtdInjection,
     /// Sign a forged response with a CA cert (`cert.pem` / `private.der`) mixed with a leaf cert.
     SignWithCaCert,
+    /// Sign a response with an expired or not-yet-valid certificate.
+    SignWithInvalidValidityCert,
     /// Text-changing comment injection (`admin<!--x-->@example.com`).
     TextChangingCommentInNameId,
     /// Equivalence-preserving comment injection in `NameID` (`alice<!--x-->@example.com`).
@@ -324,6 +337,12 @@ pub fn mutate_response(
             )
         }
         ResponseAttackKind::XswInjectSecondUnsignedAssertion => {
+            // In Case 2 (unsigned outer Response), `ServiceProvider` intentionally extracts
+            // strictly the verified signed Assertion and ignores unsigned decoy siblings
+            // (see `src/service_provider/tests.rs`). On Case 1a/1b/3 this attack must be rejected.
+            if base.mode == ResponseMode::Case2 {
+                return None;
+            }
             let forged = r#"<saml2:Assertion xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="_evil_assertion" Version="2.0" IssueInstant="2026-06-01T12:00:00Z"><saml2:Issuer>https://evil.example</saml2:Issuer><saml2:Subject><saml2:NameID>admin@example.com</saml2:NameID></saml2:Subject></saml2:Assertion>"#;
             let idx = xml.rfind("</saml2p:Response>")?;
             format!("{}{forged}{}", &xml[..idx], &xml[idx..])
@@ -718,24 +737,30 @@ pub fn mutate_response(
                     rng,
                 ));
             }
-            let mut ea = build_encrypted_assertion_with_rng(
-                sp_pub,
-                &[],
-                false,
-                KeyWrapSpec::OaepMgf1pDefaultSha1,
-                alg,
-                base.inner_assertion_xml.as_bytes(),
-                rng,
-            );
-            ea.data.as_mut()?.key_info.as_mut()?.encrypted_key = keys;
             let ct = encrypt_content_with_rng(alg, &cek, base.inner_assertion_xml.as_bytes(), rng);
-            ea.data
-                .as_mut()?
-                .cipher_data
-                .as_mut()?
-                .cipher_value
-                .as_mut()?
-                .value = general_purpose::STANDARD.encode(ct);
+            let ea = EncryptedAssertion {
+                data: Some(EncryptedData {
+                    id: None,
+                    ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
+                    encryption_method: Some(EncryptionMethod {
+                        algorithm: Some(alg.uri().to_owned()),
+                        digest_method: None,
+                        oaep_params: None,
+                        mgf: None,
+                    }),
+                    key_info: Some(EncryptedKeyInfo {
+                        id: None,
+                        encrypted_key: keys,
+                        retrieval_methods: Vec::new(),
+                    }),
+                    cipher_data: Some(CipherData {
+                        cipher_value: Some(CipherValue {
+                            value: general_purpose::STANDARD.encode(ct),
+                        }),
+                    }),
+                }),
+                encrypted_key: Vec::new(),
+            };
             rebuild_unsigned_case3_with_ea(xml, ea)?
         }
         ResponseAttackKind::DtdInjection => {
@@ -752,6 +777,8 @@ pub fn mutate_response(
             let unsigned = resp.to_xml_document().ok()?;
             sign_xml_with_rng(&unsigned, &ca.private_key, ctx.permissive_policy, rng).ok()?
         }
+        // Constructed directly by targeted scenario 2 (which installs invalid-validity certs).
+        ResponseAttackKind::SignWithInvalidValidityCert => return None,
         ResponseAttackKind::TextChangingCommentInNameId => {
             if base.mode.is_encrypted() {
                 return None;
@@ -843,9 +870,9 @@ pub enum RedirectAttackKind {
     CaseVariantKey,
     /// Semicolon `;` inside the query string.
     Semicolon,
-    /// Raw query string containing `#` (must be tested via `verify_request_query`).
+    /// Raw query string containing `#` (must be tested via `UnverifiedAuthnRequest::from_redirect_query`).
     QueryHash,
-    /// `#` inserted right before `Signature=` (must be tested via `verify_request_url`).
+    /// `#` inserted right before `Signature=` (must be tested via `UnverifiedAuthnRequest::from_redirect_url`).
     HashBeforeSignature,
     /// Downgrade `SigAlg` parameter to RSA-SHA1.
     SigAlgDowngrade,
@@ -853,6 +880,16 @@ pub enum RedirectAttackKind {
     FlipRelayState,
     /// Include both `SAMLRequest` and `SAMLResponse`.
     BothRequestAndResponse,
+    /// Insert an unencoded `+` inside `SAMLRequest` (decoded as whitespace).
+    RawPlusInPayload,
+    /// Insert percent-encoded space `%20` inside `SAMLRequest`.
+    Percent20InPayload,
+    /// Embed a `<ds:Signature>` inside the DEFLATE-compressed `SAMLRequest` XML.
+    EmbeddedSignature,
+    /// Replace `SAMLRequest` with a DEFLATE payload inflating past `DEFAULT_MAX_XML_BYTES`.
+    DeflateZipBomb,
+    /// Append trailing bytes after the end of the raw DEFLATE stream in `SAMLRequest`.
+    TrailingDeflateBytes,
     /// Append trailing `#fragment` (equivalence-preserving on full URL).
     EquivTrailingFragment,
     /// Append benign extra query parameter (equivalence-preserving on full URL).
@@ -871,9 +908,42 @@ impl RedirectAttackKind {
         Self::SigAlgDowngrade,
         Self::FlipRelayState,
         Self::BothRequestAndResponse,
+        Self::RawPlusInPayload,
+        Self::Percent20InPayload,
+        Self::EmbeddedSignature,
+        Self::DeflateZipBomb,
+        Self::TrailingDeflateBytes,
         Self::EquivTrailingFragment,
         Self::EquivBenignExtraParam,
     ];
+}
+
+fn get_query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|part| {
+        part.strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('='))
+    })
+}
+
+fn replace_query_param(query: &str, name: &str, new_val: &str) -> Option<String> {
+    let mut out = String::with_capacity(query.len() + new_val.len());
+    let mut replaced = false;
+    for (i, part) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        if let Some(rest) = part.strip_prefix(name)
+            && rest.starts_with('=')
+        {
+            out.push_str(name);
+            out.push('=');
+            out.push_str(new_val);
+            replaced = true;
+        } else {
+            out.push_str(part);
+        }
+    }
+    replaced.then_some(out)
 }
 
 /// Applies `kind` to a signed Redirect URL. Returns `(mutated_url_or_query, is_raw_query)`.
@@ -916,8 +986,7 @@ pub fn mutate_redirect_url(url: &str, kind: RedirectAttackKind) -> Option<(Strin
             let needle = "SigAlg=";
             let pos = query.find(needle)? + needle.len();
             let end = query[pos..].find('&').map_or(query.len(), |i| pos + i);
-            let sha1_enc =
-                samael::crypto::rfc3986_percent_encode(SignatureAlgorithm::RsaSha1.uri());
+            let sha1_enc = rfc3986_percent_encode(SignatureAlgorithm::RsaSha1.uri());
             if query[pos..end] == sha1_enc {
                 return None;
             }
@@ -930,6 +999,77 @@ pub fn mutate_redirect_url(url: &str, kind: RedirectAttackKind) -> Option<(Strin
             format!("{base}?{}tampered{}", &query[..pos], &query[end..])
         }
         RedirectAttackKind::BothRequestAndResponse => format!("{base}?{query}&SAMLResponse=AAAA"),
+        RedirectAttackKind::RawPlusInPayload => {
+            let val = get_query_param(query, "SAMLRequest")?;
+            let new_q = replace_query_param(query, "SAMLRequest", &format!("+{val}"))?;
+            format!("{base}?{new_q}")
+        }
+        RedirectAttackKind::Percent20InPayload => {
+            let val = get_query_param(query, "SAMLRequest")?;
+            let new_q = replace_query_param(query, "SAMLRequest", &format!("{val}%20"))?;
+            format!("{base}?{new_q}")
+        }
+        RedirectAttackKind::EmbeddedSignature => {
+            let val = get_query_param(query, "SAMLRequest")?;
+            let b64 = percent_decode_form_strict(val).ok()?;
+            let compressed = general_purpose::STANDARD.decode(b64).ok()?;
+            let mut inflated = String::new();
+            DeflateDecoder::new(compressed.as_slice())
+                .take(DEFAULT_MAX_XML_BYTES as u64 + 1)
+                .read_to_string(&mut inflated)
+                .ok()?;
+            if inflated.len() > DEFAULT_MAX_XML_BYTES {
+                return None;
+            }
+            let mut req: AuthnRequest = inflated.parse().ok()?;
+            let mut sig = Signature::template_with_encoded_cert(
+                &req.id,
+                String::from("AAAA"),
+                SignatureAlgorithm::EcdsaSha256,
+                SignatureAlgorithm::EcdsaSha256.digest(),
+            );
+            if let Some(reference) = sig.signed_info.reference.first_mut() {
+                reference.digest_value = Some(DigestValue {
+                    base64_content: Some(String::from("AAAA")),
+                });
+            }
+            sig.signature_value.base64_content = Some(String::from("AAAA"));
+            sig.key_info = None;
+            req.signature = Some(sig);
+            let with_sig = req.to_xml_document().ok()?;
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(with_sig.as_bytes()).ok()?;
+            let recompressed = encoder.finish().ok()?;
+            let encoded = rfc3986_percent_encode(&general_purpose::STANDARD.encode(recompressed));
+            let new_q = replace_query_param(query, "SAMLRequest", &encoded)?;
+            format!("{base}?{new_q}")
+        }
+        RedirectAttackKind::DeflateZipBomb => {
+            static ZIP_BOMB_PARAM: OnceLock<String> = OnceLock::new();
+            let encoded = ZIP_BOMB_PARAM.get_or_init(|| {
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+                let chunk = [b'A'; 4096];
+                let mut remaining = DEFAULT_MAX_XML_BYTES + 1;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    encoder.write_all(&chunk[..n]).expect("deflate write");
+                    remaining -= n;
+                }
+                let compressed = encoder.finish().expect("deflate finish");
+                rfc3986_percent_encode(&general_purpose::STANDARD.encode(compressed))
+            });
+            let new_q = replace_query_param(query, "SAMLRequest", encoded)?;
+            format!("{base}?{new_q}")
+        }
+        RedirectAttackKind::TrailingDeflateBytes => {
+            let val = get_query_param(query, "SAMLRequest")?;
+            let b64 = percent_decode_form_strict(val).ok()?;
+            let mut compressed = general_purpose::STANDARD.decode(b64).ok()?;
+            compressed.extend_from_slice(b"TRAILING");
+            let encoded = rfc3986_percent_encode(&general_purpose::STANDARD.encode(compressed));
+            let new_q = replace_query_param(query, "SAMLRequest", &encoded)?;
+            format!("{base}?{new_q}")
+        }
         RedirectAttackKind::EquivTrailingFragment => format!("{base}?{query}#dst-section"),
         RedirectAttackKind::EquivBenignExtraParam => format!("{base}?{query}&utm_dst=1"),
     };

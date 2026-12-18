@@ -535,270 +535,232 @@ impl ActorClock {
     }
 }
 
-/// FDB-style simulation probes: `Never*` must always be `0`; `Sometimes*` must be `>= 1`
-/// across a full multi-seed campaign.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Probe {
-    // --- Never (safety invariants) ---
-    /// SP accepted a response with an invalidating mutation.
-    NeverAcceptedInvalidating,
-    /// SP accepted a replayed assertion.
-    NeverAcceptedReplay,
-    /// SP accepted an assertion issued for a different SP.
-    NeverAcceptedWrongSp,
-    /// SP accepted an assertion from a different IdP.
-    NeverAcceptedWrongIdp,
-    /// SP accepted an assertion with altered subject NameID or attributes.
-    NeverAcceptedWrongUserOrAttr,
-    /// SP accepted an unsigned assertion when `require_assertions_signed` is true.
-    NeverAcceptedUnsignedWhenRequired,
-    /// SP accepted `rsa-1_5` when unauthorized or in Case 3.
-    NeverAcceptedUnauthorizedRsa15,
-    /// SP accepted AES-CBC in Case 3 when `allow_unsigned_cbc` is false.
-    NeverAcceptedUnauthorizedCbc,
-    /// Case 3 returned a non-`DecryptionFailed` error during the opaque decryption phase.
-    NeverCase3ErrorLeak,
-    /// SP accepted a response with expired metadata.
-    NeverAcceptedExpiredMetadata,
-    /// SP accepted a response signed by a cert outside its X.509 validity when enforced.
-    NeverAcceptedExpiredCertWhenEnforced,
-    /// SP accepted a signature verified by a CA cert that shared a KeyDescriptor with a leaf.
-    NeverAcceptedCaCertWhenLeafPresent,
-    /// `signing_cert_index` did not match the actual verifying certificate.
-    NeverWrongSigningCertIndex,
-    /// `VerifiedAssertion` flags (`response_was_signed`, `assertion_was_signed`, `was_encrypted`, `response_id`) disagreed with ground truth.
-    NeverWrongVerifiedFlags,
-    /// Comment injection split or altered an identity.
-    NeverCommentSplitIdentity,
-    /// IdP accepted a request resolving to an invalid or unregistered ACS URL.
-    NeverIdpAcceptedInvalidAcs,
-    /// IdP accepted a request for an unknown or mismatched SP.
-    NeverIdpAcceptedUnknownOrWrongSp,
-    /// IdP accepted a request signed by an expired/future cert when enforced.
-    NeverIdpAcceptedInvalidCertWhenEnforced,
-    /// IdP accepted a request with an invalidating mutation.
-    NeverIdpAcceptedInvalidatingRequest,
-    /// Healed liveness check failed to complete a valid SSO flow.
-    NeverHealedLivenessFailed,
+macro_rules! define_probes {
+    (
+        never {
+            $(
+                $(#[doc = $never_doc:expr])*
+                $(#[cfg($never_cfg:meta)])*
+                $never:ident
+            ),* $(,)?
+        }
+        sometimes {
+            $(
+                $(#[doc = $some_doc:expr])*
+                $(#[cfg($some_cfg:meta)])*
+                $some:ident
+            ),* $(,)?
+        }
+    ) => {
+        /// FDB-style simulation probes: `Never*` must always be `0`; `Sometimes*` must be `>= 1`
+        /// across a full multi-seed campaign.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Probe {
+            $(
+                $(#[doc = $never_doc])*
+                $(#[cfg($never_cfg)])*
+                $never,
+            )*
+            $(
+                $(#[doc = $some_doc])*
+                $(#[cfg($some_cfg)])*
+                $some,
+            )*
+        }
 
-    // --- Sometimes (coverage invariants) ---
-    /// Accepted a Case 1a response.
-    SometimesAcceptedCase1a,
-    /// Accepted a Case 1a (inner-signed) response.
-    SometimesAcceptedCase1aInnerSigned,
-    /// Accepted a Case 1b response.
-    SometimesAcceptedCase1b,
-    /// Accepted a Case 1b (inner-signed) response.
-    SometimesAcceptedCase1bInnerSigned,
-    /// Accepted a Case 2 response.
-    SometimesAcceptedCase2,
-    /// Accepted a Case 3 response.
-    SometimesAcceptedCase3,
-    /// Accepted an IdP-initiated assertion.
-    SometimesAcceptedIdpInitiated,
-    /// Accepted an SP-initiated assertion.
-    SometimesAcceptedSpInitiated,
-    /// Accepted an assertion with multi-valued attributes.
-    SometimesAcceptedMultiValuedAttrs,
-    /// Accepted a signed HTTP-POST `AuthnRequest`.
-    SometimesAcceptedPostRequestSigned,
-    /// Accepted an unsigned HTTP-POST `AuthnRequest`.
-    SometimesAcceptedPostRequestUnsigned,
-    /// Accepted a signed HTTP-Redirect `AuthnRequest`.
-    SometimesAcceptedRedirectRequestSigned,
-    /// Accepted an unsigned HTTP-Redirect `AuthnRequest`.
-    SometimesAcceptedRedirectRequestUnsigned,
-    /// Accepted a signed POST `AuthnRequest` through `verify_self_signed` + `trust_with`.
-    SometimesAcceptedSelfSignedAuthnRequest,
-    /// Delivered an HTTP-POST `AuthnRequest` rendered as an HTML form.
-    SometimesAcceptedHtmlPostForm,
-    /// Accepted a signature with EC P-256.
-    SometimesAcceptedEcP256,
-    /// Accepted a signature with EC P-384.
-    SometimesAcceptedEcP384,
-    /// Accepted a signature with EC P-521.
-    SometimesAcceptedEcP521,
-    /// Accepted a signature with RSA-2048.
-    SometimesAcceptedRsa2048,
-    /// Accepted a signature with RSA-3072.
-    SometimesAcceptedRsa3072,
-    /// Accepted a signature with RSA-1024 under an opted-down policy.
-    SometimesAcceptedRsa1024WithPolicy,
-    /// Accepted a SHA-1 signature/digest under an opted-in policy.
-    SometimesAcceptedSha1WithPolicy,
-    /// Accepted an AES-GCM encrypted assertion.
-    SometimesAcceptedAesGcm,
-    /// Accepted an AES-CBC encrypted assertion inside a signed outer `Response`.
-    SometimesAcceptedAesCbcSignedOuter,
-    /// Accepted an AES-CBC encrypted assertion inside Case 3 with `allow_unsigned_cbc`.
-    SometimesAcceptedAesCbcUnsignedOuterAllowed,
-    /// Accepted an `rsa-1_5` encrypted assertion inside Case 1b when allowed.
-    #[cfg(feature = "rsa-1-5")]
-    SometimesAcceptedRsa15SignedOuterAllowed,
-    /// Accepted an encrypted assertion with sibling `<EncryptedKey>`.
-    SometimesAcceptedSiblingEncryptedKey,
-    /// Accepted an encrypted assertion decrypted with a fallback key.
-    SometimesAcceptedFallbackDecryptionKey,
-    /// Accepted an encrypted assertion containing decoy `<EncryptedKey>` entries.
-    SometimesAcceptedDecoyEncryptedKey,
-    /// Accepted a response after comment injection normalized back to the original identity.
-    SometimesAcceptedCommentNormalized,
-    /// Accepted a Case 2 response whose unsigned outer wrapper was mutated.
-    SometimesAcceptedCase2OuterMutated,
-    /// Accepted a Redirect URL with a trailing `#fragment`.
-    SometimesAcceptedRedirectTrailingFragment,
-    /// Accepted a Redirect URL with benign extra query parameters.
-    SometimesAcceptedBenignExtraQueryParams,
-    /// Rejected a replayed assertion.
-    SometimesRejectedReplay,
-    /// Rejected a replay after a backward clock jump retained the cache entry.
-    SometimesRejectedReplayAfterBackwardClockJump,
-    /// Rejected a cross-SP forwarded response.
-    SometimesRejectedCrossSp,
-    /// Rejected a cross-IdP forwarded response.
-    SometimesRejectedCrossIdp,
-    /// Rejected an XSW response mutation.
-    SometimesRejectedXsw,
-    /// Rejected one of the static `test_vectors/` attack files.
-    SometimesRejectedStaticAttackVector,
-    /// Rejected a response with stripped or flipped signature.
-    SometimesRejectedTamperedSignature,
-    /// Rejected a response with a swapped protocol field.
-    SometimesRejectedFieldSwap,
-    /// Rejected an XML-Enc tampering or invalid-parameter attack.
-    SometimesRejectedXmlEncTamper,
-    /// Rejected `rsa-1_5` inside Case 3 (with opaque `DecryptionFailed`).
-    #[cfg(feature = "rsa-1-5")]
-    SometimesRejectedRsa15InCase3,
-    /// Rejected AES-CBC inside Case 3 when `allow_unsigned_cbc` is false.
-    SometimesRejectedCbcInCase3Disallowed,
-    /// Rejected a signature by a CA cert mixed with a leaf cert in the same `KeyDescriptor`.
-    SometimesRejectedCaCertWhenLeafPresent,
-    /// Rejected a response or request containing a DTD declaration.
-    SometimesRejectedDtd,
-    /// Rejected a response or request due to expired metadata.
-    SometimesRejectedExpiredMetadata,
-    /// Rejected metadata expired by a tighter outer `<EntitiesDescriptor validUntil>`.
-    SometimesRejectedTighterEntitiesDescriptor,
-    /// Rejected a signature due to an expired/future cert when validity is enforced.
-    SometimesRejectedExpiredCertEnforced,
-    /// Rejected an unsigned assertion when `require_assertions_signed` is true.
-    SometimesRejectedUnsignedWhenRequired,
-    /// Rejected a Case 1b inner assertion carrying a non-XMLDSig `<evil:Signature>`.
-    SometimesRejectedNonXmldsigSigInCase1b,
-    /// Rejected an HTTP-Redirect URL attack (HPP, encoding, casing, semicolon, downgrade, etc.).
-    SometimesRejectedRedirectUrlAttack,
-    /// Rejected a raw HTTP-Redirect query containing `#` via `verify_request_query`.
-    SometimesRejectedRedirectQueryHash,
-    /// Rejected a mutated `AuthnRequest`.
-    SometimesRejectedAuthnRequestAttack,
-    /// Rejected a `<LogoutRequest>` parsed as an `AuthnRequest`.
-    SometimesRejectedWrongRootLogoutRequest,
-    /// Observed an injected entropy fault handled cleanly.
-    SometimesRejectedEntropyFault,
-    /// Observed Case 3 collapsing a decryption/inner error into opaque `DecryptionFailed`.
-    SometimesCase3OpaqueDecryptionFailed,
-    /// Performed a signing key rotation.
-    SometimesKeyRotation,
-    /// Performed an SP decryption key rotation.
-    SometimesDecryptionKeyRotation,
-    /// Completed a healed-phase liveness check.
-    SometimesHealedLivenessSucceeded,
+        impl Probe {
+            /// All `Sometimes*` probes expected to be hit at least once across a full campaign.
+            pub const ALL_SOMETIMES: &'static [Self] = &[
+                $(
+                    $(#[cfg($some_cfg)])*
+                    Self::$some,
+                )*
+            ];
+
+            /// Returns `true` if this probe represents a safety invariant that must never trigger.
+            #[must_use]
+            pub const fn is_never(self) -> bool {
+                match self {
+                    $(
+                        $(#[cfg($never_cfg)])*
+                        Self::$never => true,
+                    )*
+                    $(
+                        $(#[cfg($some_cfg)])*
+                        Self::$some => false,
+                    )*
+                }
+            }
+        }
+    };
 }
 
-impl Probe {
-    /// All `Sometimes*` probes expected to be hit at least once across a full campaign.
-    pub const ALL_SOMETIMES: &'static [Self] = &[
-        Self::SometimesAcceptedCase1a,
-        Self::SometimesAcceptedCase1aInnerSigned,
-        Self::SometimesAcceptedCase1b,
-        Self::SometimesAcceptedCase1bInnerSigned,
-        Self::SometimesAcceptedCase2,
-        Self::SometimesAcceptedCase3,
-        Self::SometimesAcceptedIdpInitiated,
-        Self::SometimesAcceptedSpInitiated,
-        Self::SometimesAcceptedMultiValuedAttrs,
-        Self::SometimesAcceptedPostRequestSigned,
-        Self::SometimesAcceptedPostRequestUnsigned,
-        Self::SometimesAcceptedRedirectRequestSigned,
-        Self::SometimesAcceptedRedirectRequestUnsigned,
-        Self::SometimesAcceptedSelfSignedAuthnRequest,
-        Self::SometimesAcceptedHtmlPostForm,
-        Self::SometimesAcceptedEcP256,
-        Self::SometimesAcceptedEcP384,
-        Self::SometimesAcceptedEcP521,
-        Self::SometimesAcceptedRsa2048,
-        Self::SometimesAcceptedRsa3072,
-        Self::SometimesAcceptedRsa1024WithPolicy,
-        Self::SometimesAcceptedSha1WithPolicy,
-        Self::SometimesAcceptedAesGcm,
-        Self::SometimesAcceptedAesCbcSignedOuter,
-        Self::SometimesAcceptedAesCbcUnsignedOuterAllowed,
+define_probes! {
+    never {
+        /// SP accepted a response with an invalidating mutation.
+        NeverAcceptedInvalidating,
+        /// SP accepted a replayed assertion.
+        NeverAcceptedReplay,
+        /// SP accepted an assertion issued for a different SP.
+        NeverAcceptedWrongSp,
+        /// SP accepted an assertion from a different IdP.
+        NeverAcceptedWrongIdp,
+        /// SP accepted an assertion with altered subject NameID or attributes.
+        NeverAcceptedWrongUserOrAttr,
+        /// SP accepted an unsigned assertion when `require_assertions_signed` is true.
+        NeverAcceptedUnsignedWhenRequired,
+        /// SP accepted `rsa-1_5` when unauthorized or in Case 3.
+        NeverAcceptedUnauthorizedRsa15,
+        /// SP accepted AES-CBC in Case 3 when `allow_unsigned_cbc` is false.
+        NeverAcceptedUnauthorizedCbc,
+        /// Case 3 returned a non-`DecryptionFailed` error during the opaque decryption phase.
+        NeverCase3ErrorLeak,
+        /// SP accepted a response with expired metadata.
+        NeverAcceptedExpiredMetadata,
+        /// SP accepted a response signed by a cert outside its X.509 validity when enforced.
+        NeverAcceptedExpiredCertWhenEnforced,
+        /// SP accepted a signature verified by a CA cert that shared a KeyDescriptor with a leaf.
+        NeverAcceptedCaCertWhenLeafPresent,
+        /// `signing_cert_index` did not match the actual verifying certificate.
+        NeverWrongSigningCertIndex,
+        /// `VerifiedAssertion` flags (`response_was_signed`, `assertion_was_signed`, `was_encrypted`, `response_id`) disagreed with ground truth.
+        NeverWrongVerifiedFlags,
+        /// Comment injection split or altered an identity.
+        NeverCommentSplitIdentity,
+        /// IdP accepted a request resolving to an invalid or unregistered ACS URL.
+        NeverIdpAcceptedInvalidAcs,
+        /// IdP accepted a request for an unknown or mismatched SP.
+        NeverIdpAcceptedUnknownOrWrongSp,
+        /// IdP accepted a request signed by an expired/future cert when enforced.
+        NeverIdpAcceptedInvalidCertWhenEnforced,
+        /// IdP accepted a request with an invalidating mutation.
+        NeverIdpAcceptedInvalidatingRequest,
+        /// Healed liveness check failed to complete a valid SSO flow.
+        NeverHealedLivenessFailed,
+    }
+    sometimes {
+        /// Accepted a Case 1a response.
+        SometimesAcceptedCase1a,
+        /// Accepted a Case 1a (inner-signed) response.
+        SometimesAcceptedCase1aInnerSigned,
+        /// Accepted a Case 1b response.
+        SometimesAcceptedCase1b,
+        /// Accepted a Case 1b (inner-signed) response.
+        SometimesAcceptedCase1bInnerSigned,
+        /// Accepted a Case 2 response.
+        SometimesAcceptedCase2,
+        /// Accepted a Case 3 response.
+        SometimesAcceptedCase3,
+        /// Accepted an IdP-initiated assertion.
+        SometimesAcceptedIdpInitiated,
+        /// Accepted an SP-initiated assertion.
+        SometimesAcceptedSpInitiated,
+        /// Accepted an assertion with multi-valued attributes.
+        SometimesAcceptedMultiValuedAttrs,
+        /// Accepted a signed HTTP-POST `AuthnRequest`.
+        SometimesAcceptedPostRequestSigned,
+        /// Accepted an unsigned HTTP-POST `AuthnRequest`.
+        SometimesAcceptedPostRequestUnsigned,
+        /// Accepted a signed HTTP-Redirect `AuthnRequest`.
+        SometimesAcceptedRedirectRequestSigned,
+        /// Accepted an unsigned HTTP-Redirect `AuthnRequest`.
+        SometimesAcceptedRedirectRequestUnsigned,
+        /// Accepted a signed POST `AuthnRequest` through `verify_self_signed` + `trust_with`.
+        SometimesAcceptedSelfSignedAuthnRequest,
+        /// Delivered an HTTP-POST `AuthnRequest` rendered as an HTML form.
+        SometimesAcceptedHtmlPostForm,
+        /// Accepted a signature with EC P-256.
+        SometimesAcceptedEcP256,
+        /// Accepted a signature with EC P-384.
+        SometimesAcceptedEcP384,
+        /// Accepted a signature with EC P-521.
+        SometimesAcceptedEcP521,
+        /// Accepted a signature with RSA-2048.
+        SometimesAcceptedRsa2048,
+        /// Accepted a signature with RSA-3072.
+        SometimesAcceptedRsa3072,
+        /// Accepted a signature with RSA-1024 under an opted-down policy.
+        SometimesAcceptedRsa1024WithPolicy,
+        /// Accepted a SHA-1 signature/digest under an opted-in policy.
+        SometimesAcceptedSha1WithPolicy,
+        /// Accepted an AES-GCM encrypted assertion.
+        SometimesAcceptedAesGcm,
+        /// Accepted an AES-CBC encrypted assertion inside a signed outer `Response`.
+        SometimesAcceptedAesCbcSignedOuter,
+        /// Accepted an AES-CBC encrypted assertion inside Case 3 with `allow_unsigned_cbc`.
+        SometimesAcceptedAesCbcUnsignedOuterAllowed,
+        /// Accepted an `rsa-1_5` encrypted assertion inside Case 1b when allowed.
         #[cfg(feature = "rsa-1-5")]
-        Self::SometimesAcceptedRsa15SignedOuterAllowed,
-        Self::SometimesAcceptedSiblingEncryptedKey,
-        Self::SometimesAcceptedFallbackDecryptionKey,
-        Self::SometimesAcceptedDecoyEncryptedKey,
-        Self::SometimesAcceptedCommentNormalized,
-        Self::SometimesAcceptedCase2OuterMutated,
-        Self::SometimesAcceptedRedirectTrailingFragment,
-        Self::SometimesAcceptedBenignExtraQueryParams,
-        Self::SometimesRejectedReplay,
-        Self::SometimesRejectedReplayAfterBackwardClockJump,
-        Self::SometimesRejectedCrossSp,
-        Self::SometimesRejectedCrossIdp,
-        Self::SometimesRejectedXsw,
-        Self::SometimesRejectedStaticAttackVector,
-        Self::SometimesRejectedTamperedSignature,
-        Self::SometimesRejectedFieldSwap,
-        Self::SometimesRejectedXmlEncTamper,
+        SometimesAcceptedRsa15SignedOuterAllowed,
+        /// Accepted an encrypted assertion with sibling `<EncryptedKey>`.
+        SometimesAcceptedSiblingEncryptedKey,
+        /// Accepted an encrypted assertion decrypted with a fallback key.
+        SometimesAcceptedFallbackDecryptionKey,
+        /// Accepted an encrypted assertion containing decoy `<EncryptedKey>` entries.
+        SometimesAcceptedDecoyEncryptedKey,
+        /// Accepted a response after comment injection normalized back to the original identity.
+        SometimesAcceptedCommentNormalized,
+        /// Accepted a Case 2 response whose unsigned outer wrapper was mutated.
+        SometimesAcceptedCase2OuterMutated,
+        /// Accepted a Redirect URL with a trailing `#fragment`.
+        SometimesAcceptedRedirectTrailingFragment,
+        /// Accepted a Redirect URL with benign extra query parameters.
+        SometimesAcceptedBenignExtraQueryParams,
+        /// Rejected a replayed assertion.
+        SometimesRejectedReplay,
+        /// Rejected a replay after a backward clock jump retained the cache entry.
+        SometimesRejectedReplayAfterBackwardClockJump,
+        /// Rejected a cross-SP forwarded response.
+        SometimesRejectedCrossSp,
+        /// Rejected a cross-IdP forwarded response.
+        SometimesRejectedCrossIdp,
+        /// Rejected an XSW response mutation.
+        SometimesRejectedXsw,
+        /// Rejected one of the static `test_vectors/` attack files.
+        SometimesRejectedStaticAttackVector,
+        /// Rejected a response with stripped or flipped signature.
+        SometimesRejectedTamperedSignature,
+        /// Rejected a response with a swapped protocol field.
+        SometimesRejectedFieldSwap,
+        /// Rejected an XML-Enc tampering or invalid-parameter attack.
+        SometimesRejectedXmlEncTamper,
+        /// Rejected `rsa-1_5` inside Case 3 (with opaque `DecryptionFailed`).
         #[cfg(feature = "rsa-1-5")]
-        Self::SometimesRejectedRsa15InCase3,
-        Self::SometimesRejectedCbcInCase3Disallowed,
-        Self::SometimesRejectedCaCertWhenLeafPresent,
-        Self::SometimesRejectedDtd,
-        Self::SometimesRejectedExpiredMetadata,
-        Self::SometimesRejectedTighterEntitiesDescriptor,
-        Self::SometimesRejectedExpiredCertEnforced,
-        Self::SometimesRejectedUnsignedWhenRequired,
-        Self::SometimesRejectedNonXmldsigSigInCase1b,
-        Self::SometimesRejectedRedirectUrlAttack,
-        Self::SometimesRejectedRedirectQueryHash,
-        Self::SometimesRejectedAuthnRequestAttack,
-        Self::SometimesRejectedWrongRootLogoutRequest,
-        Self::SometimesRejectedEntropyFault,
-        Self::SometimesCase3OpaqueDecryptionFailed,
-        Self::SometimesKeyRotation,
-        Self::SometimesDecryptionKeyRotation,
-        Self::SometimesHealedLivenessSucceeded,
-    ];
-
-    /// Returns `true` if this probe represents a safety invariant that must never trigger.
-    #[must_use]
-    pub const fn is_never(self) -> bool {
-        matches!(
-            self,
-            Self::NeverAcceptedInvalidating
-                | Self::NeverAcceptedReplay
-                | Self::NeverAcceptedWrongSp
-                | Self::NeverAcceptedWrongIdp
-                | Self::NeverAcceptedWrongUserOrAttr
-                | Self::NeverAcceptedUnsignedWhenRequired
-                | Self::NeverAcceptedUnauthorizedRsa15
-                | Self::NeverAcceptedUnauthorizedCbc
-                | Self::NeverCase3ErrorLeak
-                | Self::NeverAcceptedExpiredMetadata
-                | Self::NeverAcceptedExpiredCertWhenEnforced
-                | Self::NeverAcceptedCaCertWhenLeafPresent
-                | Self::NeverWrongSigningCertIndex
-                | Self::NeverWrongVerifiedFlags
-                | Self::NeverCommentSplitIdentity
-                | Self::NeverIdpAcceptedInvalidAcs
-                | Self::NeverIdpAcceptedUnknownOrWrongSp
-                | Self::NeverIdpAcceptedInvalidCertWhenEnforced
-                | Self::NeverIdpAcceptedInvalidatingRequest
-                | Self::NeverHealedLivenessFailed
-        )
+        SometimesRejectedRsa15InCase3,
+        /// Rejected AES-CBC inside Case 3 when `allow_unsigned_cbc` is false.
+        SometimesRejectedCbcInCase3Disallowed,
+        /// Rejected a signature by a CA cert mixed with a leaf cert in the same `KeyDescriptor`.
+        SometimesRejectedCaCertWhenLeafPresent,
+        /// Rejected a response or request containing a DTD declaration.
+        SometimesRejectedDtd,
+        /// Rejected a response or request due to expired metadata.
+        SometimesRejectedExpiredMetadata,
+        /// Rejected metadata expired by a tighter outer `<EntitiesDescriptor validUntil>`.
+        SometimesRejectedTighterEntitiesDescriptor,
+        /// Rejected a signature due to an expired/future cert when validity is enforced.
+        SometimesRejectedExpiredCertEnforced,
+        /// Rejected an unsigned assertion when `require_assertions_signed` is true.
+        SometimesRejectedUnsignedWhenRequired,
+        /// Rejected a Case 1b inner assertion carrying a non-XMLDSig `<evil:Signature>`.
+        SometimesRejectedNonXmldsigSigInCase1b,
+        /// Rejected an HTTP-Redirect URL attack (HPP, encoding, casing, semicolon, downgrade, etc.).
+        SometimesRejectedRedirectUrlAttack,
+        /// Rejected a raw HTTP-Redirect query containing `#` via `UnverifiedAuthnRequest::from_redirect_query`.
+        SometimesRejectedRedirectQueryHash,
+        /// Rejected a mutated `AuthnRequest`.
+        SometimesRejectedAuthnRequestAttack,
+        /// Rejected a `<LogoutRequest>` parsed as an `AuthnRequest`.
+        SometimesRejectedWrongRootLogoutRequest,
+        /// Observed an injected entropy fault handled cleanly.
+        SometimesRejectedEntropyFault,
+        /// Observed Case 3 collapsing a decryption/inner error into opaque `DecryptionFailed`.
+        SometimesCase3OpaqueDecryptionFailed,
+        /// Performed a signing key rotation.
+        SometimesKeyRotation,
+        /// Performed an SP decryption key rotation.
+        SometimesDecryptionKeyRotation,
+        /// Completed a healed-phase liveness check.
+        SometimesHealedLivenessSucceeded,
     }
 }
 

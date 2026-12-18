@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+samael = { path = "..", default-features = false, features = ["idp"] }
 samael-core = { path = "../crates/samael-core" }
 samael-metadata = { path = "../crates/samael-metadata" }
 samael-schema = { path = "../crates/samael-schema" }
@@ -41,6 +42,13 @@ bench = false
 [[bin]]
 name = "url_verify"
 path = "fuzz_targets/url_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redirect_request"
+path = "fuzz_targets/redirect_request.rs"
 test = false
 doc = false
 bench = false

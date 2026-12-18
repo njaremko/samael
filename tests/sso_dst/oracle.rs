@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use samael::Timestamp;
 use samael::crypto::Certificate;
+use samael::metadata::HTTP_POST_BINDING;
 use samael::service_provider::{Error as SpError, VerifiedAssertion};
 
 use crate::attacker::ResponseAttackKind;
@@ -102,6 +103,8 @@ pub struct SpAcceptContext<'a> {
     pub sp_idx: usize,
     /// Bound IdP index on the receiving SP.
     pub idp_idx: usize,
+    /// Expected bound IdP entity ID.
+    pub expected_idp_entity_id: &'a str,
     /// Receiving SP's evaluation timestamp.
     pub sp_now: Timestamp,
     /// Delivery provenance.
@@ -137,8 +140,14 @@ pub struct IdpAcceptContext<'a> {
     pub debug_origin: &'a str,
     /// Resolved SP index (matching `sp_metadata.entity_id()`).
     pub sp_idx: usize,
+    /// Expected SP entity ID from the matched `SpMetadata` view.
+    pub expected_sp_entity_id: &'a str,
+    /// Validated/resolved SP entity ID.
+    pub sp_entity_id: &'a str,
     /// Resolved ACS URL.
     pub resolved_acs_url: &'a str,
+    /// Resolved ACS binding URI.
+    pub acs_binding: &'a str,
     /// Parsed `AuthnRequest/@ID`.
     pub request_id: &'a str,
     /// Whether both `AssertionConsumerServiceIndex` and `AssertionConsumerServiceURL` were present.
@@ -157,6 +166,12 @@ pub struct IdpAcceptContext<'a> {
     pub enforce_certificate_validity: bool,
     /// Certificate that verified the request, if signed.
     pub verified_signing_cert: Option<&'a Certificate>,
+    /// Certificate index reported by `ValidatedAuthnRequest::signing_cert_index()`.
+    pub signing_cert_index: Option<usize>,
+    /// Certificate at `signing_cert_index` in the SP metadata view, if any.
+    pub expected_cert_at_index: Option<Certificate>,
+    /// Whether the request was verified via `verify_self_signed` + `trust_with`.
+    pub self_signed: bool,
     /// CA certificates mixed alongside a leaf cert in SP metadata (must be dropped).
     pub ca_certs_dropped_from_sp_metadata: &'a [Certificate],
 }
@@ -292,6 +307,17 @@ impl Oracle {
             ));
         }
 
+        if va.assertion().issuer.value.as_deref().map(str::trim) != Some(ctx.expected_idp_entity_id)
+        {
+            probes.record(Probe::NeverAcceptedWrongIdp);
+            return Err(format!(
+                "SP {} accepted assertion issuer {:?}, expected {:?}",
+                ctx.sp_idx,
+                va.assertion().issuer.value,
+                ctx.expected_idp_entity_id
+            ));
+        }
+
         if va.subject_name_id() != Some(issued.subject_name_id.as_str()) {
             if equiv_attack == Some(ResponseAttackKind::EquivCommentInNameId) {
                 probes.record(Probe::NeverCommentSplitIdentity);
@@ -307,13 +333,23 @@ impl Oracle {
 
         let mut actual_attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for attr in va.attributes() {
-            if let Some(name) = attr.name.as_deref() {
-                let vals: Vec<String> =
-                    attr.values.iter().filter_map(|v| v.value.clone()).collect();
-                actual_attrs
-                    .entry(name.to_owned())
-                    .or_default()
-                    .extend(vals);
+            let Some(name) = attr.name.as_deref() else {
+                probes.record(Probe::NeverAcceptedWrongUserOrAttr);
+                return Err(format!(
+                    "SP {} accepted attribute with missing Name (attack={equiv_attack:?})",
+                    ctx.sp_idx
+                ));
+            };
+            let entry = actual_attrs.entry(name.to_owned()).or_default();
+            for v in &attr.values {
+                let Some(val) = v.value.as_ref() else {
+                    probes.record(Probe::NeverAcceptedWrongUserOrAttr);
+                    return Err(format!(
+                        "SP {} accepted attribute {name:?} with missing/nil AttributeValue (attack={equiv_attack:?})",
+                        ctx.sp_idx
+                    ));
+                };
+                entry.push(val.clone());
             }
         }
         if actual_attrs != issued.attributes {
@@ -451,6 +487,23 @@ impl Oracle {
             ));
         }
 
+        let min_not_on_or_after = va
+            .assertion()
+            .conditions
+            .as_ref()
+            .and_then(|c| c.not_on_or_after)
+            .map_or(va.not_on_or_after(), |c| va.not_on_or_after().min(c));
+        if va.replay_until() < min_not_on_or_after || va.replay_until() <= ctx.sp_now {
+            probes.record(Probe::NeverWrongVerifiedFlags);
+            return Err(format!(
+                "SP {} accepted assertion {expected_id} with inconsistent replay_until={} (not_on_or_after={}, sp_now={})",
+                ctx.sp_idx,
+                va.replay_until(),
+                va.not_on_or_after(),
+                ctx.sp_now
+            ));
+        }
+
         if !va.assertion_was_signed() && va.assertion().signature.is_some() {
             probes.record(Probe::NeverWrongVerifiedFlags);
             return Err(format!(
@@ -501,6 +554,22 @@ impl Oracle {
                 ctx.was_signed_and_verified,
                 ctx.resolved_acs_url,
                 ctx.debug_origin,
+            ));
+        }
+
+        if ctx.sp_entity_id != ctx.expected_sp_entity_id {
+            probes.record(Probe::NeverIdpAcceptedUnknownOrWrongSp);
+            return Err(format!(
+                "IdP {} accepted AuthnRequest {} with sp_entity_id {:?}, expected {:?}",
+                ctx.idp_idx, ctx.request_id, ctx.sp_entity_id, ctx.expected_sp_entity_id
+            ));
+        }
+
+        if ctx.acs_binding != HTTP_POST_BINDING {
+            probes.record(Probe::NeverIdpAcceptedInvalidAcs);
+            return Err(format!(
+                "IdP {} accepted AuthnRequest {} with unexpected ACS binding {:?}",
+                ctx.idp_idx, ctx.request_id, ctx.acs_binding
             ));
         }
 
@@ -560,37 +629,59 @@ impl Oracle {
                     issued.acs_url
                 ));
             }
-            if let Some(cert) = ctx.verified_signing_cert {
-                if issued.signing_cert.as_ref() != Some(cert) {
-                    probes.record(Probe::NeverIdpAcceptedUnknownOrWrongSp);
+            let Some(cert) = ctx.verified_signing_cert else {
+                probes.record(Probe::NeverIdpAcceptedUnknownOrWrongSp);
+                return Err(format!(
+                    "IdP {} accepted signed AuthnRequest {} without a verified signing certificate",
+                    ctx.idp_idx, ctx.request_id
+                ));
+            };
+            if ctx.self_signed {
+                if ctx.signing_cert_index.is_some() {
+                    probes.record(Probe::NeverWrongSigningCertIndex);
                     return Err(format!(
-                        "IdP {} verified AuthnRequest {} with unexpected SP cert",
-                        ctx.idp_idx, ctx.request_id
+                        "IdP {} self-signed AuthnRequest {} reported signing_cert_index={:?}",
+                        ctx.idp_idx, ctx.request_id, ctx.signing_cert_index
                     ));
                 }
-                if ctx.enforce_certificate_validity
-                    && (cert.not_before() > ctx.idp_now || ctx.idp_now > cert.not_after())
-                {
-                    probes.record(Probe::NeverIdpAcceptedInvalidCertWhenEnforced);
-                    return Err(format!(
-                        "IdP {} accepted SP cert outside validity [{}..={}] at {}",
-                        ctx.idp_idx,
-                        cert.not_before(),
-                        cert.not_after(),
-                        ctx.idp_now
-                    ));
-                }
-                if ctx
-                    .ca_certs_dropped_from_sp_metadata
-                    .iter()
-                    .any(|ca| ca == cert)
-                {
-                    probes.record(Probe::NeverAcceptedCaCertWhenLeafPresent);
-                    return Err(format!(
-                        "IdP {} accepted SP signature verified by CA cert mixed with leaf cert",
-                        ctx.idp_idx
-                    ));
-                }
+            } else if ctx.signing_cert_index.is_none()
+                || ctx.expected_cert_at_index.as_ref() != Some(cert)
+            {
+                probes.record(Probe::NeverWrongSigningCertIndex);
+                return Err(format!(
+                    "IdP {} AuthnRequest {} signing_cert_index={:?} does not match verifying cert",
+                    ctx.idp_idx, ctx.request_id, ctx.signing_cert_index
+                ));
+            }
+            if issued.signing_cert.as_ref() != Some(cert) {
+                probes.record(Probe::NeverIdpAcceptedUnknownOrWrongSp);
+                return Err(format!(
+                    "IdP {} verified AuthnRequest {} with unexpected SP cert",
+                    ctx.idp_idx, ctx.request_id
+                ));
+            }
+            if ctx.enforce_certificate_validity
+                && (cert.not_before() > ctx.idp_now || ctx.idp_now > cert.not_after())
+            {
+                probes.record(Probe::NeverIdpAcceptedInvalidCertWhenEnforced);
+                return Err(format!(
+                    "IdP {} accepted SP cert outside validity [{}..={}] at {}",
+                    ctx.idp_idx,
+                    cert.not_before(),
+                    cert.not_after(),
+                    ctx.idp_now
+                ));
+            }
+            if ctx
+                .ca_certs_dropped_from_sp_metadata
+                .iter()
+                .any(|ca| ca == cert)
+            {
+                probes.record(Probe::NeverAcceptedCaCertWhenLeafPresent);
+                return Err(format!(
+                    "IdP {} accepted SP signature verified by CA cert mixed with leaf cert",
+                    ctx.idp_idx
+                ));
             }
         }
 

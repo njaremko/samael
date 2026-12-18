@@ -360,7 +360,7 @@ impl KeyBank {
             1 => self.ec_p384_gen,
             2 => self.ec_p521_gen,
             3 => {
-                let w = rng.choose_weighted(&[45, 45, 10]);
+                let w = rng.choose_weighted(&[35, 35, 30]);
                 match w {
                     0 => self.rsa2048_1,
                     1 => self.rsa2048_2,
