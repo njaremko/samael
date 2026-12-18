@@ -569,6 +569,13 @@ thread_local! {
 }
 
 /// SAML 2.0 `<saml2p:StatusCode>` element encoding a status URI and optional nested sub-code.
+///
+/// # Note
+///
+/// This type implements an iterative [`Drop`] to prevent stack overflow on deeply nested chains.
+/// Because of the custom `Drop` implementation, Rust disables `..Default::default()` struct update
+/// syntax and partial moves; construct and assign fields on a `mut` binding instead
+/// (for example, `let mut s = StatusCode::default();`).
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct StatusCode {
     /// Status code URI, such as `urn:oasis:names:tc:SAML:2.0:status:Success` (`Value`).
@@ -1902,6 +1909,7 @@ mod test {
         #[hegel::test]
         fn bounded_parsers_no_panic_xml_like(tc: TestCase) {
             let input = draw_xml_like_string(&tc, SCHEMA_XML_TOKENS);
+            tc.note(&format!("{input:?}"));
             let max_bytes = tc.draw(gs::integers::<usize>().min_value(0).max_value(256));
             check_all_parsers_no_panic(&input, max_bytes);
         }

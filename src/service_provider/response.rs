@@ -155,7 +155,10 @@ impl VerifiedAssertion {
 
     /// Returns the `<saml2:Subject>/<saml2:NameID>` text value, if present.
     ///
-    /// `<saml2:EncryptedID>` elements are unsupported and ignored.
+    /// Empty or whitespace-only `<saml2:NameID>` values return `Some("")` or `Some(...)` (callers
+    /// should reject blank strings when keying users on `NameID`), and `NameID/@SPNameQualifier`
+    /// is not compared against [`ServiceProvider::entity_id`]. `<saml2:EncryptedID>` elements are
+    /// unsupported and ignored.
     #[must_use]
     pub fn subject_name_id(&self) -> Option<&str> {
         self.assertion
@@ -391,7 +394,9 @@ impl ServiceProvider {
     ///   signature (verified if present), and `response_id()` populated. When the outer
     ///   `Response` wraps an `EncryptedAssertion` (Case 1b), inner-signature detection checks
     ///   only a direct-child `{http://www.w3.org/2000/09/xmldsig#}Signature` element on the
-    ///   decrypted `<Assertion>`.
+    ///   decrypted `<Assertion>`, and an inner assertion exceeding `max_xml_nodes` or
+    ///   `max_xml_depth` during candidate inspection collapses to [`Error::DecryptionFailed`] so
+    ///   multi-key and `rsa-1_5` implicit-rejection probing continue scanning.
     /// - **Case 2 (unsigned outer `Response` + signed plaintext `Assertion`):** The outer
     ///   wrapper is never deserialized; `response_id()` is `None`. Rejected if the outer
     ///   `Response` also contains a direct-child `EncryptedAssertion`.
@@ -741,7 +746,8 @@ impl ServiceProvider {
                     )
                     .map_err(Error::ParseSamlAssertion)?;
                 // Retained as defense-in-depth alongside the pre-parse inspection cap above
-                // (which already subtracts 1 for `roxmltree`'s synthetic document root node).
+                // (which already subtracts 1 for the synthetic document root node counted by
+                // `samael-crypto`'s XML parser and `deserialize_xml_bounded_strict_root`).
                 if xml_nodes > policy.max_xml_nodes {
                     return Err(Error::SignatureValidation(CryptoError::TooManyXmlNodes {
                         max: policy.max_xml_nodes,

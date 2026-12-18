@@ -1,9 +1,7 @@
 //! Single-parse XMLDSig template signing with quote-aware dual-range splicing.
 
-use roxmltree::Node;
-
 use samael_core::cert_encoding::encode_base64_compact;
-use samael_core::traits::{is_xml_whitespace, strip_utf8_bom};
+use samael_core::traits::is_xml_whitespace;
 
 use crate::SignaturePolicy;
 use crate::error::CryptoError;
@@ -12,10 +10,27 @@ use crate::rng::{EntropySource, SystemRng};
 use crate::signing::{self, Hasher};
 
 use super::c14n::{BoundedDigestSink, C14nBudget, C14nWorkspace, canonicalize};
-use super::parse::{
-    elem_qname, parse_prepared_xml, prepare_xml, scan_document, scan_start_tag_end,
-};
+use super::dom::{Node, parse_xml};
+use super::parse::scan_document;
 use super::verify::{ParsedSignature, for_each_signature};
+
+/// Scans an XML start tag beginning at `bytes[0]` (`b'<'`), returning `(gt_index, self_closing)`.
+fn scan_start_tag_end(bytes: &[u8]) -> Option<(usize, bool)> {
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate().skip(1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some((i, bytes[i - 1] == b'/')),
+            None => {}
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotState {
@@ -23,7 +38,7 @@ enum SlotState {
     Filled,
 }
 
-fn classify_slot(node: Node<'_, '_>) -> Result<SlotState, CryptoError> {
+fn classify_slot(node: Node<'_>) -> Result<SlotState, CryptoError> {
     let mut saw_non_ws = false;
     let mut saw_comment_or_pi = false;
     for child in node.children() {
@@ -63,7 +78,7 @@ enum SlotReplacement<'a> {
 }
 
 impl<'a> SlotReplacement<'a> {
-    fn from_node(input: &'a str, node: Node<'_, 'a>) -> Result<Self, CryptoError> {
+    fn from_node(input: &'a str, node: Node<'a>) -> Result<Self, CryptoError> {
         let raw = &input[node.range()];
         let (open_end, self_closing) = scan_start_tag_end(raw.as_bytes()).ok_or_else(|| {
             CryptoError::InvalidSignatureTemplate(
@@ -72,7 +87,7 @@ impl<'a> SlotReplacement<'a> {
         })?;
         if self_closing {
             let open_prefix = raw[..open_end - 1].trim_end_matches([' ', '\t', '\r', '\n']);
-            let qname = elem_qname(input, node);
+            let qname = node.qname();
             Ok(Self::SelfClosing { open_prefix, qname })
         } else {
             let close_start = raw
@@ -159,16 +174,15 @@ fn sign_xml_inner(
     policy: &SignaturePolicy,
     rng: &mut dyn EntropySource,
 ) -> Result<String, CryptoError> {
-    let prepared = prepare_xml(
+    let doc = parse_xml(
         xml,
         policy.max_xml_bytes,
         policy.max_xml_nodes,
         policy.max_xml_depth,
     )?;
-    let doc = parse_prepared_xml(&prepared, policy.max_xml_nodes)?;
     let scan = scan_document(&doc, policy.max_xml_depth)?;
 
-    let mut selected: Option<ParsedSignature<'_, '_>> = None;
+    let mut selected: Option<ParsedSignature<'_>> = None;
     for_each_signature(&doc, &scan, policy, |meta| {
         let is_empty = match (
             classify_slot(meta.digest_value)?,
@@ -226,11 +240,9 @@ fn sign_xml_inner(
     let sig_bytes = signing::sign_prehash(private_key, meta.sig_alg, si_digest.as_slice(), rng)?;
     let sv_b64 = encode_base64_compact(&sig_bytes);
 
-    // Splice into the original BOM-stripped input so untouched bare `\r` bytes and XML declaration
-    // whitespace remain verbatim; `prepare_xml` normalization is strictly 1-for-1 in byte length
-    // and preserves every UTF-8 boundary.
-    let input = strip_utf8_bom(xml);
-    debug_assert_eq!(input.len(), doc.input_text().len());
+    // Splice directly into the unmodified, single-BOM-stripped input so bare `\r` bytes and XML
+    // declaration whitespace remain verbatim.
+    let input = doc.input_text();
     let dv_range = meta.digest_value.range();
     let sv_range = meta.signature_value.range();
     if dv_range.end > sv_range.start {

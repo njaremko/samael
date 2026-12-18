@@ -4,8 +4,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use roxmltree::{Document, Node, NodeId};
-
 use samael_core::algorithms::{C14nAlgorithm, DigestAlgorithm, SignatureAlgorithm};
 use samael_core::ns::{
     SAML_ASSERTION_NS, SAML_METADATA_NS, SAML_PROTOCOL_NS, TRANSFORM_ENVELOPED, XML_DSIG_NS,
@@ -22,10 +20,11 @@ use super::c14n::{
     BoundedDigestSink, BoundedTeeSink, C14nBudget, C14nMode, C14nOptions, C14nWorkspace,
     PrefixList, canonicalize,
 };
+use super::dom::{Node, NodeId, XmlDoc, parse_xml_or_missing_signature};
 use super::parse::{
     DocumentScan, check_no_child_elements, check_no_non_ws_text, check_xml_len,
     decode_node_base64_bounded, decode_node_digest, extract_root_signature_certs_from_doc,
-    is_element_qname, parse_prepared_xml, prepare_xml_with_summary, scan_document, unprefixed_attr,
+    is_element_qname, scan_document, unprefixed_attr,
 };
 
 /// Maximum raw text length accepted for `<ds:DigestValue>` before base64 decoding (1 KiB).
@@ -91,22 +90,22 @@ impl SeenTargets {
 }
 
 /// Validated metadata for a single enveloped `<ds:Signature>` element.
-pub(crate) struct ParsedSignature<'a, 'input> {
-    pub(crate) sig: Node<'a, 'input>,
-    pub(crate) signed_info: Node<'a, 'input>,
-    pub(crate) digest_value: Node<'a, 'input>,
-    pub(crate) signature_value: Node<'a, 'input>,
+pub(crate) struct ParsedSignature<'a> {
+    pub(crate) sig: Node<'a>,
+    pub(crate) signed_info: Node<'a>,
+    pub(crate) digest_value: Node<'a>,
+    pub(crate) signature_value: Node<'a>,
     pub(crate) si_c14n: C14nAlgorithm,
     pub(crate) si_inclusive_prefixes: PrefixList<'a>,
     pub(crate) sig_alg: SignatureAlgorithm,
     pub(crate) ref_c14n_mode: C14nMode,
     pub(crate) ref_inclusive_prefixes: PrefixList<'a>,
     pub(crate) digest_alg: DigestAlgorithm,
-    pub(crate) target: Node<'a, 'input>,
+    pub(crate) target: Node<'a>,
     pub(crate) is_empty_uri: bool,
 }
 
-impl ParsedSignature<'_, '_> {
+impl ParsedSignature<'_> {
     pub(crate) fn ref_c14n_options(&self, max_depth: usize) -> C14nOptions<'_> {
         // Per XMLDSig §4.3.3.2, same-document references strip comments before transforms.
         C14nOptions {
@@ -137,8 +136,8 @@ impl ParsedSignature<'_, '_> {
     }
 }
 
-struct VerifiedSignatureCandidate<'a, 'input> {
-    meta: ParsedSignature<'a, 'input>,
+struct VerifiedSignatureCandidate<'a> {
+    meta: ParsedSignature<'a>,
     expected_digest: DigestBytes,
     sig_bytes: Vec<u8>,
 }
@@ -146,11 +145,11 @@ struct VerifiedSignatureCandidate<'a, 'input> {
 /// Validates every `<ds:Signature>` in `scan` against `policy` (count, cumulative references,
 /// grammar, and unique targets), invoking `on_sig` before recording each target so callers can
 /// enforce template checks ahead of duplicate-target errors.
-pub(crate) fn for_each_signature<'a, 'input>(
-    doc: &'a Document<'input>,
+pub(crate) fn for_each_signature<'a>(
+    doc: &'a XmlDoc<'a>,
     scan: &DocumentScan<'_>,
     policy: &SignaturePolicy,
-    mut on_sig: impl FnMut(ParsedSignature<'a, 'input>) -> Result<(), CryptoError>,
+    mut on_sig: impl FnMut(ParsedSignature<'a>) -> Result<(), CryptoError>,
 ) -> Result<(), CryptoError> {
     if scan.signature_nodes.is_empty() {
         return Err(CryptoError::MissingSignature);
@@ -165,7 +164,7 @@ pub(crate) fn for_each_signature<'a, 'input>(
     let mut total_references = 0usize;
     let mut seen_targets = SeenTargets::with_capacity(scan.signature_nodes.len());
     for &sig_id in &scan.signature_nodes {
-        let sig_node = doc.get_node(sig_id).expect("scanned NodeId exists");
+        let sig_node = doc.node(sig_id);
         let meta = parse_signature_structure(sig_node, scan, policy, &mut total_references)?;
         let target_id = meta.target.id();
         on_sig(meta)?;
@@ -176,10 +175,10 @@ pub(crate) fn for_each_signature<'a, 'input>(
     Ok(())
 }
 
-fn expect_dsig_child<'a, 'input>(
-    iter: &mut impl Iterator<Item = Node<'a, 'input>>,
+fn expect_dsig_child<'a>(
+    iter: &mut impl Iterator<Item = Node<'a>>,
     local: &str,
-) -> Result<Node<'a, 'input>, CryptoError> {
+) -> Result<Node<'a>, CryptoError> {
     let node = iter.next().ok_or(CryptoError::InvalidSignature)?;
     if !is_element_qname(node, XML_DSIG_NS, local) {
         return Err(CryptoError::InvalidSignature);
@@ -188,7 +187,7 @@ fn expect_dsig_child<'a, 'input>(
 }
 
 fn parse_c14n_method<'a>(
-    node: Node<'a, '_>,
+    node: Node<'a>,
     policy: &SignaturePolicy,
 ) -> Result<(C14nAlgorithm, PrefixList<'a>), CryptoError> {
     check_no_non_ws_text(node)?;
@@ -203,7 +202,7 @@ fn parse_c14n_method<'a>(
 }
 
 fn parse_inclusive_namespaces<'a>(
-    parent: Node<'a, '_>,
+    parent: Node<'a>,
     allow_inclusive_ns: bool,
 ) -> Result<PrefixList<'a>, CryptoError> {
     let mut children = parent.children().filter(Node::is_element);
@@ -226,12 +225,12 @@ fn parse_inclusive_namespaces<'a>(
 ///
 /// Validates transforms *before* checking `target_id == sig_parent.id()` so disallowed transforms
 /// (such as XPath/XSLT) consistently report [`CryptoError::TransformNotAllowed`].
-fn parse_signature_structure<'a, 'input>(
-    sig_node: Node<'a, 'input>,
+fn parse_signature_structure<'a>(
+    sig_node: Node<'a>,
     scan: &DocumentScan<'_>,
     policy: &SignaturePolicy,
     total_references: &mut usize,
-) -> Result<ParsedSignature<'a, 'input>, CryptoError> {
+) -> Result<ParsedSignature<'a>, CryptoError> {
     let sig_parent = sig_node
         .parent()
         .filter(Node::is_element)
@@ -255,7 +254,7 @@ fn parse_signature_structure<'a, 'input>(
     let c14n_method = expect_dsig_child(&mut si_children, "CanonicalizationMethod")?;
     let sig_method = expect_dsig_child(&mut si_children, "SignatureMethod")?;
 
-    let mut first_ref: Option<Node<'a, 'input>> = None;
+    let mut first_ref: Option<Node<'a>> = None;
     let mut ref_count = 0usize;
     for child in si_children {
         if !is_element_qname(child, XML_DSIG_NS, "Reference") {
@@ -364,7 +363,7 @@ fn parse_signature_structure<'a, 'input>(
 }
 
 fn parse_reference_transforms<'a>(
-    transforms: Node<'a, '_>,
+    transforms: Node<'a>,
     policy: &SignaturePolicy,
 ) -> Result<(C14nMode, PrefixList<'a>), CryptoError> {
     check_no_non_ws_text(transforms)?;
@@ -439,6 +438,10 @@ impl<'a> KeySource<'a> {
 /// counts, strictly validates and verifies **every** `<ds:Signature>` against `certs` (lazily
 /// extracting each certificate's public key after digest verification), enforces SAML
 /// enveloped-signature structural binding, and returns the canonicalized pre-digest XML.
+///
+/// XML 1.0, DTD, depth, node-count, attribute-count, and `ID`/`xml:id` errors precede
+/// [`CryptoError::MissingSignature`] even on unsigned documents, while
+/// [`CryptoError::EmptyCertificates`] precedes XML parsing (after the byte-length check).
 pub fn verify_and_extract_signed(
     xml: &str,
     certs: &[Certificate],
@@ -488,22 +491,24 @@ pub fn verify_and_extract_signed_with_keys(
 /// `<ds:Signature>`, [`CryptoError::TooManyCertificates`] if the embedded certificate count
 /// exceeds `max_certs`, [`CryptoError::InvalidCertificate`] if an embedded certificate is
 /// malformed, or [`CryptoError::EmptyCertificates`] if `<ds:KeyInfo>` contains no certificates.
+///
+/// XML 1.0, DTD, depth, node-count, attribute-count, and `ID`/`xml:id` errors precede
+/// [`CryptoError::MissingSignature`] even on unsigned documents, while
+/// [`CryptoError::EmptyCertificates`] follows [`CryptoError::MissingSignature`] and
+/// [`CryptoError::TooManySignatures`].
 pub fn verify_and_extract_self_signed(
     xml: &str,
     max_certs: usize,
     policy: &SignaturePolicy,
 ) -> Result<(VerifiedXml, Certificate), CryptoError> {
-    let (prepared, summary) = prepare_xml_with_summary(
+    let doc = parse_xml_or_missing_signature(
         xml,
         policy.max_xml_bytes,
         policy.max_xml_nodes,
         policy.max_xml_depth,
+        false,
+        true,
     )?;
-    if summary.root_closed && !summary.saw_signature && !summary.saw_id_attr {
-        return Err(CryptoError::MissingSignature);
-    }
-    let normalized = prepared.into_normalized();
-    let doc = parse_prepared_xml(&normalized, policy.max_xml_nodes)?;
     let scan = scan_document(&doc, policy.max_xml_depth)?;
     if scan.signature_nodes.len() > policy.max_signatures {
         return Err(CryptoError::TooManySignatures {
@@ -535,35 +540,28 @@ fn with_scanned_doc<R>(
     source: &KeySource<'_>,
     policy: &SignaturePolicy,
     allow_encrypted: bool,
-    f: impl for<'a> FnOnce(&'a Document<'a>, DocumentScan<'a>) -> Result<R, CryptoError>,
+    f: impl for<'a> FnOnce(&'a XmlDoc<'a>, DocumentScan<'a>) -> Result<R, CryptoError>,
 ) -> Result<R, CryptoError> {
     check_xml_len(xml, policy.max_xml_bytes)?;
     if source.is_empty() {
         return Err(CryptoError::EmptyCertificates);
     }
 
-    let (prepared, summary) = prepare_xml_with_summary(
+    let doc = parse_xml_or_missing_signature(
         xml,
         policy.max_xml_bytes,
         policy.max_xml_nodes,
         policy.max_xml_depth,
+        allow_encrypted,
+        true,
     )?;
-    if summary.root_closed
-        && !summary.saw_signature
-        && !(allow_encrypted && summary.saw_encrypted_assertion)
-        && !summary.saw_id_attr
-    {
-        return Err(CryptoError::MissingSignature);
-    }
-    let normalized = prepared.into_normalized();
-    let doc = parse_prepared_xml(&normalized, policy.max_xml_nodes)?;
     let scan = scan_document(&doc, policy.max_xml_depth)?;
     f(&doc, scan)
 }
 
-fn verify_scanned_doc<'a>(
-    doc: &'a Document<'a>,
-    scan: DocumentScan<'a>,
+fn verify_scanned_doc(
+    doc: &XmlDoc<'_>,
+    scan: DocumentScan<'_>,
     source: &KeySource<'_>,
     policy: &SignaturePolicy,
 ) -> Result<VerifiedXml, CryptoError> {
@@ -711,9 +709,8 @@ fn verify_scanned_doc<'a>(
         xml,
         root_was_signed,
         matched_cert_index: primary_matched_cert_index,
-        root_local_name: intern_root_local_name(extracted.tag_name().name()),
+        root_local_name: intern_root_local_name(extracted.local_name()),
         root_namespace: extracted
-            .tag_name()
             .namespace()
             .filter(|ns| !ns.is_empty())
             .map(intern_root_namespace),
@@ -747,13 +744,13 @@ fn intern_root_namespace(ns: &str) -> Cow<'static, str> {
     }
 }
 
-fn is_direct_assertion(root: Node<'_, '_>, node: Node<'_, '_>) -> bool {
+fn is_direct_assertion(root: Node<'_>, node: Node<'_>) -> bool {
     node.parent() == Some(root) && is_element_qname(node, SAML_ASSERTION_NS, "Assertion")
 }
 
 fn select_primary_signature(
-    root: Node<'_, '_>,
-    candidates: &[VerifiedSignatureCandidate<'_, '_>],
+    root: Node<'_>,
+    candidates: &[VerifiedSignatureCandidate<'_>],
 ) -> Result<(usize, bool), CryptoError> {
     if let Some(idx) = candidates
         .iter()

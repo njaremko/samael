@@ -11,7 +11,8 @@ use samael_core::ns::{
 use samael_core::timing::{IssueInstantStatus, TimingPolicy};
 use samael_core::traits::{
     ParseError, ToXml, XmlWriteError, XmlWriter, deserialize_xml_bounded,
-    deserialize_xml_bounded_strict_root, is_valid_ncname, non_empty_trimmed, trim_xml_ws,
+    deserialize_xml_bounded_strict_root, is_valid_ncname, non_empty_trimmed, reserve_capped,
+    trim_xml_ws,
 };
 use samael_core::url::percent_decode_form_strict;
 use samael_crypto::{
@@ -328,12 +329,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
                     ))));
                 }
             };
-            let needed = inflated.len() + n;
-            if needed > inflated.capacity() {
-                let doubled = inflated.capacity().max(256).saturating_mul(2).min(cap);
-                let target = doubled.max(needed);
-                inflated.reserve_exact(target - inflated.len());
-            }
+            reserve_capped(&mut inflated, n, 256, cap);
             inflated.extend_from_slice(&buf[..n]);
         }
         if inflated.len() > max_bytes {

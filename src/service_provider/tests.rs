@@ -18,11 +18,11 @@ use samael_core::algorithms::{
     DEFAULT_ALLOWED_DIGEST_ALGORITHMS, DEFAULT_ALLOWED_SIGNATURE_ALGORITHMS,
 };
 use samael_core::ns::{
-    DEFAULT_MAX_XML_BYTES, DEFAULT_MAX_XML_DEPTH, XMLENC_AES128_CBC, XMLENC_AES128_GCM,
-    XMLENC_AES192_CBC, XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_RSA_1_5,
-    XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
+    DEFAULT_MAX_XML_BYTES, DEFAULT_MAX_XML_DEPTH, SAML_ASSERTION_NS, XMLENC_AES128_CBC,
+    XMLENC_AES128_GCM, XMLENC_AES192_CBC, XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM,
+    XMLENC_RSA_1_5, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
 };
-use samael_core::traits::{ParseError, ToXml};
+use samael_core::traits::{ParseError, ToXml, deserialize_xml_bounded_strict_root};
 use samael_core::url::{UrlError, percent_decode_form_strict, split_uri_query_fragment};
 use samael_crypto::{
     Certificate, CryptoError, KeyAlgorithm, PrivateKey, SUPPORTED_ENCRYPTION_METHODS, SecretString,
@@ -4650,6 +4650,58 @@ fn test_on_or_after_expired_at_saturates_at_timestamp_max() {
     assert_eq!(on_or_after_expired_at(before_max, skew, before_max), None);
 }
 
+#[hegel::test]
+fn prop_on_or_after_expired_at_matches_i128_oracle(tc: hegel::TestCase) {
+    use super::response::on_or_after_expired_at;
+    use hegel::generators as gs;
+
+    let min_ns = Timestamp::MIN.as_nanosecond();
+    let max_ns = Timestamp::MAX.as_nanosecond();
+    let draw_ts = |tag: &str| {
+        let ns = match tc.draw(gs::integers::<u8>().min_value(0).max_value(4)) {
+            0 => min_ns,
+            1 => min_ns + 1,
+            2 => max_ns - 1,
+            3 => max_ns,
+            _ => tc.draw(gs::integers::<i128>().min_value(min_ns).max_value(max_ns)),
+        };
+        let ts = Timestamp::from_nanosecond(ns).expect("bounded within Timestamp::MIN..=MAX");
+        tc.note(&format!("{tag}={ts} ({ns}ns)"));
+        ts
+    };
+
+    let not_on_or_after = draw_ts("not_on_or_after");
+    let max_skew_secs = tc.draw(gs::integers::<i64>().min_value(0).max_value(i64::MAX));
+    let max_skew_subsec = tc.draw(gs::integers::<i32>().min_value(0).max_value(999_999_999));
+    let max_skew = SignedDuration::new(max_skew_secs, max_skew_subsec);
+    let now = if tc.draw(gs::booleans()) {
+        draw_ts("now")
+    } else {
+        // Probe the exact +/- 1 ns boundary around the saturated expiry.
+        let sum_ns = not_on_or_after
+            .as_nanosecond()
+            .saturating_add(max_skew.as_nanos())
+            .clamp(min_ns, max_ns);
+        let delta = tc.draw(gs::integers::<i128>().min_value(-1).max_value(1));
+        Timestamp::from_nanosecond((sum_ns + delta).clamp(min_ns, max_ns))
+            .expect("clamped within Timestamp::MIN..=MAX")
+    };
+
+    let expected_ns = not_on_or_after
+        .as_nanosecond()
+        .checked_add(max_skew.as_nanos())
+        .expect("Timestamp + SignedDuration fits in i128")
+        .min(max_ns);
+    let expected_expiry = Timestamp::from_nanosecond(expected_ns)
+        .expect("non-negative skew keeps expiry in Timestamp::MIN..=MAX");
+    let expected = (expected_ns <= now.as_nanosecond()).then_some(expected_expiry);
+
+    assert_eq!(
+        on_or_after_expired_at(not_on_or_after, max_skew, now),
+        expected
+    );
+}
+
 #[test]
 fn test_r13_hash_case1b_unbound_prefix_xml_ws_and_post_errors() {
     use std::collections::hash_map::DefaultHasher;
@@ -4862,5 +4914,77 @@ fn test_idp_metadata_cert_cap_and_xml_ws_trimming() {
     assert!(matches!(
         req_nbsp.to_signed_xml(&creds),
         Err(SignXmlError::Crypto(_))
+    ));
+}
+
+#[test]
+fn test_case_1b_max_xml_nodes_boundary() {
+    let now = ts("2025-03-04T21:05:00Z");
+    let dec_key = idp_private_key();
+    let meta = idp_metadata_with_cert(IDP_ENTITY_ID, &idp_cert_b64());
+    // Pad the inner assertion with extra elements so its element count strictly exceeds the
+    // outer signed Response's DOM node count (~39 nodes).
+    let extra_attrs = r#"<saml:Attribute Name="a"/>"#.repeat(64);
+    let assertion_xml = sample_assertion_xml(
+        "a-1b-nodes",
+        "2025-03-04T21:05:00Z",
+        Some("req-1b-nodes"),
+        &default_conditions_xml(),
+        default_authn_statement_xml(),
+    )
+    .replace(
+        "</saml:Assertion>",
+        &format!(
+            "<saml:AttributeStatement>{extra_attrs}</saml:AttributeStatement></saml:Assertion>"
+        ),
+    );
+    let (_, node_count, _) = deserialize_xml_bounded_strict_root::<Assertion>(
+        &assertion_xml,
+        DEFAULT_MAX_XML_BYTES,
+        &["Assertion"],
+        SAML_ASSERTION_NS,
+    )
+    .unwrap();
+    let elem_count = node_count - 1;
+    assert_eq!(elem_count, 77);
+
+    let (cek, ct) = encrypt_gcm::<Aes256Gcm>(32, &assertion_xml);
+    let encrypted = wrap_encrypted_assertion_oaep256(
+        &rsa_wrap_oaep_sha256(&dec_key, &cek),
+        XMLENC_AES256_GCM,
+        &ct,
+    );
+    let signed_response = sign_after_first_issuer(
+        &sample_response_xml(
+            "r-1b-nodes",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            Some("req-1b-nodes"),
+            &encrypted,
+        ),
+        "r-1b-nodes",
+    );
+
+    let build_sp = |max_xml_nodes: u32| {
+        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .decryption(DecryptionConfig::new(dec_key.clone()).unwrap())
+            .signature_policy(SignaturePolicy::default().with_max_xml_nodes(max_xml_nodes))
+            .build_with_idp(meta.clone())
+            .unwrap()
+    };
+
+    // Case 1b subtracts 1 for the synthetic document root node during candidate inspection, so
+    // `elem_count + 1` succeeds and `elem_count` collapses to `Error::DecryptionFailed`.
+    let verified = build_sp(elem_count + 1)
+        .parse_xml_response_at(&signed_response, ExpectedRequest::One("req-1b-nodes"), now)
+        .unwrap();
+    assert_eq!(verified.assertion_id(), "a-1b-nodes");
+    assert!(matches!(
+        build_sp(elem_count).parse_xml_response_at(
+            &signed_response,
+            ExpectedRequest::One("req-1b-nodes"),
+            now
+        ),
+        Err(Error::DecryptionFailed)
     ));
 }

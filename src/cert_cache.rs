@@ -399,7 +399,7 @@ mod tests {
         }
     }
 
-    #[hegel::test(test_cases = 48)]
+    #[hegel::test]
     fn metadata_cert_cache_matches_reference_oracle(tc: TestCase) {
         const PROTOCOLS: &[Option<&str>] = &[
             None,
@@ -590,7 +590,7 @@ mod tests {
         }
     }
 
-    #[hegel::test(test_cases = 32)]
+    #[hegel::test]
     fn metadata_cert_cache_enforces_max_certs_cap(tc: TestCase) {
         let fix = fixtures();
         let role_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));

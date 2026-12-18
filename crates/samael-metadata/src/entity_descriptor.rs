@@ -127,6 +127,13 @@ impl ToXml for EntityDescriptorType {
 const ENTITIES_DESCRIPTOR_NAME: &str = "md:EntitiesDescriptor";
 
 /// SAML 2.0 `<md:EntitiesDescriptor>` aggregate containing entity or nested entities descriptors.
+///
+/// # Note
+///
+/// This type implements an iterative [`Drop`] to prevent stack overflow on deeply nested trees.
+/// Because of the custom `Drop` implementation, Rust disables `..Default::default()` struct update
+/// syntax and partial moves; construct and assign fields on a `mut` binding instead
+/// (for example, `let mut d = EntitiesDescriptor::default();`).
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct EntitiesDescriptor {
     /// Optional document-unique XML identifier (`ID`).
@@ -466,7 +473,7 @@ impl EntityDescriptor {
     /// `protocolSupportEnumeration` is present and excludes SAML 2.0).
     ///
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
-    /// (unlike `ServiceProvider::idp_sso_url_at`).
+    /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     ///
     /// **Note:** Unlike [`Self::sso_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
@@ -480,7 +487,7 @@ impl EntityDescriptor {
     /// `protocolSupportEnumeration` is present and excludes SAML 2.0).
     ///
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
-    /// (unlike `ServiceProvider::idp_sso_url_at`).
+    /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     ///
     /// **Note:** Unlike [`Self::slo_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
@@ -494,7 +501,7 @@ impl EntityDescriptor {
     /// `validUntil` is at or before `now`.
     ///
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
-    /// (unlike `ServiceProvider::idp_sso_url_at`).
+    /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
     pub fn sso_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
         self.idp_binding_location(Some(now), |d| {
@@ -507,7 +514,7 @@ impl EntityDescriptor {
     /// `validUntil` is at or before `now`.
     ///
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
-    /// (unlike `ServiceProvider::idp_sso_url_at`).
+    /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
     pub fn slo_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
         self.idp_binding_location(Some(now), |d| {
@@ -2212,19 +2219,19 @@ mod test {
 
         use super::super::{EntitiesDescriptor, EntityDescriptor, EntityDescriptorType};
 
-        const TS_POOL: &[i64] = &[
-            1_700_000_000,
-            1_700_001_000,
-            1_700_002_000,
-            1_700_003_000,
-            1_700_004_000,
+        const TS_POOL: &[Timestamp] = &[
+            Timestamp::MIN,
+            Timestamp::constant(1_700_000_000, 0),
+            Timestamp::constant(1_700_001_000, 0),
+            Timestamp::constant(1_700_002_000, 0),
+            Timestamp::constant(1_700_003_000, 0),
+            Timestamp::constant(1_700_004_000, 0),
+            Timestamp::MAX,
         ];
 
         fn draw_opt_ts(tc: &TestCase) -> Option<Timestamp> {
-            tc.draw_silent(gs::booleans()).then(|| {
-                let secs = tc.draw_silent(gs::sampled_from(TS_POOL));
-                Timestamp::new(secs, 0).unwrap()
-            })
+            tc.draw_silent(gs::booleans())
+                .then(|| tc.draw_silent(gs::sampled_from(TS_POOL)))
         }
 
         fn draw_entities(
@@ -2313,7 +2320,7 @@ mod test {
                 .by_ref()
                 .map(|(ed, v)| (ed.entity_id.as_deref().unwrap().to_owned(), v))
                 .collect();
-            assert_eq!(actual, expected);
+            assert_eq!(actual, expected, "root: {root:?}");
             assert_eq!(iter.next(), None);
             assert_eq!(iter.next(), None);
 
@@ -2323,7 +2330,7 @@ mod test {
                 .map(|ed| ed.entity_id.as_deref().unwrap())
                 .collect();
             let expected_ids: Vec<&str> = expected.iter().map(|(id, _)| id.as_str()).collect();
-            assert_eq!(actual_ids, expected_ids);
+            assert_eq!(actual_ids, expected_ids, "root: {root:?}");
             assert_eq!(id_iter.next(), None);
 
             let wrapped = EntityDescriptorType::EntitiesDescriptor(Box::new(root));
@@ -2332,8 +2339,15 @@ mod test {
                 .by_ref()
                 .map(|(ed, v)| (ed.entity_id.as_deref().unwrap().to_owned(), v))
                 .collect();
-            assert_eq!(wrapped_actual, expected);
+            assert_eq!(wrapped_actual, expected, "root: {wrapped:?}");
             assert_eq!(wrapped_iter.next(), None);
+        }
+
+        #[hegel::test]
+        fn entity_descriptor_from_xml_never_panics(tc: TestCase) {
+            let input = tc.draw(gs::text().max_size(256));
+            let _ = EntityDescriptor::from_xml_with_max_bytes(&input, input.len());
+            let _ = EntitiesDescriptor::from_xml_with_max_bytes(&input, input.len());
         }
     }
 }

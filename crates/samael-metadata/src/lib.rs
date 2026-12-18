@@ -410,7 +410,7 @@ impl IdpSsoDescriptor {
     /// Unlike [`Self::sso_binding_location_at`], this method ignores `self.valid_until`, any
     /// enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`] `valid_until`, and
     /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
-    /// from the metadata XML (unlike `ServiceProvider::idp_sso_url_at`).
+    /// from the metadata XML (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
     pub fn sso_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
         self.single_sign_on_services
@@ -426,7 +426,7 @@ impl IdpSsoDescriptor {
     /// Unlike [`Self::slo_binding_location_at`], this method ignores `self.valid_until`, any
     /// enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`] `valid_until`, and
     /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
-    /// from the metadata XML (unlike `ServiceProvider::idp_sso_url_at`).
+    /// from the metadata XML (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
     pub fn slo_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
         self.single_logout_services
@@ -441,7 +441,7 @@ impl IdpSsoDescriptor {
     ///
     /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
     /// `valid_until` (or use [`EntityDescriptor::sso_binding_location_at`]). The returned
-    /// `Location` string is raw and unvalidated (unlike `ServiceProvider::idp_sso_url_at`).
+    /// `Location` string is raw and unvalidated (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
     pub fn sso_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
         if self.is_active_saml2_at(now) {
@@ -457,7 +457,7 @@ impl IdpSsoDescriptor {
     ///
     /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
     /// `valid_until` (or use [`EntityDescriptor::slo_binding_location_at`]). The returned
-    /// `Location` string is raw and unvalidated (unlike `ServiceProvider::idp_sso_url_at`).
+    /// `Location` string is raw and unvalidated (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
     pub fn slo_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
         if self.is_active_saml2_at(now) {

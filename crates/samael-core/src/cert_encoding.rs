@@ -492,7 +492,7 @@ mod tests {
             let _ = decode_base64_xml_bounded(&input, max_bytes);
         }
 
-        #[hegel::test(test_cases = 40)]
+        #[hegel::test]
         fn decode_base64_xml_bounded_streaming_boundary_round_trip(tc: TestCase) {
             let len = tc.draw(one_of!(
                 gs::integers::<usize>().max_value(16),
@@ -572,7 +572,7 @@ mod tests {
             ));
         }
 
-        #[hegel::test(test_cases = 40)]
+        #[hegel::test]
         fn decode_base64_xml_bounded_rejects_midstream_padding(tc: TestCase) {
             let len = tc.draw(one_of!(
                 gs::sampled_from(&[1usize, 2, 4, 5, 3070, 3071, 6142, 6143][..]),

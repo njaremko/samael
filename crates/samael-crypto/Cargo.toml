@@ -28,7 +28,7 @@ samael-core = { workspace = true }
 base64 = { workspace = true }
 jiff = { workspace = true }
 thiserror = { workspace = true }
-roxmltree = { workspace = true }
+quick-xml = { workspace = true }
 rsa = { workspace = true }
 p256 = { workspace = true }
 p384 = { workspace = true }

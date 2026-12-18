@@ -703,5 +703,19 @@ mod tests {
                 );
             }
         }
+
+        #[hegel::test]
+        fn truncate_millis_truncates_toward_epoch_and_is_idempotent(tc: TestCase) {
+            let ns = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(Timestamp::MIN.as_nanosecond())
+                    .max_value(Timestamp::MAX.as_nanosecond()),
+            );
+            let ts = Timestamp::from_nanosecond(ns).unwrap();
+            let truncated = truncate_millis(ts);
+            assert_eq!(truncated.subsec_nanosecond() % 1_000_000, 0);
+            assert_eq!(truncated.as_nanosecond(), (ns / 1_000_000) * 1_000_000);
+            assert_eq!(truncate_millis(truncated), truncated);
+        }
     }
 }

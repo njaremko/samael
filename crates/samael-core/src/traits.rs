@@ -1,5 +1,6 @@
 //! XML serialization/deserialization traits, stack-buffered timestamps, and shared helpers.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -11,6 +12,7 @@ use std::thread::LocalKey;
 use jiff::Timestamp;
 #[cfg(any(test, feature = "__test-utils"))]
 use quick_xml::Reader;
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Writer, XmlVersion};
@@ -577,9 +579,8 @@ impl<'de> Deserialize<'de> for IgnoredElement {
 }
 
 /// Strips at most one leading UTF-8 BOM (`\u{FEFF}`) from `xml`.
-#[doc(hidden)]
 #[inline]
-pub fn strip_utf8_bom(xml: &str) -> &str {
+fn strip_utf8_bom(xml: &str) -> &str {
     xml.strip_prefix('\u{FEFF}').unwrap_or(xml)
 }
 
@@ -594,25 +595,24 @@ pub fn prepare_xml_str(xml: &str) -> Result<&str, ParseError> {
             ch as u32
         )));
     }
-    validate_xml_prolog(input)?;
+    validate_xml_prolog(input).map_err(PrologError::into_parse_error)?;
     Ok(input)
 }
 
 /// Error returned by [`validate_xml_prolog`].
-#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum PrologError {
+enum PrologError {
     #[error("XML DOCTYPE / DTD declarations are not allowed")]
     DtdNotAllowed,
     #[error("invalid XML declaration or prolog: {0}")]
     InvalidDeclaration(String),
 }
 
-impl From<PrologError> for ParseError {
-    fn from(err: PrologError) -> Self {
-        match err {
-            PrologError::DtdNotAllowed => Self::DtdNotAllowed,
-            PrologError::InvalidDeclaration(msg) => Self::InvalidXmlDeclaration(msg),
+impl PrologError {
+    fn into_parse_error(self) -> ParseError {
+        match self {
+            Self::DtdNotAllowed => ParseError::DtdNotAllowed,
+            Self::InvalidDeclaration(msg) => ParseError::InvalidXmlDeclaration(msg),
         }
     }
 }
@@ -624,9 +624,8 @@ pub const fn is_xml_ws_byte(b: u8) -> bool {
 }
 
 /// Advances `idx` past any contiguous XML 1.0 whitespace bytes in `bytes`.
-#[doc(hidden)]
 #[inline]
-pub fn skip_xml_ws(bytes: &[u8], idx: &mut usize) {
+fn skip_xml_ws(bytes: &[u8], idx: &mut usize) {
     while let Some(&b) = bytes.get(*idx) {
         if !is_xml_ws_byte(b) {
             break;
@@ -686,7 +685,8 @@ fn is_valid_xml_char_code(code: u32) -> bool {
 
 /// Validates and resolves an XML 1.0 predefined entity or character reference body
 /// (the bytes between `&` and `;`).
-pub(crate) fn resolve_xml_general_ref(name: &[u8]) -> Result<char, ParseError> {
+#[doc(hidden)]
+pub fn resolve_xml_general_ref(name: &[u8]) -> Result<char, ParseError> {
     match name {
         b"amp" => return Ok('&'),
         b"lt" => return Ok('<'),
@@ -752,26 +752,101 @@ fn validate_xml_attr_value_refs(raw_val: &[u8]) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Parsed `xmlns` namespace declaration attribute name.
+/// Returns the byte offset of borrowed slice `sub` within `input` (or `0` when `sub` is empty).
+///
+/// # Panics
+///
+/// Panics if a non-empty `sub` does not start at or after `input.as_ptr()`.
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum XmlnsKey<'a> {
-    /// Default namespace declaration (`xmlns`).
-    Default,
-    /// Prefixed namespace declaration (`xmlns:<prefix>`). The inner slice is empty for a
-    /// malformed `xmlns:` attribute.
-    Prefix(&'a [u8]),
+#[must_use]
+#[inline]
+pub fn input_offset(input: &str, sub: &str) -> usize {
+    if sub.is_empty() {
+        return 0;
+    }
+    let start = (sub.as_ptr() as usize)
+        .checked_sub(input.as_ptr() as usize)
+        .expect("borrowed XML slice lies within input");
+    debug_assert!(
+        start
+            .checked_add(sub.len())
+            .is_some_and(|end| end <= input.len())
+    );
+    start
 }
 
-/// Parses an XML attribute name as an `xmlns` or `xmlns:*` declaration.
+/// Re-borrows `sub` with `input`'s lifetime `'a` when `sub` is a subslice of `input`.
+#[doc(hidden)]
+#[must_use]
+#[inline]
+pub fn borrow_input_str<'a>(input: &'a str, sub: &str) -> &'a str {
+    let start = input_offset(input, sub);
+    let borrowed = &input[start..start + sub.len()];
+    debug_assert_eq!(borrowed, sub);
+    borrowed
+}
+
+/// Re-borrows `sub` as a `&'a str` slice of `input` in O(1) when `sub` lies within `input` on
+/// UTF-8 character boundaries, returning `Some("")` when `sub` is empty.
+#[doc(hidden)]
+#[must_use]
+#[inline]
+pub fn borrow_input_bytes<'a>(input: &'a str, sub: &[u8]) -> Option<&'a str> {
+    if sub.is_empty() {
+        return Some("");
+    }
+    let start = (sub.as_ptr() as usize).checked_sub(input.as_ptr() as usize)?;
+    input.get(start..start.checked_add(sub.len())?)
+}
+
+/// Normalizes an XML 1.0 attribute value, resolving built-in and character references.
 #[doc(hidden)]
 #[inline]
-pub fn parse_xmlns_prefix(key: &[u8]) -> Option<XmlnsKey<'_>> {
-    if key == b"xmlns" {
-        Some(XmlnsKey::Default)
+pub fn normalize_xml_attr<'a>(attr: &Attribute<'a>) -> Result<Cow<'a, str>, ParseError> {
+    attr.normalized_value_with(XmlVersion::Implicit1_0, 1, resolve_xml_entity)
+        .map_err(|err| ParseError::InvalidValue(err.to_string()))
+}
+
+const fn capped_reserve_additional(
+    len: usize,
+    cap: usize,
+    additional: usize,
+    min_cap: usize,
+    max_cap: usize,
+) -> usize {
+    let needed = len.saturating_add(additional);
+    let grown = if cap == 0 {
+        min_cap
     } else {
-        key.strip_prefix(b"xmlns:").map(XmlnsKey::Prefix)
+        cap.saturating_mul(2)
+    };
+    let capped = if grown < max_cap { grown } else { max_cap };
+    let target = if capped > needed { capped } else { needed };
+    target - len
+}
+
+/// Reserves space for at least `additional` more elements in `vec`, starting from `min_cap` on
+/// first allocation and doubling up to `max_cap` (or `vec.len() + additional` when larger).
+#[doc(hidden)]
+#[inline]
+pub fn reserve_capped<T>(vec: &mut Vec<T>, additional: usize, min_cap: usize, max_cap: usize) {
+    if vec.capacity() - vec.len() >= additional {
+        return;
     }
+    let extra = capped_reserve_additional(vec.len(), vec.capacity(), additional, min_cap, max_cap);
+    vec.reserve_exact(extra);
+}
+
+/// Reserves space for at least `additional` more bytes in `buf`, starting from `min_cap` on first
+/// allocation and doubling up to `max_cap` (or `buf.len() + additional` when larger).
+#[doc(hidden)]
+#[inline]
+pub fn reserve_str_capped(buf: &mut String, additional: usize, min_cap: usize, max_cap: usize) {
+    if buf.capacity() - buf.len() >= additional {
+        return;
+    }
+    let extra = capped_reserve_additional(buf.len(), buf.capacity(), additional, min_cap, max_cap);
+    buf.reserve_exact(extra);
 }
 
 /// Validates an XML Namespaces 1.0 `QName` (`NCName` or `NCName:NCName`), returning
@@ -792,8 +867,10 @@ fn is_valid_qname(bytes: &[u8]) -> Result<(Option<&str>, &str), ParseError> {
 
 const SMALL_ATTR_SCAN_LIMIT: usize = 16;
 
+/// Pass-through hasher for pre-hashed 64-bit keys in internal hash maps.
+#[doc(hidden)]
 #[derive(Default)]
-struct IdentityHasher(u64);
+pub struct IdentityHasher(u64);
 
 impl Hasher for IdentityHasher {
     fn finish(&self) -> u64 {
@@ -831,8 +908,13 @@ impl AttrScratch {
         Self::default()
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Clears all recorded entries while reusing backing storage (dropping oversized byte buffers
+    /// immediately and shrinking oversized hash buckets after repeated small tags).
+    pub fn clear(&mut self) {
         self.bytes.clear();
+        if self.bytes.capacity() > 64 * 1024 {
+            self.bytes = Vec::new();
+        }
         self.spans.clear();
         if self.hashed {
             self.next.clear();
@@ -902,7 +984,12 @@ impl AttrScratch {
         self.insert_parts(key, &[])
     }
 
-    pub(crate) fn insert_pair(&mut self, ns_id: u32, local: &[u8]) -> bool {
+    /// Inserts a `(ns_id, local)` expanded attribute-name key, returning `true` if it was not
+    /// already present.
+    ///
+    /// Callers must call [`Self::clear`] before switching between `insert` and `insert_pair` so
+    /// raw attribute-name keys cannot mix with `(ns_id, local)` keys.
+    pub fn insert_pair(&mut self, ns_id: u32, local: &[u8]) -> bool {
         self.insert_parts(&ns_id.to_ne_bytes(), local)
     }
 }
@@ -911,14 +998,14 @@ impl AttrScratch {
 /// literal uniqueness via `scratch`, attribute/namespace bounds, reserved `xmlns` rules,
 /// literal `<` rejection, and entity/character references), invoking `on_xmlns` for each
 /// `xmlns`/`xmlns:*` declaration (passing `None` for the default `xmlns` declaration or
-/// `Some(prefix)` for `xmlns:prefix`, along with its normalized URI) and `on_attr` for each
-/// remaining attribute. Returns `((elem_prefix, elem_local), own_xmlns)`.
+/// `Some(prefix)` for `xmlns:prefix`, along with its normalized URI as `Cow<'t, str>`) and
+/// `on_attr` for each remaining attribute. Returns `((elem_prefix, elem_local), own_xmlns)`.
 #[doc(hidden)]
 pub fn visit_valid_start_tag_attrs<'t>(
     tag: &'t BytesStart<'_>,
     in_scope_xmlns: usize,
     scratch: &mut AttrScratch,
-    mut on_xmlns: impl FnMut(Option<&'t str>, &str) -> Result<(), ParseError>,
+    mut on_xmlns: impl FnMut(Option<&'t str>, Cow<'t, str>) -> Result<(), ParseError>,
     mut on_attr: impl FnMut(Option<&'t str>, &'t str, Attribute<'t>) -> Result<(), ParseError>,
 ) -> Result<((Option<&'t str>, &'t str), usize), ParseError> {
     scratch.clear();
@@ -992,9 +1079,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
                 )));
             }
             validate_xml_attr_value_refs(&attr.value)?;
-            let uri = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
+            let uri = normalize_xml_attr(&attr)?;
             match (xmlns_prefix, uri.as_ref()) {
                 (Some(_), "") => {
                     return Err(ParseError::InvalidValue(
@@ -1014,7 +1099,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
                 }
                 _ => {}
             }
-            on_xmlns(xmlns_prefix, &uri)?;
+            on_xmlns(xmlns_prefix, uri)?;
         } else {
             validate_xml_attr_value_refs(&attr.value)?;
             on_attr(prefix, local, attr)?;
@@ -1225,8 +1310,7 @@ fn parse_xml_decl(bytes: &[u8]) -> Result<usize, PrologError> {
 /// unclosed comments/PIs, `<!DOCTYPE` declarations, and unexpected markup or text before the
 /// root element. Empty or whitespace-only inputs return `Ok(())` so the caller's parser reports
 /// the missing root element.
-#[doc(hidden)]
-pub fn validate_xml_prolog(input: &str) -> Result<(), PrologError> {
+fn validate_xml_prolog(input: &str) -> Result<(), PrologError> {
     let bytes = input.as_bytes();
     let mut idx = 0;
 
@@ -1268,12 +1352,13 @@ pub fn validate_xml_prolog(input: &str) -> Result<(), PrologError> {
             let body = &after_pi[..end_rel];
             check_pi_target(body).map_err(|msg| PrologError::InvalidDeclaration(msg.to_owned()))?;
             idx += 2 + end_rel + 2;
-        } else if rest
-            .get(..9)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!DOCTYPE"))
-        {
-            return Err(PrologError::DtdNotAllowed);
         } else if rest.starts_with(b"<!") {
+            let prefix_len = rest.len().min(9);
+            if prefix_len >= 3
+                && rest[..prefix_len].eq_ignore_ascii_case(&b"<!DOCTYPE"[..prefix_len])
+            {
+                return Err(PrologError::DtdNotAllowed);
+            }
             return Err(PrologError::InvalidDeclaration(
                 "unexpected markup declaration in XML prolog".to_owned(),
             ));
@@ -1477,8 +1562,8 @@ pub fn deserialize_xml_bounded_with_root<T: DeserializeOwned>(
 /// prefixed attribute.
 ///
 /// Returns `(value, node_count, max_depth)`, where `node_count` is `elem_count.saturating_add(1)`
-/// (matching `roxmltree`'s synthetic `Root` node) and `max_depth` is the peak element nesting
-/// depth.
+/// (counting the synthetic document root node to match `samael-crypto`'s XML parser) and
+/// `max_depth` is the peak element nesting depth.
 #[doc(hidden)]
 pub fn deserialize_xml_bounded_strict_root<T: DeserializeOwned>(
     xml: &str,
@@ -1662,6 +1747,8 @@ mod tests {
             "text<root/>",
             "<![CDATA[x]]><root/>",
             "<!ELEMENT root EMPTY><root/>",
+            "<!",
+            "<!Dog>",
         ] {
             assert!(
                 matches!(
@@ -1677,6 +1764,9 @@ mod tests {
             "<!doctype foo><root/>",
             r#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY e "x">]><root/>"#,
             "<!-- ok --> <!DOCTYPE foo SYSTEM \"a.dtd\"><root/>",
+            "<!D",
+            "<!DO",
+            "<!doctyp",
         ] {
             assert_eq!(
                 validate_xml_prolog(dtd),
@@ -2858,6 +2948,10 @@ mod tests {
             deserialize_xml::<Wrapper>("<Wrapper><!DO"),
             Err(ParseError::DtdNotAllowed)
         ));
+        assert!(matches!(
+            deserialize_xml::<Wrapper>("<!DO"),
+            Err(ParseError::DtdNotAllowed)
+        ));
 
         // XML M1: elem_count > DEFAULT_MAX_XML_NODES returns MaxNodesExceeded.
         let mut at_limit = String::with_capacity((DEFAULT_MAX_XML_NODES as usize) * 4 + 16);
@@ -3485,7 +3579,8 @@ mod tests {
             scratch.clear();
             assert!(scratch.buckets.capacity() > 256);
 
-            // Eight consecutive small hashed clears shrink `buckets` back to capacity 0.
+            // Eight consecutive small hashed clears shrink `buckets` back to capacity 0;
+            // interleaved unhashed (`0..=16`) clears leave `small_hash_streak` untouched.
             for round in 0..8usize {
                 let small_n = tc.draw(gs::integers::<usize>().min_value(17).max_value(64));
                 for i in 0..small_n {
@@ -3493,6 +3588,13 @@ mod tests {
                 }
                 scratch.clear();
                 if round < 7 {
+                    assert!(scratch.buckets.capacity() > 256);
+                    let unhashed_n = tc.draw(gs::integers::<usize>().max_value(16));
+                    for i in 0..unhashed_n {
+                        assert!(scratch.insert(format!("u:{round}:{i}").as_bytes()));
+                    }
+                    assert!(!scratch.hashed);
+                    scratch.clear();
                     assert!(scratch.buckets.capacity() > 256);
                 } else {
                     assert_eq!(scratch.buckets.capacity(), 0);
@@ -3530,7 +3632,7 @@ mod tests {
             ));
             let t = trim_xml_ws(&s);
             assert_eq!(trim_xml_ws(t), t);
-            let start = (t.as_ptr() as usize) - (s.as_ptr() as usize);
+            let start = input_offset(&s, t);
             let prefix = &s.as_bytes()[..start];
             let suffix = &s.as_bytes()[start + t.len()..];
             assert!(prefix.iter().copied().all(is_xml_ws_byte));
@@ -3566,6 +3668,57 @@ mod tests {
             ));
             let t = trim_xml_ws(&s);
             assert_eq!(non_empty_trimmed(Some(&s)), (!t.is_empty()).then_some(t));
+        }
+
+        #[test]
+        fn reserve_capped_and_attr_scratch_drop_above_64k() {
+            // `cap == 0` starts at `min_cap` (not `2 * min_cap`), `additional == 0` is a no-op,
+            // subsequent growth doubles up to `max_cap`, and requests beyond `max_cap` reserve
+            // exact `additional`.
+            let mut v: Vec<u8> = Vec::new();
+            reserve_capped(&mut v, 0, 4, 16);
+            assert_eq!(v.capacity(), 0);
+            reserve_capped(&mut v, 1, 4, 16);
+            assert_eq!(v.capacity(), 4);
+            v.extend_from_slice(&[1, 2, 3, 4]);
+            reserve_capped(&mut v, 1, 4, 16);
+            assert_eq!(v.capacity(), 8);
+            v.extend_from_slice(&[5, 6, 7, 8]);
+            reserve_capped(&mut v, 1, 4, 16);
+            assert_eq!(v.capacity(), 16);
+            v.resize(16, 0);
+            reserve_capped(&mut v, 5, 4, 16);
+            assert!(v.capacity() >= 21);
+
+            let mut s = String::new();
+            reserve_str_capped(&mut s, 0, 64, 128);
+            assert_eq!(s.capacity(), 0);
+            reserve_str_capped(&mut s, 1, 64, 128);
+            assert_eq!(s.capacity(), 64);
+
+            // Saturation safety when `len + additional` overflows `usize`.
+            assert_eq!(
+                capped_reserve_additional(usize::MAX - 2, usize::MAX - 2, 10, 4, 16),
+                2
+            );
+
+            // `AttrScratch::clear` retains `bytes` at `<= 64 KiB` and drops it above `64 KiB`
+            // even while staying in linear mode.
+            let mut scratch = AttrScratch::new();
+            let at_limit = vec![b'a'; 64 * 1024];
+            assert!(scratch.insert(&at_limit));
+            assert!(!scratch.hashed);
+            let cap_at_limit = scratch.bytes.capacity();
+            scratch.clear();
+            if cap_at_limit <= 64 * 1024 {
+                assert_eq!(scratch.bytes.capacity(), cap_at_limit);
+            }
+            let over_limit = vec![b'b'; 64 * 1024 + 1];
+            assert!(scratch.insert(&over_limit));
+            assert!(!scratch.hashed);
+            assert!(scratch.bytes.capacity() > 64 * 1024);
+            scratch.clear();
+            assert_eq!(scratch.bytes.capacity(), 0);
         }
     }
 }

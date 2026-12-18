@@ -91,18 +91,23 @@ pub struct SignaturePolicy {
     /// Maximum accepted XML document length in bytes before parsing.
     ///
     /// # Memory amplification note
-    /// `roxmltree` 0.21.3 pre-allocates its attribute table with
-    /// `attributes_capacity = min(count('='), len / 5)` entries before tokenizing — a `~14.4×`
-    /// transient allocation factor relative to `max_xml_bytes` on 64-bit targets for `=`-dense
-    /// inputs that reach `roxmltree` (roughly 58 MiB at the default 4 MiB limit). The pre-scan
-    /// caps actual attributes at `(max_xml_nodes * 8).min(65_536)` and skips `roxmltree` for
-    /// structurally balanced unsigned inputs that contain no `Signature` element (or
-    /// `EncryptedAssertion` where permitted; `MissingSignature` may therefore preempt
-    /// `InvalidXml` or `TooManyXmlNodes` (for non-element nodes such as text, comments, or
-    /// processing instructions) on lexically malformed unsigned XML without an `ID`/`xml:id`),
-    /// but memory budgets must still account for `~14.4×` on inputs that enter `roxmltree`.
+    /// The internal flat-arena DOM caps `nodes` at `max_xml_nodes`, cumulative attributes
+    /// (including `xmlns` declarations) at `(max_xml_nodes * 8).min(65_536)`, and normalized text
+    /// at `max_xml_bytes` — yielding at most `~2.9×` retained capacity (`11.6 MiB`) and `~3.9×`
+    /// steady / `~4.7×` realloc-overlap peak relative to `max_xml_bytes` on 64-bit targets at the
+    /// default 4 MiB / 131,072-node limits (up to `~11×`–`17.6×` of actual input length at full
+    /// 131,072-node capacity, or `~22×`–`35.2×` right after the 65,537-node doubling cliff, while
+    /// `nodes` stays capped at `5.5 MiB`), `176 B` retained (`4 × 44 B`) on `=`-dense 4 MiB input, and on
+    /// unsigned probes lacking `Signature`, `EncryptedAssertion` (when allowed), `ID`, and
+    /// `xml:id` attributes: `0 B` for `nodes`/`ns_decls`, with `xmlns` URIs scoped and truncated
+    /// on element close (`<= 1024` live URIs) and `AttrScratch` byte storage dropped above
+    /// `64 KiB` (plus transient per-tag prefixed attributes and `quick-xml`'s `opened_buffer`).
     pub max_xml_bytes: usize,
     /// Maximum number of XML nodes parsed from a single document.
+    ///
+    /// Counts the synthetic document root plus element, text, comment, and processing-instruction
+    /// nodes (unlike XML deserialization, which counts elements only and remains capped at
+    /// [`DEFAULT_MAX_XML_NODES`] = `131_072`).
     pub max_xml_nodes: u32,
     /// Maximum element nesting depth in an XML document.
     pub max_xml_depth: usize,
@@ -201,6 +206,10 @@ impl SignaturePolicy {
     }
 
     /// Sets the maximum number of parsed XML nodes.
+    ///
+    /// Counts the synthetic document root plus element, text, comment, and processing-instruction
+    /// nodes (unlike XML deserialization, which counts elements only). Higher-level XML
+    /// deserialization in `samael` remains capped at [`DEFAULT_MAX_XML_NODES`] (`131_072`).
     #[must_use]
     pub fn with_max_xml_nodes(mut self, max_xml_nodes: u32) -> Self {
         self.max_xml_nodes = max_xml_nodes;

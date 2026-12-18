@@ -26,7 +26,6 @@ base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 flate2 = { version = "1.1.0", default-features = false, features = ["miniz_oxide"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 quick-xml = { version = "0.41.0", default-features = false }
-roxmltree = { version = "0.21.3", default-features = false, features = ["std", "positions"] }
 serde = { version = "1.0.219", features = ["derive"] }
 thiserror = "2.0.12"
 
@@ -52,8 +51,9 @@ subtle = { version = "2.6.1", default-features = false }
 x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
-# Property-based testing (dev-dependency only; pure Rust in-process engine, offline-friendly)
+# Dev-dependencies only (`hegeltest` is a pure-Rust in-process engine, offline-friendly)
 hegeltest = { version = "0.52.6", default-features = false, features = ["static-engine"] }
+serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -124,7 +124,7 @@ required-features = ["sp", "idp", "sha1"]
 [[test]]
 name = "third_party_saml"
 path = "tests/third_party_saml.rs"
-required-features = ["sp", "idp", "sha1", "rsa-1-5"]
+required-features = ["sp", "sha1"]
 
 [[test]]
 name = "conformance_suites"
@@ -178,7 +178,7 @@ cbc = { workspace = true }
 getrandom = { workspace = true }
 hegeltest = { workspace = true }
 rsa = { workspace = true }
-serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
+serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 

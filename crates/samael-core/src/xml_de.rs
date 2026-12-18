@@ -22,9 +22,9 @@ use crate::ns::{
     XML_EXC_C14N_NS, XML_NAMESPACE, XML_XS_NS, XML_XSI_NS, XMLNS_NAMESPACE,
 };
 use crate::traits::{
-    AttrScratch, ParseError, find_subslice, is_doctype_read_error, is_invalid_xml_comment,
-    is_xml_whitespace, resolve_xml_general_ref, trim_xml_ws, validate_xml_pi,
-    visit_valid_start_tag_attrs,
+    AttrScratch, ParseError, borrow_input_str, find_subslice, is_doctype_read_error,
+    is_invalid_xml_comment, is_xml_whitespace, normalize_xml_attr, resolve_xml_general_ref,
+    trim_xml_ws, validate_xml_pi, visit_valid_start_tag_attrs,
 };
 
 const SMALL_NS_LIMIT: usize = 16;
@@ -117,6 +117,7 @@ impl<'de> NsScope<'de> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn in_scope_len(&self) -> usize {
         self.undo.len()
@@ -348,6 +349,8 @@ struct XmlDeserializer<'de> {
     bound_ns_mask: u128,
     elem_count: u32,
     ns_scope: NsScope<'de>,
+    in_scope_xmlns: usize,
+    xmlns_counts: Vec<usize>,
     attr_scratch: AttrScratch,
     attrs_pool: Vec<ParsedAttr>,
     attr_arena: String,
@@ -357,26 +360,11 @@ struct XmlDeserializer<'de> {
     text_buf: String,
 }
 
-#[inline]
-fn borrow_input_str<'de>(input: &'de str, sub: &str) -> &'de str {
-    if sub.is_empty() {
-        return "";
-    }
-    let start = (sub.as_ptr() as usize)
-        .checked_sub(input.as_ptr() as usize)
-        .expect("borrowed XML slice lies within input");
-    let borrowed = &input[start..start + sub.len()];
-    debug_assert_eq!(borrowed, sub);
-    borrowed
-}
-
 fn push_normalized_attr(
     arena: &mut String,
     attr: &Attribute<'_>,
 ) -> Result<Range<usize>, ParseError> {
-    let value = attr
-        .normalized_value(XmlVersion::Implicit1_0)
-        .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
+    let value = normalize_xml_attr(attr)?;
     let start = arena.len();
     arena.push_str(&value);
     Ok(start..arena.len())
@@ -761,6 +749,8 @@ impl<'de> XmlDeserializer<'de> {
             bound_ns_mask: 0,
             elem_count: 0,
             ns_scope: NsScope::new(),
+            in_scope_xmlns: 0,
+            xmlns_counts: Vec::new(),
             attr_scratch: AttrScratch::new(),
             attrs_pool: Vec::new(),
             attr_arena: String::new(),
@@ -852,6 +842,9 @@ impl<'de> XmlDeserializer<'de> {
     #[inline]
     fn leave_element(&mut self) {
         self.ns_scope.pop();
+        if let Some(own) = self.xmlns_counts.pop() {
+            self.in_scope_xmlns -= own;
+        }
         self.depth = self.depth.saturating_sub(1);
         self.bound_ns_mask &= !(1u128 << self.depth);
     }
@@ -881,12 +874,12 @@ impl<'de> XmlDeserializer<'de> {
         let ns_scope = &mut self.ns_scope;
         let attrs_pool = &mut self.attrs_pool;
         let attr_arena = &mut self.attr_arena;
-        let in_scope_xmlns = ns_scope.in_scope_len();
+        let in_scope_xmlns = self.in_scope_xmlns;
         let mut bound = 0usize;
         let mut first_prefixed = None;
         let mut extra_prefixed = Vec::new();
 
-        let ((elem_prefix, elem_local), _own_xmlns) = visit_valid_start_tag_attrs(
+        let ((elem_prefix, elem_local), own_xmlns) = visit_valid_start_tag_attrs(
             tag,
             in_scope_xmlns,
             &mut self.attr_scratch,
@@ -896,7 +889,7 @@ impl<'de> XmlDeserializer<'de> {
                     None => "",
                     Some(p) => borrow_input_str(input, p),
                 };
-                ns_scope.bind(prefix, uri)?;
+                ns_scope.bind(prefix, uri.as_ref())?;
                 bound += 1;
                 Ok(())
             },
@@ -924,6 +917,8 @@ impl<'de> XmlDeserializer<'de> {
         )?;
 
         self.ns_scope.push_frame(bound);
+        self.xmlns_counts.push(own_xmlns);
+        self.in_scope_xmlns += own_xmlns;
         let (elem_ns, elem_ns_id) = match elem_prefix {
             Some(prefix) => match self.ns_scope.get(prefix) {
                 Some(b) => (ElemNs::from_kind(b.kind), Some(b.id)),
@@ -972,9 +967,7 @@ impl<'de> XmlDeserializer<'de> {
                 _ => "@{}",
             };
             if ans_kind == Some(NsKind::Xsi) && alocal == "nil" {
-                let value = attr
-                    .normalized_value(XmlVersion::Implicit1_0)
-                    .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
+                let value = normalize_xml_attr(&attr)?;
                 is_nil = parse_xml_bool(&value).map_err(|e| e.0)?;
             }
             if collect_attrs {

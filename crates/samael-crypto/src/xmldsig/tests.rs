@@ -6,8 +6,10 @@ use base64::{Engine as _, engine::general_purpose};
 use samael_core::algorithms::{C14nAlgorithm, DigestAlgorithm, SignatureAlgorithm};
 use samael_core::cert_encoding::encode_base64_compact;
 use samael_core::ns::{
-    DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, SAML_ASSERTION_NS, SAML_PROTOCOL_NS,
-    TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N, TRANSFORM_EXCL_C14N_WITH_COMMENTS,
+    DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES,
+    MAX_XML_ATTRS_PER_ELEMENT as MAX_ATTRS_PER_ELEMENT, MAX_XML_NS_IN_SCOPE as MAX_XMLNS_IN_SCOPE,
+    MAX_XML_NS_PER_ELEMENT as MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, SAML_ASSERTION_NS,
+    SAML_PROTOCOL_NS, TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N, TRANSFORM_EXCL_C14N_WITH_COMMENTS,
     TRANSFORM_INCL_C14N, XML_DSIG_NS, XML_EXC_C14N_NS, XML_NAMESPACE,
 };
 
@@ -19,10 +21,12 @@ use crate::{SignaturePolicy, signing};
 use super::c14n::{
     BoundedVecSink, C14nBudget, C14nMode, C14nOptions, C14nWorkspace, PrefixList, canonicalize,
 };
+use super::dom::{
+    Node, XmlDoc, parse_xml, parse_xml_or_missing_signature, parse_xml_validate_only,
+};
 use super::parse::{
-    MAX_ATTRS_PER_ELEMENT, MAX_DISTINCT_XMLNS, MAX_EXPANDED_NS_REFS, MAX_TOTAL_XML_ATTRS,
-    MAX_XMLNS_IN_SCOPE, MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, decode_node_base64_bounded,
-    extract_root_signature_certs, parse_prepared_xml, prepare_xml,
+    MAX_TOTAL_XML_ATTRS, decode_node_base64_bounded, extract_root_signature_certs,
+    is_element_qname, scan_document, unprefixed_attr,
 };
 use super::{
     VerifyResponseOutcome, sign_xml, verify_and_extract_self_signed, verify_and_extract_signed,
@@ -145,18 +149,18 @@ fn parse_check(
     max_nodes: u32,
     max_depth: usize,
 ) -> Result<(), CryptoError> {
-    let prepared = prepare_xml(xml, max_bytes, max_nodes, max_depth)?;
-    parse_prepared_xml(&prepared, max_nodes)?;
+    parse_xml(xml, max_bytes, max_nodes, max_depth)?;
     Ok(())
 }
 
-fn c14n_elem(
-    doc: &roxmltree::Document<'_>,
-    target: roxmltree::Node<'_, '_>,
+fn c14n_elem_with_ws<'d>(
+    doc: &'d XmlDoc<'d>,
+    target: Node<'d>,
     mode: C14nMode,
     with_comments: bool,
     prefix_list: &str,
     include_doc_root_misc: bool,
+    ws: &mut C14nWorkspace<'d>,
 ) -> String {
     let prefixes = PrefixList::parse(prefix_list).unwrap();
     let mut budget = C14nBudget::new(1024 * 1024);
@@ -170,9 +174,28 @@ fn c14n_elem(
         max_depth: 128,
         inject_text: None,
     };
-    let mut ws = C14nWorkspace::new();
-    canonicalize(doc, target, &opts, &mut sink, &mut ws).unwrap();
+    canonicalize(doc, target, &opts, &mut sink, ws).unwrap();
     String::from_utf8(sink.into_vec()).unwrap()
+}
+
+fn c14n_elem(
+    doc: &XmlDoc<'_>,
+    target: Node<'_>,
+    mode: C14nMode,
+    with_comments: bool,
+    prefix_list: &str,
+    include_doc_root_misc: bool,
+) -> String {
+    let mut ws = C14nWorkspace::new();
+    c14n_elem_with_ws(
+        doc,
+        target,
+        mode,
+        with_comments,
+        prefix_list,
+        include_doc_root_misc,
+        &mut ws,
+    )
 }
 
 fn c14n_node(
@@ -183,12 +206,11 @@ fn c14n_node(
     prefix_list: &str,
     include_doc_root_misc: bool,
 ) -> String {
-    let prepared = prepare_xml(xml, 1024 * 1024, 100_000, 128).unwrap();
-    let doc = parse_prepared_xml(&prepared, 100_000).unwrap();
+    let doc = parse_xml(xml, 1024 * 1024, 100_000, 128).unwrap();
     let target = match target_id {
         Some(id) => doc
             .descendants()
-            .find(|n| n.is_element() && n.attribute("ID") == Some(id))
+            .find(|n| n.is_element() && unprefixed_attr(*n, "ID") == Some(id))
             .expect("target ID not found"),
         None => doc.root_element(),
     };
@@ -626,11 +648,18 @@ fn rejects_dtd_duplicate_id_xml_id_and_xpointer_and_ignores_namespaced_id() {
         format!(
             r#"<!DOCTYPE foo [<!ENTITY x "y">]><samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" ID="r1"/>"#
         ),
+        "<a><!DOCTYPE x></a>".to_owned(),
+        "<a/><!DOCTYPE x>".to_owned(),
+        "<a><!DOCTYPE x [</a>".to_owned(),
+        "<!DOCTYPE x><a/>".to_owned(),
     ] {
-        assert!(matches!(
-            verify_and_extract_signed(&dtd, &certs, &policy),
-            Err(CryptoError::DtdNotAllowed)
-        ));
+        assert!(
+            matches!(
+                verify_and_extract_signed(&dtd, &certs, &policy),
+                Err(CryptoError::DtdNotAllowed)
+            ),
+            "expected DtdNotAllowed for {dtd:?}"
+        );
     }
 
     for dup_xml in [
@@ -745,16 +774,15 @@ fn enforces_bounds_and_enveloped_structure_and_rejects_attack_vectors() {
         ),
         Err(CryptoError::TooManyXmlNodes { max: 0 })
     ));
-    // `PrescanSummary` fast-path skips `roxmltree` for cleanly closed unsigned docs without
-    // `ID`/`xml:id`, so non-element nodes (text, comments, PIs, CDATA) do not trigger
-    // `TooManyXmlNodes`; adding `ID` bypasses the fast-path and hits `roxmltree`'s limit.
+    // Unsigned validation (`BUILD_DOM = false`) enforces `max_xml_nodes` identically across
+    // non-element nodes (text, comments, PIs, CDATA), with or without `ID`/`xml:id`.
     assert!(matches!(
         verify_and_extract_signed(
             "<r>text<!--comment--><?pi x?><![CDATA[data]]></r>",
             &certs,
             &policy.clone().with_max_xml_nodes(2)
         ),
-        Err(CryptoError::MissingSignature)
+        Err(CryptoError::TooManyXmlNodes { max: 2 })
     ));
     assert!(matches!(
         verify_and_extract_signed(
@@ -981,6 +1009,39 @@ fn w3c_c14n_and_exc_c14n_vectors_and_boundaries() {
 }
 
 #[test]
+fn exc_c14n_merlin_one_xml_space_and_prefix_list() {
+    // Mirrors W3C `merlin-exc-c14n-one`: `PrefixList="bar #default"` pulls `xmlns` and `xmlns:bar`
+    // onto the apex across omitted ancestors without inheriting `xml:space="preserve"` or unused
+    // `xmlns:baz`; Inclusive C14N inherits all in-scope namespaces and `xml:space`.
+    let merlin = r#"<doc xmlns="http://example.org/default" xmlns:bar="http://example.org/bar" xmlns:baz="http://example.org/baz" xml:space="preserve"><mid xmlns:foo="http://example.org/foo"><foo:target ID="target"><baz:inner/></foo:target></mid></doc>"#;
+    assert_eq!(
+        c14n_by_id(merlin, "target", C14nMode::Exclusive, false, "bar #default"),
+        r#"<foo:target xmlns="http://example.org/default" xmlns:bar="http://example.org/bar" xmlns:foo="http://example.org/foo" ID="target"><baz:inner xmlns:baz="http://example.org/baz"></baz:inner></foo:target>"#
+    );
+    assert_eq!(
+        c14n_by_id(merlin, "target", C14nMode::Exclusive, false, ""),
+        r#"<foo:target xmlns:foo="http://example.org/foo" ID="target"><baz:inner xmlns:baz="http://example.org/baz"></baz:inner></foo:target>"#
+    );
+    assert_eq!(
+        c14n_by_id(merlin, "target", C14nMode::Inclusive, false, ""),
+        r#"<foo:target xmlns="http://example.org/default" xmlns:bar="http://example.org/bar" xmlns:baz="http://example.org/baz" xmlns:foo="http://example.org/foo" ID="target" xml:space="preserve"><baz:inner></baz:inner></foo:target>"#
+    );
+
+    // An intermediate `xmlns=""` clears the default namespace so `#default` does not re-emit it.
+    let merlin_undecl = r#"<doc xmlns="http://example.org/default" xmlns:bar="http://example.org/bar"><mid xmlns="" xml:space="preserve"><bar:target ID="target"><plain/></bar:target></mid></doc>"#;
+    assert_eq!(
+        c14n_by_id(
+            merlin_undecl,
+            "target",
+            C14nMode::Exclusive,
+            false,
+            "bar #default"
+        ),
+        r#"<bar:target xmlns:bar="http://example.org/bar" ID="target"><plain></plain></bar:target>"#
+    );
+}
+
+#[test]
 fn namespace_amplification_bomb_and_template_edge_cases() {
     let policy = SignaturePolicy::default();
     let key = rsa_key();
@@ -993,8 +1054,7 @@ fn namespace_amplification_bomb_and_template_edge_cases() {
         bomb.push_str("<a:x/>");
     }
     bomb.push_str("</r>");
-    let prepared = prepare_xml(&bomb, 1024 * 1024, 10_000, 128).unwrap();
-    let doc = parse_prepared_xml(&prepared, 10_000).unwrap();
+    let doc = parse_xml(&bomb, 1024 * 1024, 10_000, 128).unwrap();
     let empty_prefixes = PrefixList::empty();
     let mut budget = C14nBudget::new(4096);
     let mut sink = BoundedVecSink::new(bomb.len(), &mut budget);
@@ -1152,8 +1212,9 @@ fn ecdsa_accepts_both_low_s_and_high_s_signatures() {
 fn prescan_rejects_xmlns_expansion_in_scope_and_attr_dos() {
     let default_nodes = DEFAULT_MAX_XML_NODES;
 
-    // H1: 5 nested ancestors * 100 xmlns = 500 in scope, plus 2,200 `<x xmlns:q="b"/>` leaves
-    // => expanded_ns_refs = 1,500 + 2,200 * 501 = 1,103,700, exceeding the input- and node-scaled cap.
+    // With per-element literal `own_ns` (no copied inherited namespace tables), 5 nested
+    // ancestors * 100 xmlns + 2,200 `<x xmlns:q="b"/>` leaves stays linear and succeeds cleanly
+    // within `MAX_XMLNS_IN_SCOPE` (501 <= 1024) and `MAX_TOTAL_XML_ATTRS` (2,700 <= 65,536).
     let mut expanded = String::with_capacity(48 * 1024);
     for depth in 0..5 {
         let _ = write!(&mut expanded, "<n{depth}");
@@ -1168,15 +1229,15 @@ fn prescan_rejects_xmlns_expansion_in_scope_and_attr_dos() {
     for depth in (0..5).rev() {
         let _ = write!(&mut expanded, "</n{depth}>");
     }
-    assert!(matches!(
+    assert!(
         parse_check(
             &expanded,
             4 * 1024 * 1024,
             default_nodes,
             DEFAULT_MAX_XML_DEPTH
-        ),
-        Err(CryptoError::InvalidXml(_))
-    ));
+        )
+        .is_ok()
+    );
 
     // R4-M1: per-element xmlns cap (`MAX_XMLNS_PER_ELEMENT` accepted, `+ 1` rejected).
     let mut at_elem_ns_cap = String::from("<r");
@@ -1385,18 +1446,6 @@ fn rejects_empty_prefixed_xmlns_and_xmlns_prefix_binding() {
 
 #[test]
 fn normalizes_bare_cr_adjacent_to_references_and_preserves_char_ref() {
-    assert!(matches!(
-        prepare_xml("<r>plain text</r>", 1024, 100, DEFAULT_MAX_XML_DEPTH).unwrap(),
-        Cow::Borrowed(_)
-    ));
-    assert!(matches!(
-        prepare_xml("<r>a\r\nb\r\n</r>", 1024, 100, DEFAULT_MAX_XML_DEPTH).unwrap(),
-        Cow::Borrowed(_)
-    ));
-    let normalized = prepare_xml("<r>a\r\r\nb</r>", 1024, 100, DEFAULT_MAX_XML_DEPTH).unwrap();
-    assert!(matches!(normalized, Cow::Owned(_)));
-    assert_eq!(normalized, "<r>a\n\r\nb</r>");
-
     assert_eq!(
         c14n_str("<doc>a\r&amp;</doc>", C14nMode::Inclusive, false, "", false),
         "<doc>a\n&amp;</doc>"
@@ -1499,10 +1548,10 @@ fn prescan_rejects_leading_colon_names_and_unclosed_tag_floods() {
     ] {
         assert!(
             matches!(
-                prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+                parse_check(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
                 Err(CryptoError::InvalidXml(_))
             ),
-            "expected immediate InvalidXml in prepare_xml for {bad}"
+            "expected immediate InvalidXml in parse_check for {bad}"
         );
     }
 
@@ -1514,7 +1563,7 @@ fn prescan_rejects_leading_colon_names_and_unclosed_tag_floods() {
     let ns_flood_trailing = format!("{ns_flood} x=\"");
     for bad in [ns_flood.as_str(), ns_flood_trailing.as_str()] {
         assert!(matches!(
-            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            parse_check(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
             Err(CryptoError::InvalidXml(_))
         ));
     }
@@ -1535,18 +1584,18 @@ fn prescan_rejects_leading_colon_names_and_unclosed_tag_floods() {
         attr_exact_trailing.as_str(),
     ] {
         assert!(matches!(
-            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            parse_check(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
             Err(CryptoError::InvalidXml(_))
         ));
     }
 }
 
 #[test]
-fn prescan_enforces_xmlns_uri_len_distinct_count_attr_cmp_budget_and_depth() {
+fn parser_enforces_xmlns_uri_len_and_depth_without_quadratic_bombs() {
     let default_nodes = DEFAULT_MAX_XML_NODES;
     let default_bytes = 4 * 1024 * 1024;
 
-    // R2-H3: single `xmlns` URI length bound.
+    // Single `xmlns` URI length bound.
     let ok_uri = "a".repeat(MAX_XMLNS_URI_BYTES);
     let too_long_uri = "a".repeat(MAX_XMLNS_URI_BYTES + 1);
     assert!(
@@ -1563,29 +1612,30 @@ fn prescan_enforces_xmlns_uri_len_distinct_count_attr_cmp_budget_and_depth() {
         format!(r#"<r xmlns:p="{too_long_uri}"/>"#),
     ] {
         assert!(matches!(
-            prepare_xml(&bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
+            parse_check(&bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
             Err(CryptoError::InvalidXml(_))
         ));
     }
 
-    // R2-H3: distinct `xmlns` bindings capped, while > 4096 identical bindings succeed.
+    // Many distinct and repeated sibling `xmlns` bindings both parse cleanly in linear time
+    // (bounded by `MAX_TOTAL_XML_ATTRS` rather than a `sorted_order` `memmove` cap).
     let mut distinct = String::from("<r>");
-    for i in 0..=MAX_DISTINCT_XMLNS {
+    for i in 0..=4096 {
         let _ = write!(&mut distinct, "<x xmlns:p{i}=\"urn:u\"/>");
     }
     distinct.push_str("</r>");
-    assert!(matches!(
-        prepare_xml(
+    assert!(
+        parse_check(
             &distinct,
             default_bytes,
             default_nodes,
             DEFAULT_MAX_XML_DEPTH
-        ),
-        Err(CryptoError::InvalidXml(_))
-    ));
+        )
+        .is_ok()
+    );
 
     let mut repeated = String::from("<r>");
-    for _ in 0..(MAX_DISTINCT_XMLNS + 500) {
+    for _ in 0..4596 {
         repeated.push_str(r#"<x xmlns:p="urn:same"/>"#);
     }
     repeated.push_str("</r>");
@@ -1599,9 +1649,8 @@ fn prescan_enforces_xmlns_uri_len_distinct_count_attr_cmp_budget_and_depth() {
         .is_ok()
     );
 
-    // R2-H3: pairwise prefixed-attribute comparison budget with long shared-prefix URI,
-    // bounded by `min(max_xml_bytes, input.len()) * 64` (floored at 12 MiB) even when
-    // `max_xml_bytes = usize::MAX`.
+    // Many prefixed attributes sharing a long URI are deduplicated in amortized O(1) via
+    // `AttrScratch` and parse cleanly even when `max_xml_bytes = usize::MAX`.
     let long_prefix = format!("urn:{}", "a".repeat(2000));
     let mut cmp_bomb = format!(r#"<r xmlns:p="{long_prefix}">"#);
     for _ in 0..2 {
@@ -1612,22 +1661,19 @@ fn prescan_enforces_xmlns_uri_len_distinct_count_attr_cmp_budget_and_depth() {
         cmp_bomb.push_str("/>");
     }
     cmp_bomb.push_str("</r>");
-    assert!(matches!(
-        prepare_xml(
+    assert!(
+        parse_check(
             &cmp_bomb,
             default_bytes,
             default_nodes,
             DEFAULT_MAX_XML_DEPTH
-        ),
-        Err(CryptoError::InvalidXml(_))
-    ));
-    assert!(matches!(
-        prepare_xml(&cmp_bomb, usize::MAX, default_nodes, DEFAULT_MAX_XML_DEPTH),
-        Err(CryptoError::InvalidXml(_))
-    ));
+        )
+        .is_ok()
+    );
+    assert!(parse_check(&cmp_bomb, usize::MAX, default_nodes, DEFAULT_MAX_XML_DEPTH).is_ok());
 
-    // R2-H4: `max_xml_nodes = u32::MAX` still enforces the `MAX_EXPANDED_NS_REFS` / `len * 4` cap.
-    assert!(MAX_EXPANDED_NS_REFS < u32::MAX as usize);
+    // `own_ns` does not copy ancestor namespaces into leaves, so this succeeds cleanly even with
+    // `max_xml_nodes = u32::MAX`.
     let mut scaled = String::from("<r");
     for i in 0..100 {
         let _ = write!(&mut scaled, " xmlns:p{i}=\"u\"");
@@ -1637,17 +1683,14 @@ fn prescan_enforces_xmlns_uri_len_distinct_count_attr_cmp_budget_and_depth() {
         scaled.push_str(r#"<x xmlns:q="b"/>"#);
     }
     scaled.push_str("</r>");
-    assert!(matches!(
-        prepare_xml(&scaled, usize::MAX, u32::MAX, DEFAULT_MAX_XML_DEPTH),
-        Err(CryptoError::InvalidXml(_))
-    ));
+    assert!(parse_check(&scaled, usize::MAX, u32::MAX, DEFAULT_MAX_XML_DEPTH).is_ok());
 
-    // R2-M15: prescan enforces `max_xml_depth` directly.
+    // Parser enforces `max_xml_depth` directly.
     let ok_128 = format!("{}{}", "<a>".repeat(128), "</a>".repeat(128));
-    assert!(prepare_xml(&ok_128, default_bytes, default_nodes, 128).is_ok());
+    assert!(parse_check(&ok_128, default_bytes, default_nodes, 128).is_ok());
     let deep_200 = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
     assert!(matches!(
-        prepare_xml(&deep_200, default_bytes, default_nodes, 128),
+        parse_check(&deep_200, default_bytes, default_nodes, 128),
         Err(CryptoError::XmlDepthExceeded { max: 128 })
     ));
 }
@@ -1788,8 +1831,7 @@ fn ignores_prefixed_xmldsig_attrs_and_preserves_key_too_small_error() {
 #[test]
 fn decode_node_base64_bounded_streams_chunks_and_rejects_midstream_padding() {
     let decode = |xml: &str, max_decoded: usize| {
-        let prepared = prepare_xml(xml, 64 * 1024, 64, 8).unwrap();
-        let doc = parse_prepared_xml(&prepared, 64).unwrap();
+        let doc = parse_xml(xml, 64 * 1024, 64, 8).unwrap();
         decode_node_base64_bounded(doc.root_element(), 64 * 1024, max_decoded)
     };
 
@@ -2004,39 +2046,66 @@ fn verify_and_extract_self_signed_and_sign_xml_edge_cases() {
 }
 
 #[test]
-fn rejects_long_attr_and_xmlns_prefix_comparison_bombs() {
+fn handles_long_attr_and_xmlns_prefix_inputs_in_linear_time() {
     let default_bytes = 4 * 1024 * 1024;
     let default_nodes = DEFAULT_MAX_XML_NODES;
 
-    // 500 unprefixed 500-byte attributes (~252 KiB input, ~62.4M pairwise bytes > ~16.1M budget).
+    // 500 unprefixed 500-byte attributes (~252 KiB input): closed succeeds via hash-backed
+    // `AttrScratch`, unclosed is rejected as `InvalidXml`.
     let attr_pad = "a".repeat(496);
     let mut long_attrs = String::from("<r");
     for i in 0..500 {
         let _ = write!(&mut long_attrs, " {attr_pad}{i:04}=\"1\"");
     }
     let long_attrs_closed = format!("{long_attrs}/>");
-    for bad in [long_attrs_closed.as_str(), long_attrs.as_str()] {
-        assert!(matches!(
-            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
-            Err(CryptoError::InvalidXml(msg)) if msg.contains("budget")
-        ));
-    }
+    assert!(
+        parse_check(
+            &long_attrs_closed,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        parse_check(
+            &long_attrs,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
 
-    // 256 shared-prefix 2000-byte `xmlns:` declarations (~515 KiB input, ~65.3M bytes > ~33.0M).
+    // 256 shared-prefix 2000-byte `xmlns:` declarations (~515 KiB input): closed succeeds,
+    // unclosed is rejected as `InvalidXml`.
     let ns_pad = "p".repeat(1996);
     let mut long_xmlns = String::from("<r");
     for i in 0..MAX_XMLNS_PER_ELEMENT {
         let _ = write!(&mut long_xmlns, " xmlns:{ns_pad}{i:04}=\"u\"");
     }
     let long_xmlns_closed = format!("{long_xmlns}/>");
-    for bad in [long_xmlns_closed.as_str(), long_xmlns.as_str()] {
-        assert!(matches!(
-            prepare_xml(bad, default_bytes, default_nodes, DEFAULT_MAX_XML_DEPTH),
-            Err(CryptoError::InvalidXml(msg)) if msg.contains("budget")
-        ));
-    }
+    assert!(
+        parse_check(
+            &long_xmlns_closed,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        parse_check(
+            &long_xmlns,
+            default_bytes,
+            default_nodes,
+            DEFAULT_MAX_XML_DEPTH
+        ),
+        Err(CryptoError::InvalidXml(_))
+    ));
 
-    // R9-M1: unprefixed `<a/>` elements are charged `in_scope` on `StartTagEvent::Name`.
+    // Unprefixed leaves under `MAX_XMLNS_IN_SCOPE` resolve the default namespace in O(1) via
+    // `NsScope` without scanning ancestor prefixes.
     let mut ns_open = String::new();
     let mut ns_close = String::new();
     let levels = MAX_XMLNS_IN_SCOPE / MAX_XMLNS_PER_ELEMENT;
@@ -2060,17 +2129,16 @@ fn rejects_long_attr_and_xmlns_prefix_comparison_bombs() {
         )
         .is_ok()
     );
-    // 15_000 * 1024 = 15.36M > 12 MiB floor (and input ~75 KiB < 192 KiB).
     let many_unprefixed = format!("{ns_open}{}{ns_close}", "<a/>".repeat(15_000));
-    assert!(matches!(
-        prepare_xml(
+    assert!(
+        parse_check(
             &many_unprefixed,
             default_bytes,
             default_nodes,
             DEFAULT_MAX_XML_DEPTH
-        ),
-        Err(CryptoError::InvalidXml(msg)) if msg.contains("budget")
-    ));
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -2098,7 +2166,7 @@ fn handles_pi_targets_xml_decl_whitespace_duplicate_xmlns_xml_and_misc_edge_case
     ] {
         assert!(
             matches!(
-                prepare_xml(bad, 4096, DEFAULT_MAX_XML_NODES, DEFAULT_MAX_XML_DEPTH),
+                parse_check(bad, 4096, DEFAULT_MAX_XML_NODES, DEFAULT_MAX_XML_DEPTH),
                 Err(CryptoError::InvalidXml(_))
             ),
             "expected InvalidXml for {bad}"
@@ -2127,7 +2195,7 @@ fn handles_pi_targets_xml_decl_whitespace_duplicate_xmlns_xml_and_misc_edge_case
     // Duplicate `xmlns:xml` on the same element is rejected; redeclaration on a child is allowed.
     let dup_xml_ns = format!(r#"<r xmlns:xml="{XML_NAMESPACE}" xmlns:xml="{XML_NAMESPACE}"/>"#);
     assert!(matches!(
-        prepare_xml(
+        parse_check(
             &dup_xml_ns,
             4096,
             DEFAULT_MAX_XML_NODES,
@@ -2343,19 +2411,19 @@ fn prescan_enforces_total_attribute_cap_and_fast_path_contracts() {
         at_scaled.push_str("/>");
     }
     let ok_scaled = format!("{at_scaled}</r>");
-    assert!(prepare_xml(&ok_scaled, default_bytes, 10, DEFAULT_MAX_XML_DEPTH).is_ok());
+    assert!(parse_check(&ok_scaled, default_bytes, 10, DEFAULT_MAX_XML_DEPTH).is_ok());
 
     let over_scaled = format!("{at_scaled}<e extra=\"1\"/></r>");
     assert!(matches!(
-        prepare_xml(&over_scaled, default_bytes, 10, DEFAULT_MAX_XML_DEPTH),
+        parse_check(&over_scaled, default_bytes, 10, DEFAULT_MAX_XML_DEPTH),
         Err(CryptoError::InvalidXml(msg)) if msg.contains("total attribute")
     ));
 
-    // Unclosed start tag exceeding total attribute cap is rejected immediately.
+    // Unclosed start tag exceeding total attribute cap is rejected immediately as `InvalidXml`.
     let unclosed = format!("{at_scaled}<e extra=\"1\"");
     assert!(matches!(
-        prepare_xml(&unclosed, default_bytes, 10, DEFAULT_MAX_XML_DEPTH),
-        Err(CryptoError::InvalidXml(msg)) if msg.contains("total attribute")
+        parse_check(&unclosed, default_bytes, 10, DEFAULT_MAX_XML_DEPTH),
+        Err(CryptoError::InvalidXml(_))
     ));
 
     // Hard ceiling: `MAX_TOTAL_XML_ATTRS` (65_536) accepted, `+ 1` rejected even with u32::MAX nodes.
@@ -2366,10 +2434,10 @@ fn prescan_enforces_total_attribute_cap_and_fast_path_contracts() {
         at_ceiling.push_str(r#"<e a="1" b="2" c="3" d="4"/>"#);
     }
     let ok_ceiling = format!("{at_ceiling}</r>");
-    assert!(prepare_xml(&ok_ceiling, default_bytes, u32::MAX, DEFAULT_MAX_XML_DEPTH).is_ok());
+    assert!(parse_check(&ok_ceiling, default_bytes, u32::MAX, DEFAULT_MAX_XML_DEPTH).is_ok());
     let over_ceiling = format!("{at_ceiling}<e x=\"1\"/></r>");
     assert!(matches!(
-        prepare_xml(&over_ceiling, default_bytes, u32::MAX, DEFAULT_MAX_XML_DEPTH),
+        parse_check(&over_ceiling, default_bytes, u32::MAX, DEFAULT_MAX_XML_DEPTH),
         Err(CryptoError::InvalidXml(msg)) if msg.contains("total attribute")
     ));
 
@@ -2409,16 +2477,122 @@ fn prescan_enforces_total_attribute_cap_and_fast_path_contracts() {
     }
 }
 
+#[test]
+fn flat_arena_dom_bounds_ranges_and_unsigned_probe_strictness() {
+    assert_eq!(XmlDoc::node_size(), 44);
+
+    // 4 MiB `=`-dense text stays borrowed with only minimal `nodes` arena capacity (~176 B).
+    let payload_len = 4 * 1024 * 1024 - 7;
+    let mut eq_dense = String::with_capacity(4 * 1024 * 1024);
+    eq_dense.push_str("<a>");
+    eq_dense.extend(std::iter::repeat_n('=', payload_len));
+    eq_dense.push_str("</a>");
+    let doc = parse_xml(
+        &eq_dense,
+        4 * 1024 * 1024,
+        DEFAULT_MAX_XML_NODES,
+        DEFAULT_MAX_XML_DEPTH,
+    )
+    .unwrap();
+    assert_eq!(
+        doc.heap_bytes(),
+        176,
+        "expected exact 4 * 44 B allocation for `=`-dense 4 MiB input, got {} bytes",
+        doc.heap_bytes()
+    );
+    assert_eq!(
+        doc.root_element()
+            .children()
+            .next()
+            .and_then(Node::text)
+            .map(str::len),
+        Some(payload_len)
+    );
+
+    // `Node::range()` includes trailing whitespace inside `</tag   >` and offsets are 0-based
+    // into the single-BOM-stripped `input_text()`.
+    let spaced = "\u{FEFF}<!--p--><tag a=\"1\"><inner/></tag   >";
+    let spaced_doc = parse_xml(spaced, 1024, 16, 8).unwrap();
+    let root = spaced_doc.root_element();
+    assert_eq!(
+        &spaced_doc.input_text()[root.range()],
+        "<tag a=\"1\"><inner/></tag   >"
+    );
+    let inner = root.children().next().unwrap();
+    assert_eq!(&spaced_doc.input_text()[inner.range()], "<inner/>");
+
+    // Empty CDATA produces no text node; adjacent Text/CData/GeneralRef coalesce while preserving
+    // `&#xD;` as `'\r'` and normalizing literal `\r\n` / `\r` to `'\n'`.
+    let empty_cdata = parse_xml("<e><![CDATA[]]></e>", 1024, 16, 8).unwrap();
+    assert_eq!(empty_cdata.root_element().children().count(), 0);
+
+    let coalesced = parse_xml("<e>a\r\n<![CDATA[b\rc]]>&#xD;d</e>", 1024, 16, 8).unwrap();
+    let children: Vec<_> = coalesced.root_element().children().collect();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].text(), Some("a\nb\nc\rd"));
+
+    // PI parsing strips leading XML whitespace after target and preserves trailing whitespace.
+    let pi_doc = parse_xml("<e><?t   val  ?><?empty   ?></e>", 1024, 16, 8).unwrap();
+    let mut pis = pi_doc.root_element().children();
+    let pi_val = pis.next().and_then(Node::pi).unwrap();
+    assert_eq!(pi_val.target, "t");
+    assert_eq!(pi_val.value, Some("val  "));
+    let pi_empty = pis.next().and_then(Node::pi).unwrap();
+    assert_eq!(pi_empty.target, "empty");
+    assert_eq!(pi_empty.value, None);
+
+    // Unsigned probe (`BUILD_DOM = false`, no `Signature`/`EncryptedAssertion`/`ID`/`xml:id`)
+    // still rejects duplicate expanded attributes, `]]>` in text, unbound prefixes, disallowed
+    // character references, misplaced XML declarations, and duplicate UTF-8 BOMs.
+    let policy = SignaturePolicy::default();
+    let certs = [rsa_cert()];
+    for bad in [
+        r#"<e xmlns:a="u" xmlns:b="u" a:x="1" b:x="2"/>"#,
+        r#"<e a:x="1" b:x="2" xmlns:a="u" xmlns:b="u"/>"#,
+        "<e>foo]]>bar</e>",
+        "<p:e/>",
+        r#"<e p:x="1"/>"#,
+        "<e>&#x1;</e>",
+        "<e>&#x0;</e>",
+        "<e><?xml version=\"1.0\"?></e>",
+        "<e/><?xml version=\"1.0\"?>",
+        "\u{FEFF}\u{FEFF}<e/>",
+    ] {
+        assert!(
+            matches!(
+                verify_and_extract_signed(bad, &certs, &policy),
+                Err(CryptoError::InvalidXml(_))
+            ),
+            "expected InvalidXml on unsigned probe for {bad:?}"
+        );
+    }
+    assert!(matches!(
+        verify_and_extract_signed("<e>foo]]&gt;bar</e>", &certs, &policy),
+        Err(CryptoError::MissingSignature)
+    ));
+    assert!(matches!(
+        extract_root_signature_certs(
+            r#"<r ID="123-bad"/>"#,
+            policy.max_xml_bytes,
+            DEFAULT_MAX_XML_NODES,
+            8
+        ),
+        Err(CryptoError::MissingSignature)
+    ));
+}
+
 mod prop_tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::OnceLock;
 
     use hegel::TestCase;
     use hegel::generators as gs;
+    use samael_core::attribute::Attribute as CoreAttribute;
     use samael_core::cert_encoding::decode_base64_xml_bounded;
-    use samael_core::traits::strip_utf8_bom;
+    use samael_core::traits::{
+        IgnoredElement, deserialize_xml, deserialize_xml_bounded_strict_root, is_xml_whitespace,
+    };
 
-    use super::super::parse::prepare_xml_with_summary;
     use super::*;
 
     fn shared_cert() -> &'static Certificate {
@@ -2488,6 +2662,19 @@ mod prop_tests {
             XML_DSIG_NS,
             SAML_PROTOCOL_NS,
             SAML_ASSERTION_NS,
+            "<![CDATA[",
+            "]]>",
+            "\u{FEFF}",
+            "xml:id",
+            "xmlns:",
+            "xmlns:xml",
+            "p:a",
+            "q:a",
+            "&#x0;",
+            "&#x1;",
+            "\t",
+            "\r\n",
+            "</a   >",
         ];
         tc.draw(gs::vecs(gs::sampled_from(TOKENS)).max_size(40))
             .concat()
@@ -2737,12 +2924,8 @@ mod prop_tests {
         render_elem(&root, &empty, false, &mut xml);
         render_elem(&root, &empty, true, &mut flipped_xml);
 
-        let prepared = prepare_xml(&xml, 1024 * 1024, 100_000, 128).unwrap();
-        let doc = parse_prepared_xml(&prepared, 100_000).unwrap();
-        let first_child = doc
-            .root_element()
-            .children()
-            .find(roxmltree::Node::is_element);
+        let doc = parse_xml(&xml, 1024 * 1024, 100_000, 128).unwrap();
+        let first_child = doc.root_element().children().find(Node::is_element);
 
         for (mode, plist) in [
             (C14nMode::Inclusive, ""),
@@ -2783,7 +2966,7 @@ mod prop_tests {
         }
     }
 
-    #[hegel::test(test_cases = 40)]
+    #[hegel::test]
     fn decode_node_base64_bounded_matches_core_and_streams_boundary(tc: TestCase) {
         let is_boundary = tc.draw(gs::booleans());
         let raw = if is_boundary {
@@ -2844,7 +3027,20 @@ mod prop_tests {
         for cut in cuts {
             inner.push_str(&b64[prev..cut]);
             let sep = tc.draw(gs::sampled_from(
-                &["<!--c-->", "<?pi?>", " ", "\t", "\n", "\r\n"][..],
+                &[
+                    "<!--c-->",
+                    "<?pi?>",
+                    " ",
+                    "\t",
+                    "\n",
+                    "\r\n",
+                    "<![CDATA[]]>",
+                    "<![CDATA[ ]]>",
+                    "<![CDATA[\r\n]]>",
+                    "&#xA;",
+                    "&#xD;",
+                    "&#x20;",
+                ][..],
             ));
             inner.push_str(sep);
             prev = cut;
@@ -2852,8 +3048,7 @@ mod prop_tests {
         inner.push_str(&b64[prev..]);
 
         let xml = format!("<v>{inner}</v>");
-        let prepared = prepare_xml(&xml, 64 * 1024, 64, 8).unwrap();
-        let doc = parse_prepared_xml(&prepared, 64).unwrap();
+        let doc = parse_xml(&xml, 64 * 1024, 64, 8).unwrap();
         let root = doc.root_element();
 
         let mut joined = String::new();
@@ -2883,62 +3078,647 @@ mod prop_tests {
         }
 
         let with_elem_xml = format!("<v>{inner}<x/></v>");
-        let with_elem_prepared = prepare_xml(&with_elem_xml, 64 * 1024, 64, 8).unwrap();
-        let with_elem_doc = parse_prepared_xml(&with_elem_prepared, 64).unwrap();
+        let with_elem_doc = parse_xml(&with_elem_xml, 64 * 1024, 64, 8).unwrap();
         assert_eq!(
             decode_node_base64_bounded(with_elem_doc.root_element(), max_raw, max_decoded),
             Err(()),
         );
     }
 
+    fn dom_err_key(err: &CryptoError) -> (&'static str, usize, usize) {
+        match err {
+            CryptoError::DtdNotAllowed => ("DtdNotAllowed", 0, 0),
+            CryptoError::InputTooLarge { actual, max } => ("InputTooLarge", *actual, *max),
+            CryptoError::XmlDepthExceeded { max } => ("XmlDepthExceeded", 0, *max),
+            CryptoError::TooManyXmlNodes { max } => ("TooManyXmlNodes", 0, *max as usize),
+            CryptoError::XmlMissingRootElement => ("XmlMissingRootElement", 0, 0),
+            CryptoError::InvalidXml(_) => ("InvalidXml", 0, 0),
+            CryptoError::MissingSignature => ("MissingSignature", 0, 0),
+            _ => ("Other", 0, 0),
+        }
+    }
+
+    fn normalize_eol(s: &str) -> String {
+        s.replace("\r\n", "\n").replace('\r', "\n")
+    }
+
+    fn inject_closing_tag_ws(xml: &str, ws: &str) -> String {
+        if ws.is_empty() {
+            return xml.to_owned();
+        }
+        let mut out = String::with_capacity(xml.len());
+        let mut rest = xml;
+        while let Some(pos) = rest.find("</") {
+            out.push_str(&rest[..pos + 2]);
+            rest = &rest[pos + 2..];
+            if let Some(gt) = rest.find('>') {
+                out.push_str(&rest[..gt]);
+                out.push_str(ws);
+                out.push('>');
+                rest = &rest[gt + 1..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     #[hegel::test]
-    fn prepared_xml_deferred_normalization_matches_naive_oracle(tc: TestCase) {
-        const DECL_WS: &[&str] = &[" ", "\t", "\n", "\r", "\r\n"];
-        const BODY_TOKENS: &[&str] = &[
+    fn dom_build_and_validate_only_match(tc: TestCase) {
+        let input = match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(2)) {
+            0 => tc.draw(gs::text().max_size(256)),
+            1 => draw_xml_like(&tc),
+            _ => {
+                let mut budget = 24;
+                let root = draw_elem_spec(&tc, 0, &mut budget);
+                let mut xml = String::new();
+                render_elem(&root, &HashMap::new(), tc.draw(gs::booleans()), &mut xml);
+                xml
+            }
+        };
+        let max_bytes = match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(3)) {
+            0 => input.len().saturating_sub(1),
+            1 => input.len(),
+            2 => input.len().saturating_add(1),
+            _ => 4096,
+        };
+        let max_nodes = if tc.draw(gs::booleans()) {
+            tc.draw(gs::integers::<u32>().min_value(0).max_value(32))
+        } else {
+            1024
+        };
+        let max_depth = if tc.draw(gs::booleans()) {
+            tc.draw(gs::integers::<usize>().min_value(0).max_value(6))
+        } else {
+            64
+        };
+
+        let built = parse_xml(&input, max_bytes, max_nodes, max_depth);
+        let validated = parse_xml_validate_only(&input, max_bytes, max_nodes, max_depth);
+        match (&built, &validated) {
+            (Ok(_), Ok(())) => {}
+            (Err(e1), Err(e2)) => {
+                assert_eq!(std::mem::discriminant(e1), std::mem::discriminant(e2));
+                assert_eq!(dom_err_key(e1), dom_err_key(e2));
+            }
+            (a, b) => panic!(
+                "parse_xml={a:?} vs validate_only={b:?} for {input:?} (b={max_bytes}, n={max_nodes}, d={max_depth})"
+            ),
+        }
+
+        for allow_encrypted in [false, true] {
+            for check_ids in [false, true] {
+                let probed = parse_xml_or_missing_signature(
+                    &input,
+                    max_bytes,
+                    max_nodes,
+                    max_depth,
+                    allow_encrypted,
+                    check_ids,
+                );
+                match (&built, &probed) {
+                    (Ok(_), Ok(_)) => {}
+                    (Ok(doc), Err(CryptoError::MissingSignature)) => {
+                        if check_ids {
+                            let scan = scan_document(doc, max_depth)
+                                .expect("validate-only probe must not skip ID/xml:id validation");
+                            assert!(scan.signature_nodes.is_empty());
+                            if allow_encrypted {
+                                assert!(!scan.root_has_encrypted_assertion);
+                            }
+                        } else {
+                            for node in doc.descendants() {
+                                assert!(!is_element_qname(node, XML_DSIG_NS, "Signature"));
+                                if allow_encrypted {
+                                    assert!(!is_element_qname(
+                                        node,
+                                        SAML_ASSERTION_NS,
+                                        "EncryptedAssertion"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    (Err(e1), Err(e2)) => {
+                        assert_eq!(std::mem::discriminant(e1), std::mem::discriminant(e2));
+                        assert_eq!(dom_err_key(e1), dom_err_key(e2));
+                    }
+                    (a, b) => panic!(
+                        "parse_xml={a:?} vs probe(enc={allow_encrypted}, ids={check_ids})={b:?} for {input:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[hegel::test]
+    fn c14n_deep_subtree_matches_ast_ancestor_oracle(tc: TestCase) {
+        let ancestor_depth = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+        let force_undecl = tc.draw(gs::booleans());
+        let with_comments = tc.draw(gs::booleans());
+        let prefix_list = tc.draw(gs::sampled_from(PREFIX_LISTS));
+
+        let mut ancestors = Vec::with_capacity(ancestor_depth);
+        for _ in 0..ancestor_depth {
+            let mut zero = 0;
+            ancestors.push(draw_elem_spec(&tc, 4, &mut zero));
+        }
+        if force_undecl {
+            ancestors[0].decls.insert(0, ("", Some("urn:one")));
+            ancestors[1].decls.insert(0, ("", None));
+        }
+        let mut budget = 16;
+        let mut target = draw_elem_spec(&tc, 0, &mut budget);
+        target.attrs.push(AttrSpec::Normal {
+            prefix: "",
+            name: "ID",
+            val: "target".to_owned(),
+            single_quote: false,
+        });
+
+        let apply_decls =
+            |decls: &[(&'static str, Option<&'static str>)],
+             ns: &mut BTreeMap<&'static str, &'static str>| {
+                let mut seen = HashSet::new();
+                for &(prefix, uri) in decls {
+                    if !seen.insert(prefix) {
+                        continue;
+                    }
+                    if prefix.is_empty() {
+                        match uri {
+                            Some(u) => {
+                                ns.insert("", u);
+                            }
+                            None => {
+                                ns.remove("");
+                            }
+                        }
+                    } else if let Some(u) = uri {
+                        ns.insert(prefix, u);
+                    }
+                }
+            };
+        let apply_xml_attrs =
+            |attrs: &[AttrSpec], out: &mut BTreeMap<&'static str, &'static str>| {
+                let mut seen = HashSet::new();
+                for attr in attrs {
+                    match attr {
+                        AttrSpec::XmlLang(v) if seen.insert("lang") => {
+                            out.insert("lang", *v);
+                        }
+                        AttrSpec::XmlSpace(v) if seen.insert("space") => {
+                            out.insert("space", *v);
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+        let mut oracle_ns = BTreeMap::new();
+        let mut oracle_xml = BTreeMap::new();
+        let mut target_own_xml = BTreeMap::new();
+        for anc in &ancestors {
+            apply_decls(&anc.decls, &mut oracle_ns);
+            apply_xml_attrs(&anc.attrs, &mut oracle_xml);
+        }
+        apply_decls(&target.decls, &mut oracle_ns);
+        apply_xml_attrs(&target.attrs, &mut oracle_xml);
+        apply_xml_attrs(&target.attrs, &mut target_own_xml);
+
+        let mut excl_ns: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+        let elem_prefix = if !target.prefix.is_empty() && oracle_ns.contains_key(target.prefix) {
+            target.prefix
+        } else {
+            ""
+        };
+        if let Some(&u) = oracle_ns.get(elem_prefix) {
+            excl_ns.insert(elem_prefix, u);
+        }
+        let mut seen_attrs: HashSet<(&str, &str)> = HashSet::new();
+        for attr in &target.attrs {
+            match attr {
+                AttrSpec::Normal { prefix, name, .. } => {
+                    let (p, ns_uri) = if !prefix.is_empty()
+                        && let Some(&u) = oracle_ns.get(prefix)
+                    {
+                        (*prefix, u)
+                    } else {
+                        ("", "")
+                    };
+                    if seen_attrs.insert((ns_uri, *name)) && !p.is_empty() {
+                        excl_ns.insert(p, ns_uri);
+                    }
+                }
+                AttrSpec::XmlLang(_) => {
+                    seen_attrs.insert((XML_NAMESPACE, "lang"));
+                }
+                AttrSpec::XmlSpace(_) => {
+                    seen_attrs.insert((XML_NAMESPACE, "space"));
+                }
+            }
+        }
+        let parsed_pl = PrefixList::parse(prefix_list).unwrap();
+        for &p in parsed_pl.as_slice() {
+            if let Some(&u) = oracle_ns.get(p) {
+                excl_ns.insert(p, u);
+            }
+        }
+
+        let mut root = target;
+        for mut anc in ancestors.into_iter().rev() {
+            anc.children.push(ChildSpec::Elem(root));
+            root = anc;
+        }
+        let mut xml = String::new();
+        let mut flipped_xml = String::new();
+        render_elem(&root, &HashMap::new(), false, &mut xml);
+        render_elem(&root, &HashMap::new(), true, &mut flipped_xml);
+
+        let doc = parse_xml(&xml, 1024 * 1024, 100_000, 128).unwrap();
+        let flipped_doc = parse_xml(&flipped_xml, 1024 * 1024, 100_000, 128).unwrap();
+        let target_node = doc
+            .descendants()
+            .find(|n| n.is_element() && unprefixed_attr(*n, "ID") == Some("target"))
+            .unwrap();
+        let flipped_target = flipped_doc
+            .descendants()
+            .find(|n| n.is_element() && unprefixed_attr(*n, "ID") == Some("target"))
+            .unwrap();
+
+        let mut ws = C14nWorkspace::new();
+        let mut flipped_ws = C14nWorkspace::new();
+        for (mode, plist, expected_ns, expected_xml) in [
+            (C14nMode::Inclusive, "", &oracle_ns, &oracle_xml),
+            (C14nMode::Exclusive, prefix_list, &excl_ns, &target_own_xml),
+        ] {
+            let once = c14n_elem_with_ws(
+                &doc,
+                target_node,
+                mode,
+                with_comments,
+                plist,
+                false,
+                &mut ws,
+            );
+            if !with_comments {
+                assert!(!once.contains("<!--"));
+            }
+            let once_doc = parse_xml(&once, 1024 * 1024, 100_000, 128).unwrap();
+            let apex = once_doc.root_element();
+            let got_ns: BTreeMap<&str, &str> = apex.own_namespaces().collect();
+            let got_xml: BTreeMap<&str, &str> = apex
+                .attributes()
+                .filter(|a| a.namespace() == Some(XML_NAMESPACE))
+                .map(|a| (a.name(), a.value()))
+                .collect();
+            assert_eq!(
+                got_ns, *expected_ns,
+                "mode={mode:?} plist={plist:?} xml={xml}"
+            );
+            assert_eq!(
+                got_xml, *expected_xml,
+                "mode={mode:?} plist={plist:?} xml={xml}"
+            );
+            assert_eq!(once, c14n_str(&once, mode, with_comments, plist, false));
+            assert_eq!(
+                once,
+                c14n_elem_with_ws(
+                    &flipped_doc,
+                    flipped_target,
+                    mode,
+                    with_comments,
+                    plist,
+                    false,
+                    &mut flipped_ws
+                )
+            );
+        }
+    }
+
+    #[hegel::test]
+    fn dom_matches_xml_de_rejection_and_normalization(tc: TestCase) {
+        let prolog = tc.draw(gs::sampled_from(
+            &[
+                "",
+                " ",
+                "\u{FEFF}",
+                "\u{FEFF}\u{FEFF}",
+                "<?xml version=\"1.0\"?>",
+            ][..],
+        ));
+        let body = if tc.draw(gs::booleans()) {
+            draw_xml_like(&tc).replace("<!DOCTYPE", "")
+        } else {
+            let mut budget = 16;
+            let elem = draw_elem_spec(&tc, 0, &mut budget);
+            let mut out = String::new();
+            render_elem(&elem, &HashMap::new(), tc.draw(gs::booleans()), &mut out);
+            out
+        };
+        let xml = format!("{prolog}<r xmlns=\"urn:root\">{body}</r>");
+        if !xml
+            .as_bytes()
+            .windows(9)
+            .any(|w| w.eq_ignore_ascii_case(b"<!doctype"))
+            && !xml.contains("XMLSchema-instance")
+        {
+            let dom_res = parse_xml(
+                &xml,
+                1024 * 1024,
+                DEFAULT_MAX_XML_NODES,
+                DEFAULT_MAX_XML_DEPTH,
+            );
+            let de_res = deserialize_xml_bounded_strict_root::<IgnoredElement>(
+                &xml,
+                1024 * 1024,
+                &["r"],
+                "urn:root",
+            );
+            assert_eq!(
+                dom_res.is_ok(),
+                de_res.is_ok(),
+                "dom={dom_res:?} vs xml_de={de_res:?} for {xml:?}"
+            );
+            if let (Ok(doc), Ok((_, de_nodes, _))) = (dom_res, de_res) {
+                let dom_elems = doc.descendants().filter(Node::is_element).count() as u32;
+                assert_eq!(dom_elems + 1, de_nodes);
+            }
+        }
+
+        let raw_attr = draw_attr_val(&tc);
+        const TEXT_PARTS: &[&str] = &[
+            "",
+            "x",
+            " ",
+            "\t",
             "\r",
             "\n",
             "\r\n",
-            "<a/>",
-            "<a>",
-            "</a>",
-            "&#xD;",
             "&amp;",
-            "x",
-            "<!--\r-->",
+            "&lt;",
+            "&gt;",
+            "&quot;",
+            "&apos;",
+            "&#xD;",
+            "&#xA;",
+            "&#x9;",
+            "<![CDATA[]]>",
+            "<![CDATA[ab]]>",
+            "<![CDATA[c\r\nd\re]]>",
+            "<!--c-->",
+            "<?p?>",
         ];
-
-        let bom_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
-        let decl_ws = tc.draw(gs::optional(gs::sampled_from(DECL_WS)));
-        let body = tc.draw(gs::vecs(gs::sampled_from(BODY_TOKENS)).max_size(16));
-
-        let mut xml = "\u{FEFF}".repeat(bom_count);
-        if let Some(ws) = decl_ws {
-            xml.push_str("<?xml");
-            xml.push_str(ws);
-            xml.push_str("version=\"1.0\"?>");
+        let raw_text = tc
+            .draw(gs::vecs(gs::sampled_from(TEXT_PARTS)).max_size(10))
+            .concat();
+        let attr_xml = format!(
+            r#"<saml2:Attribute xmlns:saml2="{SAML_ASSERTION_NS}" Name="{raw_attr}"><saml2:AttributeValue>{raw_text}</saml2:AttributeValue></saml2:Attribute>"#
+        );
+        let attr_doc = parse_xml(
+            &attr_xml,
+            64 * 1024,
+            DEFAULT_MAX_XML_NODES,
+            DEFAULT_MAX_XML_DEPTH,
+        )
+        .unwrap();
+        let de_attr: CoreAttribute = deserialize_xml(&attr_xml).unwrap();
+        assert_eq!(
+            de_attr.name.as_deref(),
+            unprefixed_attr(attr_doc.root_element(), "Name")
+        );
+        assert_eq!(de_attr.values.len(), 1);
+        let val_node = attr_doc
+            .root_element()
+            .children()
+            .find(Node::is_element)
+            .unwrap();
+        let mut dom_text = String::new();
+        for child in val_node.children() {
+            if child.is_text() {
+                dom_text.push_str(child.text().unwrap_or(""));
+            }
         }
-        for tok in body {
-            xml.push_str(tok);
+        let expected_val = (!is_xml_whitespace(dom_text.as_bytes())).then_some(dom_text.as_str());
+        assert_eq!(de_attr.values[0].value.as_deref(), expected_val);
+    }
+
+    #[hegel::test]
+    fn dom_pending_text_coalescing_and_cr_entity(tc: TestCase) {
+        const PLAIN: &[&str] = &["a", "bc", " ", "\r", "\n", "\r\n", "x\r\ny\rz", "é", "🎉"];
+        const CDATA: &[&str] = &["", "hi", "p\r\nq\rr", "&amp;", "\r", "\n"];
+        const REFS: &[(&str, char)] = &[
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+            ("&#xD;", '\r'),
+            ("&#13;", '\r'),
+            ("&#xA;", '\n'),
+            ("&#x9;", '\t'),
+            ("&#x20;", ' '),
+            ("&#x26;", '&'),
+            ("&#x1F600;", '\u{1F600}'),
+        ];
+        const SEPS: &[&str] = &["<!--c-->", "<?p?>", "<k/>"];
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Child {
+            Text(String),
+            Other,
         }
 
-        if let Ok((prepared, _)) = prepare_xml_with_summary(&xml, 64 * 1024, 1024, 32) {
-            let stripped = strip_utf8_bom(&xml);
-            let mut expected = stripped.as_bytes().to_vec();
-            for i in 0..expected.len() {
-                if expected[i] == b'\r' && expected.get(i + 1) != Some(&b'\n') {
-                    expected[i] = b'\n';
+        let count = tc.draw(gs::integers::<usize>().min_value(0).max_value(16));
+        let mut xml = String::from("<e>");
+        let mut raw_plain = String::new();
+        let mut cur_text = String::new();
+        let mut expected = Vec::new();
+        let flush_plain = |raw: &mut String, cur: &mut String| {
+            if !raw.is_empty() {
+                cur.push_str(&normalize_eol(raw));
+                raw.clear();
+            }
+        };
+        for _ in 0..count {
+            match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(3)) {
+                0 => {
+                    let s = tc.draw(gs::sampled_from(PLAIN));
+                    xml.push_str(s);
+                    raw_plain.push_str(s);
+                }
+                1 => {
+                    flush_plain(&mut raw_plain, &mut cur_text);
+                    let s = tc.draw(gs::sampled_from(CDATA));
+                    xml.push_str("<![CDATA[");
+                    xml.push_str(s);
+                    xml.push_str("]]>");
+                    cur_text.push_str(&normalize_eol(s));
+                }
+                2 => {
+                    flush_plain(&mut raw_plain, &mut cur_text);
+                    let (raw, ch) = tc.draw(gs::sampled_from(REFS));
+                    xml.push_str(raw);
+                    cur_text.push(ch);
+                }
+                _ => {
+                    flush_plain(&mut raw_plain, &mut cur_text);
+                    if !cur_text.is_empty() {
+                        expected.push(Child::Text(std::mem::take(&mut cur_text)));
+                    }
+                    xml.push_str(tc.draw(gs::sampled_from(SEPS)));
+                    expected.push(Child::Other);
                 }
             }
-            if expected.starts_with(b"<?xml")
-                && matches!(expected.get(5), Some(b'\t' | b'\n' | b'\r'))
-            {
-                expected[5] = b' ';
-            }
-
-            let out = prepared.into_normalized();
-            assert_eq!(out.as_bytes(), expected.as_slice());
-            assert_eq!(out.len(), stripped.len());
-            assert_eq!(matches!(out, Cow::Borrowed(_)), out.as_ref() == stripped);
         }
+        flush_plain(&mut raw_plain, &mut cur_text);
+        if !cur_text.is_empty() {
+            expected.push(Child::Text(cur_text));
+        }
+        xml.push_str("</e>");
+
+        let doc = parse_xml(&xml, 64 * 1024, 1024, 16).unwrap();
+        let mut prev_text = false;
+        let actual: Vec<Child> = doc
+            .root_element()
+            .children()
+            .map(|c| {
+                if c.is_text() {
+                    assert!(!prev_text, "adjacent uncoalesced text nodes in {xml:?}");
+                    prev_text = true;
+                    let t = c.text().unwrap();
+                    assert!(!t.is_empty(), "empty text node in {xml:?}");
+                    Child::Text(t.to_owned())
+                } else {
+                    prev_text = false;
+                    Child::Other
+                }
+            })
+            .collect();
+        assert_eq!(actual, expected, "mismatch for {xml:?}");
+    }
+
+    #[hegel::test]
+    fn dom_node_ranges_closing_ws_bom_and_tree_invariants(tc: TestCase) {
+        let mut budget = 24;
+        let root_spec = draw_elem_spec(&tc, 0, &mut budget);
+        let bom = if tc.draw(gs::booleans()) {
+            "\u{FEFF}"
+        } else {
+            ""
+        };
+        let pre = tc.draw(gs::sampled_from(&["", "<!--p-->", "<?pi v?>"][..]));
+        let post = tc.draw(gs::sampled_from(&["", "<!--q-->", "<?pi2?>"][..]));
+        let close_ws = tc.draw(gs::sampled_from(&["", " ", "\t", "  \r\n "][..]));
+
+        let mut rendered = String::new();
+        render_elem(
+            &root_spec,
+            &HashMap::new(),
+            tc.draw(gs::booleans()),
+            &mut rendered,
+        );
+        let spaced = inject_closing_tag_ws(&rendered, close_ws);
+        let xml = format!("{bom}{pre}{spaced}{post}");
+
+        let doc = parse_xml(&xml, 1024 * 1024, 10_000, 128).unwrap();
+        assert_eq!(
+            doc.input_text(),
+            xml.strip_prefix('\u{FEFF}').unwrap_or(&xml)
+        );
+        assert!(doc.root().parent().is_none());
+        let root_elems: Vec<_> = doc.root().children().filter(Node::is_element).collect();
+        assert_eq!(root_elems, vec![doc.root_element()]);
+
+        let mut visited = 0usize;
+        let mut stack = vec![doc.root()];
+        while let Some(node) = stack.pop() {
+            visited += 1;
+            let mut prev_elem_end = 0usize;
+            for child in node.children() {
+                assert_eq!(child.parent(), Some(node));
+                if child.is_element() {
+                    let r = child.range();
+                    assert!(prev_elem_end <= r.start);
+                    prev_elem_end = r.end;
+                    if node.is_element() {
+                        assert!(node.range().start < r.start && r.end < node.range().end);
+                    }
+                    let slice = &doc.input_text()[r];
+                    let qname = child.qname();
+                    assert!(
+                        slice
+                            .strip_prefix('<')
+                            .and_then(|s| s.strip_prefix(qname))
+                            .is_some()
+                    );
+                    assert!(slice.ends_with('>'));
+                    if !slice.ends_with("/>") {
+                        let close_start = slice.rfind("</").unwrap();
+                        assert_eq!(
+                            slice[close_start + 2..slice.len() - 1]
+                                .trim_end_matches([' ', '\t', '\r', '\n']),
+                            qname
+                        );
+                    }
+                    let expected_qname = if child.prefix().is_empty() {
+                        child.local_name().to_owned()
+                    } else {
+                        format!("{}:{}", child.prefix(), child.local_name())
+                    };
+                    assert_eq!(qname, expected_qname);
+                } else {
+                    assert_eq!(child.range(), 0..0);
+                }
+                stack.push(child);
+            }
+        }
+        assert_eq!(visited, doc.descendants().count());
+    }
+
+    #[hegel::test]
+    fn dom_pi_whitespace_preservation(tc: TestCase) {
+        const TARGETS: &[&str] = &["pi", "t", "xml-stylesheet", "XMLx", "a_b-1"];
+        const LEAD_WS: &[&str] = &[" ", "\t", "   ", " \t\r\n "];
+        const DATA: &[&str] = &["", "v", "a b", "v  ", "v\t\n ", "x\r\ny ", "a=1 b='2'   "];
+
+        let target = tc.draw(gs::sampled_from(TARGETS));
+        let lead_ws = tc.draw(gs::sampled_from(LEAD_WS));
+        let data = tc.draw(gs::sampled_from(DATA));
+
+        let bare_xml = format!("<e><?{target}?></e>");
+        let bare_doc = parse_xml(&bare_xml, 1024, 16, 8).unwrap();
+        let bare_pi = bare_doc
+            .root_element()
+            .children()
+            .next()
+            .and_then(Node::pi)
+            .unwrap();
+        assert_eq!(bare_pi.target, target);
+        assert_eq!(bare_pi.value, None);
+
+        let xml = format!("<e><?{target}{lead_ws}{data}?></e>");
+        let doc = parse_xml(&xml, 1024, 16, 8).unwrap();
+        let pi = doc
+            .root_element()
+            .children()
+            .next()
+            .and_then(Node::pi)
+            .unwrap();
+        assert_eq!(pi.target, target);
+        let expected_val = (!data.is_empty()).then_some(data);
+        assert_eq!(pi.value, expected_val);
+
+        let c14n = c14n_elem(
+            &doc,
+            doc.root_element(),
+            C14nMode::Inclusive,
+            false,
+            "",
+            false,
+        );
+        let expected_c14n = match expected_val {
+            None => format!("<e><?{target}?></e>"),
+            Some(v) => format!("<e><?{target} {}?></e>", normalize_eol(v)),
+        };
+        assert_eq!(c14n, expected_c14n);
     }
 }

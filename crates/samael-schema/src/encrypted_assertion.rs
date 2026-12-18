@@ -146,6 +146,7 @@ pub fn inspect_single_assertion_root_with_limits(
                     &mut scratch,
                     |xmlns_prefix, uri| {
                         let key = xmlns_prefix.unwrap_or("").as_bytes();
+                        let uri = uri.as_ref();
                         if is_assertion_local {
                             if key == prefix_key && uri == SAML_ASSERTION_NS {
                                 is_saml_assertion = true;
@@ -1184,6 +1185,7 @@ mod test {
         #[hegel::test]
         fn inspect_single_assertion_root_no_panic_xml_like(tc: TestCase) {
             let input = draw_xml_like_string(&tc, EXTRA_XML_TOKENS);
+            tc.note(&format!("{input:?}"));
             let _ = inspect_single_assertion_root(&input);
         }
 

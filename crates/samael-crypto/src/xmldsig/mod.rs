@@ -2,6 +2,7 @@
 //! signature verification and single-parse template signing.
 
 mod c14n;
+mod dom;
 mod parse;
 mod sign;
 #[cfg(test)]

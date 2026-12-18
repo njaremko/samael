@@ -11,7 +11,8 @@ pub enum CryptoError {
     #[error("Encountered an invalid signature")]
     InvalidSignature,
 
-    /// The XML document contains no digital signature.
+    /// The XML document contains no digital signature (or, for root-only helpers, the root
+    /// element lacks a direct-child `<ds:Signature>`).
     #[error("Missing XML digital signature")]
     MissingSignature,
 
@@ -108,17 +109,17 @@ pub enum CryptoError {
         uri: String,
     },
 
-    /// An XML `ID` attribute value is malformed.
+    /// An XML `ID` or `xml:id` attribute value is malformed.
     #[error("Malformed XML ID attribute value: {id}")]
     InvalidIdAttribute {
-        /// Malformed `ID` attribute value.
+        /// Malformed `ID` or `xml:id` attribute value.
         id: String,
     },
 
-    /// Multiple XML elements share the same `ID` attribute value.
+    /// Multiple XML elements share the same `ID` or `xml:id` attribute value.
     #[error("Duplicate XML ID attribute value: {id}")]
     DuplicateIdAttribute {
-        /// Duplicated `ID` attribute value.
+        /// Duplicated `ID` or `xml:id` attribute value.
         id: String,
     },
 
@@ -228,13 +229,6 @@ pub enum CryptoError {
     EncryptedAssertionValueMethodUnsupported {
         /// Unsupported content-encryption method URI.
         method: String,
-    },
-
-    /// Base64 decoding failed.
-    #[error("Base64 decoding error: {error}")]
-    Base64Error {
-        /// Underlying base64 decoding error message.
-        error: String,
     },
 
     /// Obtaining cryptographically secure random bytes failed.

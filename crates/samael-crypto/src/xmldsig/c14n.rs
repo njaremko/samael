@@ -3,18 +3,20 @@
 
 use std::collections::HashMap;
 
-use roxmltree::{Document, Node, NodeId};
-
 use samael_core::algorithms::C14nAlgorithm;
 use samael_core::ns::XML_NAMESPACE;
+use samael_core::traits::reserve_str_capped;
 
 use crate::error::CryptoError;
 use crate::signing::{DigestBytes, Hasher};
 
-use super::parse::{attr_qname, elem_qname, split_qname, start_tag_declares_xmlns};
+use super::dom::{Node, NodeId, XmlDoc};
 
 /// Maximum number of whitespace-separated tokens accepted in `PrefixList` (counted before dedup).
 const MAX_PREFIX_LIST: usize = 256;
+
+/// Maximum live entries stored inline before [`ScopedNsMap`] promotes to a `HashMap`.
+const SMALL_NS_LIMIT: usize = 16;
 
 /// Buffer threshold in bytes before flushing canonicalized output into a streaming [`Hasher`].
 const HASH_BUF_LEN: usize = 4096;
@@ -194,18 +196,12 @@ impl C14nSink for BoundedTeeSink<'_> {
     #[inline]
     fn write(&mut self, s: &str) -> Result<(), CryptoError> {
         self.budget.consume(s.len())?;
-        if self.buf.capacity() - self.buf.len() < s.len() {
-            let needed = self.buf.len() + s.len();
-            let max_total = needed.saturating_add(self.budget.remaining);
-            let doubled = self
-                .buf
-                .capacity()
-                .max(256)
-                .saturating_mul(2)
-                .min(max_total);
-            let target = doubled.max(needed);
-            self.buf.reserve_exact(target - self.buf.len());
-        }
+        let max_total = self
+            .buf
+            .len()
+            .saturating_add(s.len())
+            .saturating_add(self.budget.remaining);
+        reserve_str_capped(&mut self.buf, s.len(), 256, max_total);
         self.buf.push_str(s);
         if self.buf.len() - self.hashed_len >= HASH_BUF_LEN {
             self.hasher.update(&self.buf.as_bytes()[self.hashed_len..]);
@@ -247,39 +243,109 @@ impl C14nSink for BoundedVecSink<'_> {
     }
 }
 
-/// Namespace map supporting `O(1)`-per-mutation rollback without cloning the underlying `HashMap`.
+/// Namespace map supporting `O(1)`-per-mutation rollback without cloning the underlying map.
 ///
-/// `""` represents the default namespace; stored URIs are always non-empty (absent = unbound).
-#[derive(Default)]
-struct ScopedNsMap<'d> {
-    current: HashMap<&'d str, &'d str>,
-    undo: Vec<(&'d str, Option<&'d str>)>,
+/// Uses a flat linear scan while at most [`SMALL_NS_LIMIT`] entries are live, promoting to a
+/// `HashMap` on the 17th distinct entry. `""` represents the default namespace.
+pub(super) struct ScopedNsMap<'d, V> {
+    small: Vec<(&'d str, V)>,
+    map: Option<HashMap<&'d str, V>>,
+    undo: Vec<(&'d str, Option<V>)>,
 }
 
-impl<'d> ScopedNsMap<'d> {
-    fn clear(&mut self) {
-        self.current.clear();
+impl<V> Default for ScopedNsMap<'_, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> ScopedNsMap<'_, V> {
+    pub(super) const fn new() -> Self {
+        Self {
+            small: Vec::new(),
+            map: None,
+            undo: Vec::new(),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.small.clear();
+        if let Some(map) = &mut self.map {
+            map.clear();
+        }
         self.undo.clear();
     }
 
     #[inline]
-    fn get(&self, prefix: &str) -> Option<&'d str> {
-        self.current.get(prefix).copied()
-    }
-
-    #[inline]
-    fn checkpoint(&self) -> usize {
+    pub(super) fn checkpoint(&self) -> usize {
         self.undo.len()
     }
 
+    #[cfg(test)]
     #[inline]
-    fn set(&mut self, prefix: &'d str, uri: Option<&'d str>) -> bool {
-        let normalized = uri.filter(|u| !u.is_empty());
-        let prev = match normalized {
-            Some(u) => self.current.insert(prefix, u),
-            None => self.current.remove(prefix),
-        };
-        if prev != normalized {
+    pub(super) fn len(&self) -> usize {
+        match &self.map {
+            Some(map) => map.len(),
+            None => self.small.len(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+}
+
+impl<'d, V: Copy + Eq> ScopedNsMap<'d, V> {
+    #[inline]
+    fn get_entry(&self, prefix: &str) -> Option<(&'d str, V)> {
+        match &self.map {
+            Some(map) => map.get_key_value(prefix).map(|(&k, &v)| (k, v)),
+            None => self.small.iter().find(|&&(p, _)| p == prefix).copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, prefix: &str) -> Option<V> {
+        self.get_entry(prefix).map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn apply(&mut self, prefix: &'d str, value: Option<V>) -> Option<V> {
+        if let Some(map) = &mut self.map {
+            return match value {
+                Some(v) => map.insert(prefix, v),
+                None => map.remove(prefix),
+            };
+        }
+        match value {
+            Some(v) => {
+                if let Some((_, existing)) = self.small.iter_mut().find(|(p, _)| *p == prefix) {
+                    return Some(std::mem::replace(existing, v));
+                }
+                if self.small.len() >= SMALL_NS_LIMIT {
+                    let mut map = HashMap::with_capacity(SMALL_NS_LIMIT * 2);
+                    map.extend(self.small.drain(..));
+                    map.insert(prefix, v);
+                    self.map = Some(map);
+                } else {
+                    self.small.push((prefix, v));
+                }
+                None
+            }
+            None => self
+                .small
+                .iter()
+                .position(|(p, _)| *p == prefix)
+                .map(|idx| self.small.swap_remove(idx).1),
+        }
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, prefix: &'d str, value: Option<V>) -> bool {
+        let prev = self.apply(prefix, value);
+        if prev != value {
             self.undo.push((prefix, prev));
             true
         } else {
@@ -288,17 +354,35 @@ impl<'d> ScopedNsMap<'d> {
     }
 
     #[inline]
-    fn rollback(&mut self, cp: usize) {
-        for (prefix, prev) in self.undo.drain(cp..).rev() {
-            match prev {
-                Some(u) => {
-                    self.current.insert(prefix, u);
+    pub(super) fn rollback(&mut self, cp: usize) {
+        while self.undo.len() > cp {
+            if let Some((prefix, prev)) = self.undo.pop() {
+                let _ = self.apply(prefix, prev);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn for_each_current(&self, mut f: impl FnMut(&'d str, V)) {
+        match &self.map {
+            Some(map) => {
+                for (&prefix, &value) in map {
+                    f(prefix, value);
                 }
-                None => {
-                    self.current.remove(prefix);
+            }
+            None => {
+                for &(prefix, value) in &self.small {
+                    f(prefix, value);
                 }
             }
         }
+    }
+}
+
+impl<'d> ScopedNsMap<'d, &'d str> {
+    #[inline]
+    pub(super) fn set_str(&mut self, prefix: &'d str, uri: Option<&'d str>) -> bool {
+        self.set(prefix, uri.filter(|u| !u.is_empty()))
     }
 }
 
@@ -310,34 +394,36 @@ struct Scratch<'d> {
     attrs: Vec<(&'d str, &'d str, &'d str, &'d str)>,
 }
 
-enum Frame<'a, 'input> {
+enum Frame<'d> {
     Visit {
-        node: Node<'a, 'input>,
+        node: Node<'d>,
         is_apex: bool,
         depth: usize,
     },
     Exit {
-        qname: &'input str,
+        qname: &'d str,
         in_scope_cp: usize,
         rendered_cp: usize,
     },
 }
 
 /// Reusable allocations shared across multiple [`canonicalize`] calls over the same document.
-pub(crate) struct C14nWorkspace<'a, 'input> {
-    in_scope: ScopedNsMap<'a>,
-    rendered: ScopedNsMap<'a>,
-    inherited_xml_attrs: HashMap<&'a str, &'a str>,
-    scratch: Scratch<'a>,
-    stack: Vec<Frame<'a, 'input>>,
+pub(crate) struct C14nWorkspace<'d> {
+    in_scope: ScopedNsMap<'d, &'d str>,
+    rendered: ScopedNsMap<'d, &'d str>,
+    inherited_xml_attrs: HashMap<&'d str, &'d str>,
+    ancestors: Vec<NodeId>,
+    scratch: Scratch<'d>,
+    stack: Vec<Frame<'d>>,
 }
 
-impl C14nWorkspace<'_, '_> {
+impl C14nWorkspace<'_> {
     pub(crate) fn new() -> Self {
         Self {
-            in_scope: ScopedNsMap::default(),
-            rendered: ScopedNsMap::default(),
+            in_scope: ScopedNsMap::new(),
+            rendered: ScopedNsMap::new(),
             inherited_xml_attrs: HashMap::new(),
+            ancestors: Vec::new(),
             scratch: Scratch::default(),
             stack: Vec::with_capacity(32),
         }
@@ -347,6 +433,7 @@ impl C14nWorkspace<'_, '_> {
         self.in_scope.clear();
         self.rendered.clear();
         self.inherited_xml_attrs.clear();
+        self.ancestors.clear();
         self.scratch.local_prefixes.clear();
         self.scratch.ns_to_emit.clear();
         self.scratch.attrs.clear();
@@ -356,24 +443,21 @@ impl C14nWorkspace<'_, '_> {
 
 /// Canonicalizes `apex` (or the whole document including outside-root PIs/comments when
 /// `opts.include_doc_root_misc` is `true`) into `sink`, reusing buffers in `ws`.
-pub(crate) fn canonicalize<'a, 'input, S: C14nSink>(
-    doc: &'a Document<'input>,
-    apex: Node<'a, 'input>,
+pub(crate) fn canonicalize<'d, S: C14nSink>(
+    doc: &'d XmlDoc<'d>,
+    apex: Node<'d>,
     opts: &C14nOptions<'_>,
     sink: &mut S,
-    ws: &mut C14nWorkspace<'a, 'input>,
-) -> Result<(), CryptoError>
-where
-    'input: 'a,
-{
+    ws: &mut C14nWorkspace<'d>,
+) -> Result<(), CryptoError> {
     ws.clear();
     if opts.max_depth == 0 {
         return Err(CryptoError::XmlDepthExceeded { max: 0 });
     }
 
-    // Seed `in_scope` (and inherited `xml:*` attributes for Inclusive C14N, walking inner-to-outer
-    // so the innermost ancestor wins) from omitted ancestors.
-    let mut immediate_parent: Option<Node<'a, 'input>> = None;
+    // Walk omitted ancestors inner-to-outer so the innermost ancestor wins for inherited `xml:*`
+    // attributes (Inclusive C14N 1.0), then replay literal `xmlns` declarations outer-to-inner to
+    // preserve `xmlns=""` undeclarations.
     let mut ancestor_count = 0usize;
     let mut cur = apex.parent();
     while let Some(p) = cur {
@@ -384,7 +468,7 @@ where
                     max: opts.max_depth,
                 });
             }
-            immediate_parent.get_or_insert(p);
+            ws.ancestors.push(p.id());
             if opts.mode == C14nMode::Inclusive {
                 for attr in p.attributes() {
                     if attr.namespace() == Some(XML_NAMESPACE) {
@@ -397,18 +481,9 @@ where
         }
         cur = p.parent();
     }
-    // The immediate parent's `namespaces()` already holds all effective in-scope bindings
-    // (including `xmlns=""` undeclarations as `(None, "")`).
-    if let Some(parent) = immediate_parent {
-        for ns in parent.namespaces() {
-            let prefix = ns.name().unwrap_or("");
-            if prefix == "xml" {
-                continue;
-            }
-            let uri = ns.uri();
-            if !uri.is_empty() {
-                ws.in_scope.current.insert(prefix, uri);
-            }
+    for &aid in ws.ancestors.iter().rev() {
+        for (prefix, uri) in doc.node(aid).own_namespaces() {
+            let _ = ws.in_scope.apply(prefix, (!uri.is_empty()).then_some(uri));
         }
     }
 
@@ -417,7 +492,7 @@ where
         for child in doc.root().children() {
             if child.is_element() {
                 saw_root = true;
-                canonicalize_subtree(doc.input_text(), child, 1, opts, sink, ws)?;
+                canonicalize_subtree(child, 1, opts, sink, ws)?;
             } else if let Some(pi) = child.pi() {
                 if saw_root {
                     sink.write("\n")?;
@@ -437,27 +512,24 @@ where
             }
         }
     } else {
-        canonicalize_subtree(doc.input_text(), apex, ancestor_count + 1, opts, sink, ws)?;
+        canonicalize_subtree(apex, ancestor_count + 1, opts, sink, ws)?;
     }
 
     Ok(())
 }
 
-fn canonicalize_subtree<'a, 'input, S: C14nSink>(
-    input: &'input str,
-    apex: Node<'a, 'input>,
+fn canonicalize_subtree<'d, S: C14nSink>(
+    apex: Node<'d>,
     apex_depth: usize,
     opts: &C14nOptions<'_>,
     sink: &mut S,
-    ws: &mut C14nWorkspace<'a, 'input>,
-) -> Result<(), CryptoError>
-where
-    'input: 'a,
-{
+    ws: &mut C14nWorkspace<'d>,
+) -> Result<(), CryptoError> {
     let C14nWorkspace {
         in_scope,
         rendered,
         inherited_xml_attrs,
+        ancestors: _,
         scratch,
         stack,
     } = ws;
@@ -502,42 +574,21 @@ where
                     scratch.ns_to_emit.clear();
                     scratch.attrs.clear();
 
-                    let range = node.range();
-                    let qname = elem_qname(input, node);
-                    let may_have_attrs = !matches!(
-                        input.as_bytes().get(range.start + 1 + qname.len()),
-                        Some(b'>' | b'/')
-                    );
-                    let namespaces = node.namespaces();
-                    if may_have_attrs
-                        && namespaces.len() != 0
-                        && start_tag_declares_xmlns(input, range)
-                    {
-                        for ns in namespaces {
-                            let prefix = ns.name().unwrap_or("");
-                            if prefix == "xml" {
-                                continue;
-                            }
-                            if in_scope.set(prefix, Some(ns.uri())) {
-                                scratch.local_prefixes.push(prefix);
-                            }
+                    let qname = node.qname();
+                    let elem_prefix = node.prefix();
+                    for (prefix, uri) in node.own_namespaces() {
+                        if in_scope.set_str(prefix, Some(uri)) {
+                            scratch.local_prefixes.push(prefix);
                         }
                     }
 
-                    let (elem_prefix, _) = split_qname(qname);
-
                     for attr in node.attributes() {
-                        let (ns_uri, attr_prefix) = match attr.namespace() {
-                            None => ("", ""),
-                            Some(uri) => {
-                                let aq = attr_qname(input, attr);
-                                let (prefix, _) = split_qname(aq);
-                                (uri, prefix)
-                            }
-                        };
-                        scratch
-                            .attrs
-                            .push((ns_uri, attr.name(), attr_prefix, attr.value()));
+                        scratch.attrs.push((
+                            attr.namespace().unwrap_or(""),
+                            attr.name(),
+                            attr.prefix(),
+                            attr.value(),
+                        ));
                     }
 
                     match opts.mode {
@@ -560,8 +611,8 @@ where
                             }
                             if is_apex {
                                 for &p in opts.inclusive_prefixes.as_slice() {
-                                    if let Some((&key, &uri)) = in_scope.current.get_key_value(p)
-                                        && rendered.set(key, Some(uri))
+                                    if let Some((key, uri)) = in_scope.get_entry(p)
+                                        && rendered.set_str(key, Some(uri))
                                     {
                                         scratch.ns_to_emit.push((key, uri));
                                     }
@@ -582,11 +633,11 @@ where
                         }
                         C14nMode::Inclusive => {
                             if is_apex {
-                                for (&p, &uri) in &in_scope.current {
-                                    if rendered.set(p, Some(uri)) {
+                                in_scope.for_each_current(|p, uri| {
+                                    if rendered.set_str(p, Some(uri)) {
                                         scratch.ns_to_emit.push((p, uri));
                                     }
-                                }
+                                });
                             } else {
                                 for &p in &scratch.local_prefixes {
                                     consider_prefix(p, in_scope, rendered, &mut scratch.ns_to_emit);
@@ -653,15 +704,15 @@ where
                         write_escaped_text(sink, text)?;
                     } else {
                         let next_depth = depth.saturating_add(1);
-                        let mut child = node.last_child();
-                        while let Some(c) = child {
+                        let base = stack.len();
+                        for c in node.children() {
                             stack.push(Frame::Visit {
                                 node: c,
                                 is_apex: false,
                                 depth: next_depth,
                             });
-                            child = c.prev_sibling();
                         }
+                        stack[base..].reverse();
                     }
                 } else if node.is_text() {
                     write_escaped_text(sink, node.text().unwrap_or(""))?;
@@ -682,8 +733,8 @@ where
 #[inline]
 fn consider_prefix<'d>(
     p: &'d str,
-    in_scope: &ScopedNsMap<'d>,
-    rendered: &mut ScopedNsMap<'d>,
+    in_scope: &ScopedNsMap<'d, &'d str>,
+    rendered: &mut ScopedNsMap<'d, &'d str>,
     out: &mut Vec<(&'d str, &'d str)>,
 ) {
     if p == "xml" {
@@ -691,11 +742,11 @@ fn consider_prefix<'d>(
     }
     match in_scope.get(p) {
         Some(uri) => {
-            if rendered.set(p, Some(uri)) {
+            if rendered.set_str(p, Some(uri)) {
                 out.push((p, uri));
             }
         }
-        None if p.is_empty() && rendered.set("", None) => {
+        None if p.is_empty() && rendered.set_str("", None) => {
             out.push(("", ""));
         }
         None => {}
@@ -747,30 +798,40 @@ fn write_escaped_attr<S: C14nSink>(sink: &mut S, val: &str) -> Result<(), Crypto
     })
 }
 
-fn write_eol_normalized<S: C14nSink>(sink: &mut S, text: &str) -> Result<(), CryptoError> {
+/// Invokes `emit` for each slice of `text` after XML 1.0 §2.11 end-of-line normalization
+/// (`"\r\n"` and bare `'\r'` become `"\n"`).
+#[inline]
+pub(super) fn for_each_eol_normalized<E>(
+    text: &str,
+    mut emit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
     let bytes = text.as_bytes();
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\r' {
             if i > start {
-                sink.write(&text[start..i])?;
+                emit(&text[start..i])?;
             }
-            sink.write("\n")?;
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
+            emit("\n")?;
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
             } else {
-                i += 1;
-            }
+                1
+            };
             start = i;
         } else {
             i += 1;
         }
     }
     if start < text.len() {
-        sink.write(&text[start..])?;
+        emit(&text[start..])?;
     }
     Ok(())
+}
+
+fn write_eol_normalized<S: C14nSink>(sink: &mut S, text: &str) -> Result<(), CryptoError> {
+    for_each_eol_normalized(text, |chunk| sink.write(chunk))
 }
 
 fn write_comment<S: C14nSink>(sink: &mut S, body: &str) -> Result<(), CryptoError> {
@@ -802,14 +863,17 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
 
-    use super::ScopedNsMap;
+    use super::{SMALL_NS_LIMIT, ScopedNsMap};
 
-    const PREFIXES: &[&str] = &["", "p", "q", "r", "s", "t"];
+    const PREFIXES: &[&str] = &[
+        "", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13",
+        "p14", "p15", "p16", "p17", "p18",
+    ];
     const URIS: &[&str] = &["", "urn:1", "urn:2", "urn:3"];
 
     #[derive(Default)]
     struct ScopedNsMapMachine {
-        subject: ScopedNsMap<'static>,
+        subject: ScopedNsMap<'static, &'static str>,
         model: BTreeMap<&'static str, &'static str>,
         checkpoints: Vec<(usize, BTreeMap<&'static str, &'static str>)>,
     }
@@ -825,7 +889,7 @@ mod tests {
                 Some(u) => self.model.insert(prefix, u),
                 None => self.model.remove(prefix),
             };
-            assert_eq!(self.subject.set(prefix, uri), prev != normalized);
+            assert_eq!(self.subject.set_str(prefix, uri), prev != normalized);
         }
 
         #[rule]
@@ -845,6 +909,7 @@ mod tests {
             let (cp, snapshot) = self.checkpoints[idx].clone();
             self.checkpoints.truncate(idx);
             self.subject.rollback(cp);
+            assert_eq!(self.subject.undo_len(), cp);
             self.model = snapshot;
         }
 
@@ -860,15 +925,36 @@ mod tests {
             for &prefix in PREFIXES {
                 assert_eq!(self.subject.get(prefix), self.model.get(prefix).copied());
             }
-            assert_eq!(self.subject.current.len(), self.model.len());
-            assert!(self.subject.current.values().all(|uri| !uri.is_empty()));
+            assert_eq!(self.subject.len(), self.model.len());
+            let mut seen = BTreeMap::new();
+            self.subject.for_each_current(|prefix, uri| {
+                assert!(!uri.is_empty());
+                assert!(seen.insert(prefix, uri).is_none());
+            });
+            assert_eq!(seen, self.model);
         }
     }
 
     #[hegel::test]
     fn scoped_ns_map_matches_model(tc: TestCase) {
         hegel::stateful::machine(ScopedNsMapMachine::default())
-            .steps(60)
+            .steps(80)
             .run(tc);
+    }
+
+    #[test]
+    fn scoped_ns_map_promotes_above_small_limit_and_rolls_back() {
+        let mut map = ScopedNsMap::new();
+        for &prefix in &PREFIXES[..SMALL_NS_LIMIT] {
+            assert!(map.set_str(prefix, Some("urn:1")));
+        }
+        assert!(map.map.is_none());
+        let cp = map.checkpoint();
+        assert!(map.set_str(PREFIXES[SMALL_NS_LIMIT], Some("urn:2")));
+        assert!(map.map.is_some());
+        map.rollback(cp);
+        assert_eq!(map.undo_len(), cp);
+        assert_eq!(map.len(), SMALL_NS_LIMIT);
+        assert_eq!(map.get(PREFIXES[SMALL_NS_LIMIT]), None);
     }
 }

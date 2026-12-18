@@ -2101,7 +2101,7 @@ mod tests {
             let _ = verifier.verify_response_query(&input);
         }
 
-        #[hegel::test(test_cases = 32)]
+        #[hegel::test]
         fn sign_and_verify_request_round_trip(tc: TestCase) {
             let payload = draw_rfc3986_value(&tc, 1, 128);
             let relay_state = tc

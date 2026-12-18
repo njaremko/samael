@@ -811,6 +811,8 @@ mod tests {
                 } else {
                     assert_eq!(validate_http_endpoint_url(&s), Ok(parsed));
                 }
+            } else {
+                assert!(validate_http_endpoint_url(&s).is_err());
             }
         }
 

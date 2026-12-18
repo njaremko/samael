@@ -2,9 +2,9 @@
 
 //! Core protocol-independent primitives for `samael`.
 //!
-//! This crate intentionally contains no cryptographic dependencies, no `roxmltree`,
-//! and no `url` parser so downstream crates can compile in parallel with a minimal
-//! dependency graph.
+//! This crate intentionally contains no cryptographic dependencies and no `url`
+//! parser so downstream crates can compile in parallel with a minimal dependency
+//! graph.
 
 pub mod algorithms;
 pub mod attribute;
