@@ -10,6 +10,24 @@ use thiserror::Error;
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
+/// Returns `true` if `b` is an RFC 3986 §2.3 unreserved byte (`A-Za-z0-9-._~`).
+#[doc(hidden)]
+#[must_use]
+#[inline]
+pub const fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Returns the exact byte length of [`rfc3986_percent_encode`]`(input)`, saturating on overflow.
+#[doc(hidden)]
+#[must_use]
+pub fn rfc3986_encoded_len(input: &str) -> usize {
+    input
+        .bytes()
+        .map(|b| if is_rfc3986_unreserved(b) { 1 } else { 3 })
+        .fold(0usize, usize::saturating_add)
+}
+
 /// Borrowed components returned by [`validate_http_url`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -114,11 +132,7 @@ pub fn validate_http_url(input: &str) -> Result<ParsedHttpUrl<'_>, UrlError> {
         if host.is_empty() {
             return Err(UrlError::EmptyHost);
         }
-        if host.starts_with('.')
-            || host.contains("..")
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        if host.starts_with('.') || host.contains("..") || !host.bytes().all(is_rfc3986_unreserved)
         {
             return Err(UrlError::InvalidCharacter);
         }
@@ -192,13 +206,16 @@ pub fn split_uri_query_fragment(uri: &str) -> (&str, Option<&str>, Option<&str>)
     (before_query, query, fragment)
 }
 
-/// Appends pre-encoded query parameters `params` to `url` before any `#fragment`,
-/// without modifying existing percent-encoding or doubling trailing `?`/`&`.
+/// Appends query parameters written by `write_params` to `url` before any `#fragment`,
+/// reserving `params_cap` extra bytes and preserving existing percent-encoding without
+/// doubling trailing `?`/`&`. If `write_params` appends nothing, no separator is inserted.
+#[doc(hidden)]
 #[must_use]
-pub fn append_query_params(url: &str, params: &str) -> String {
-    if params.is_empty() {
-        return url.to_owned();
-    }
+pub fn append_query_params_with(
+    url: &str,
+    params_cap: usize,
+    write_params: impl FnOnce(&mut String),
+) -> String {
     let (before_fragment, fragment) = match url.split_once('#') {
         Some((before, frag)) => (before, Some(frag)),
         None => (url, None),
@@ -212,11 +229,19 @@ pub fn append_query_params(url: &str, params: &str) -> String {
     } else {
         "?"
     };
-    let extra = sep.len() + params.len() + fragment.map_or(0, |f| 1 + f.len());
-    let mut out = String::with_capacity(before_fragment.len() + extra);
+    let mut out = String::with_capacity(
+        url.len()
+            .saturating_add(sep.len())
+            .saturating_add(params_cap),
+    );
     out.push_str(before_fragment);
+    let sep_start = out.len();
     out.push_str(sep);
-    out.push_str(params);
+    let params_start = out.len();
+    write_params(&mut out);
+    if out.len() == params_start {
+        out.truncate(sep_start);
+    }
     if let Some(frag) = fragment {
         out.push('#');
         out.push_str(frag);
@@ -224,12 +249,22 @@ pub fn append_query_params(url: &str, params: &str) -> String {
     out
 }
 
+/// Appends pre-encoded query parameters `params` to `url` before any `#fragment`,
+/// without modifying existing percent-encoding or doubling trailing `?`/`&`.
+#[must_use]
+pub fn append_query_params(url: &str, params: &str) -> String {
+    if params.is_empty() {
+        return url.to_owned();
+    }
+    append_query_params_with(url, params.len(), |out| out.push_str(params))
+}
+
 /// Appends `input` percent-encoded per RFC 3986 with uppercase hex to `out`, leaving unreserved
 /// characters (`A-Za-z0-9-._~`) unchanged.
 #[doc(hidden)]
 pub fn rfc3986_percent_encode_into(input: &str, out: &mut String) {
     for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+        if is_rfc3986_unreserved(byte) {
             out.push(byte as char);
         } else {
             out.push('%');
@@ -547,6 +582,14 @@ mod tests {
             append_query_params("https://idp.example/sso#top", ""),
             "https://idp.example/sso#top"
         );
+        assert_eq!(
+            append_query_params_with("https://idp.example/sso#top", 8, |_| {}),
+            "https://idp.example/sso#top"
+        );
+        assert_eq!(
+            append_query_params_with("https://idp.example/sso?x=1", 8, |_| {}),
+            "https://idp.example/sso?x=1"
+        );
     }
 
     #[test]
@@ -626,10 +669,12 @@ mod tests {
     }
 
     mod props {
-        use super::*;
-        use proptest::prelude::*;
+        use hegel::generators as gs;
+        use hegel::{TestCase, tuples};
 
-        fn url_like_string() -> impl Strategy<Value = String> {
+        use super::*;
+
+        fn draw_url_like(tc: &TestCase) -> String {
             const SCHEMES: &[&str] = &["http://", "https://", "HTTP://", "ftp://", ""];
             const HOSTS: &[&str] = &[
                 "example.com",
@@ -647,138 +692,228 @@ mod tests {
                 "+", "-", ".", "_", "~", ":", "@", "[", "]", "<", ">", "\"", " ", "\t", "\n", "\r",
                 "\0", "é",
             ];
-            (
-                prop::sample::select(SCHEMES),
-                prop::sample::select(HOSTS),
-                prop::sample::select(PORTS),
-                prop::collection::vec(prop::sample::select(TOKENS), 0..=40),
-            )
-                .prop_map(|(scheme, host, port, tail)| {
-                    let mut s = format!("{scheme}{host}{port}");
-                    for tok in tail {
-                        s.push_str(tok);
-                    }
-                    s
-                })
+            let scheme = tc.draw(gs::sampled_from(SCHEMES));
+            let host = tc.draw(gs::sampled_from(HOSTS));
+            let port = tc.draw(gs::sampled_from(PORTS));
+            let tail = tc.draw(gs::vecs(gs::sampled_from(TOKENS)).max_size(40));
+            let mut s = format!("{scheme}{host}{port}");
+            for tok in tail {
+                s.push_str(tok);
+            }
+            s
         }
 
-        fn valid_like_http_url() -> impl Strategy<Value = String> {
+        fn draw_valid_fragmentless_http_url(tc: &TestCase) -> String {
             const SCHEMES: &[&str] = &["http://", "https://", "HTTPS://"];
             const HOSTS: &[&str] = &["example.com", "idp.example.", "[::1]", "a-1_b~2"];
             const PORTS: &[&str] = &["", ":1", ":8443", ":65535"];
             const SEG_TOKENS: &[&str] =
                 &["a", "b", "0", "-", ".", "_", "~", "/", "%20", "%2F", "="];
-            const QF_TOKENS: &[&str] = &["a", "1", "&", "=", "%20", "+", "?", "\\", ";", "#"];
-            (
-                prop::sample::select(SCHEMES),
-                prop::sample::select(HOSTS),
-                prop::sample::select(PORTS),
-                prop::collection::vec(prop::sample::select(SEG_TOKENS), 0..=12),
-                prop::option::of(prop::collection::vec(
-                    prop::sample::select(QF_TOKENS),
-                    0..=12,
-                )),
-                prop::option::of(prop::collection::vec(
-                    prop::sample::select(QF_TOKENS),
-                    0..=8,
-                )),
-            )
-                .prop_map(|(scheme, host, port, path, query, fragment)| {
-                    let mut s = format!("{scheme}{host}{port}");
-                    if !path.is_empty() {
-                        s.push('/');
-                        for tok in path {
-                            s.push_str(tok);
-                        }
-                    }
-                    if let Some(q) = query {
-                        s.push('?');
-                        for tok in q {
-                            s.push_str(tok);
-                        }
-                    }
-                    if let Some(f) = fragment {
-                        s.push('#');
-                        for tok in f {
-                            s.push_str(tok);
-                        }
-                    }
-                    s
-                })
+            const Q_TOKENS: &[&str] = &["a", "1", "&", "=", "%20", "+", "?", "\\", ";"];
+            let scheme = tc.draw(gs::sampled_from(SCHEMES));
+            let host = tc.draw(gs::sampled_from(HOSTS));
+            let port = tc.draw(gs::sampled_from(PORTS));
+            let path = tc.draw(gs::vecs(gs::sampled_from(SEG_TOKENS)).max_size(12));
+            let query = tc.draw(gs::optional(
+                gs::vecs(gs::sampled_from(Q_TOKENS)).max_size(12),
+            ));
+            let mut s = format!("{scheme}{host}{port}");
+            if !path.is_empty() {
+                s.push('/');
+                for tok in path {
+                    s.push_str(tok);
+                }
+            }
+            if let Some(q) = query {
+                s.push('?');
+                for tok in q {
+                    s.push_str(tok);
+                }
+            }
+            s
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig {
-                failure_persistence: None,
-                ..ProptestConfig::default()
-            })]
-
-            #[test]
-            fn helpers_never_panic(
-                s in prop_oneof![any::<String>(), url_like_string()],
-                params in prop_oneof![any::<String>(), url_like_string()],
-            ) {
-                let _ = validate_http_url(&s);
-                let _ = validate_http_endpoint_url(&s);
-                let _ = percent_decode_form_strict(&s);
-                let _ = rfc3986_percent_encode(&s);
-                let _ = append_query_params(&s, &params);
-                let _ = for_each_decoded_query_param::<()>(&s, |_, _, _| Ok(()));
-            }
-
-            #[test]
-            fn rfc3986_percent_encode_format_and_round_trip(s in any::<String>()) {
-                let encoded = rfc3986_percent_encode(&s);
-                let bytes = encoded.as_bytes();
-                let mut i = 0;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if b == b'%' {
-                        prop_assert!(i + 2 < bytes.len(), "truncated escape in {encoded:?}");
-                        let is_upper_hex = |x: u8| x.is_ascii_digit() || matches!(x, b'A'..=b'F');
-                        prop_assert!(
-                            is_upper_hex(bytes[i + 1]) && is_upper_hex(bytes[i + 2]),
-                            "non-uppercase-hex escape in {encoded:?}"
-                        );
-                        i += 3;
-                    } else {
-                        prop_assert!(
-                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'),
-                            "non-unreserved byte {b:#x} in {encoded:?}"
-                        );
-                        i += 1;
-                    }
-                }
-                prop_assert_eq!(percent_decode_form_strict(&encoded), Ok(s));
-            }
-
-            #[test]
-            fn endpoint_url_fragment_contract(
-                s in prop_oneof![any::<String>(), url_like_string(), valid_like_http_url()],
-            ) {
-                if let Ok(parsed) = validate_http_url(&s) {
-                    if s.contains('#') {
-                        prop_assert_eq!(
-                            validate_http_endpoint_url(&s),
-                            Err(UrlError::FragmentNotAllowed)
-                        );
-                    } else {
-                        prop_assert_eq!(validate_http_endpoint_url(&s), Ok(parsed));
-                    }
+        fn draw_valid_like_http_url(tc: &TestCase) -> String {
+            const QF_TOKENS: &[&str] = &["a", "1", "&", "=", "%20", "+", "?", "\\", ";", "#"];
+            let mut s = draw_valid_fragmentless_http_url(tc);
+            if let Some(f) = tc.draw(gs::optional(
+                gs::vecs(gs::sampled_from(QF_TOKENS)).max_size(8),
+            )) {
+                s.push('#');
+                for tok in f {
+                    s.push_str(tok);
                 }
             }
+            s
+        }
 
-            #[test]
-            fn query_param_rejects_semicolon(
-                prefix in prop_oneof![any::<String>(), url_like_string()],
-                suffix in prop_oneof![any::<String>(), url_like_string()],
-            ) {
-                let query = format!("{prefix};{suffix}");
-                prop_assert_eq!(
-                    for_each_decoded_query_param::<()>(&query, |_, _, _| Err(())),
-                    Err(QueryParamError::Semicolon)
-                );
+        fn draw_text_or_url_like(tc: &TestCase) -> String {
+            if tc.draw(gs::booleans()) {
+                tc.draw(gs::text())
+            } else {
+                draw_url_like(tc)
             }
+        }
+
+        #[hegel::test]
+        fn helpers_never_panic(tc: TestCase) {
+            let s = draw_text_or_url_like(&tc);
+            let params = draw_text_or_url_like(&tc);
+            let _ = validate_http_url(&s);
+            let _ = validate_http_endpoint_url(&s);
+            let _ = percent_decode_form_strict(&s);
+            let _ = rfc3986_percent_encode(&s);
+            let _ = append_query_params(&s, &params);
+            let _ = for_each_decoded_query_param::<()>(&s, |_, _, _| Ok(()));
+        }
+
+        #[hegel::test]
+        fn rfc3986_percent_encode_format_and_round_trip(tc: TestCase) {
+            let s = tc.draw(gs::text());
+            let encoded = rfc3986_percent_encode(&s);
+            assert_eq!(encoded.len(), rfc3986_encoded_len(&s));
+            let bytes = encoded.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'%' {
+                    assert!(i + 2 < bytes.len(), "truncated escape in {encoded:?}");
+                    let is_upper_hex = |x: u8| x.is_ascii_digit() || matches!(x, b'A'..=b'F');
+                    assert!(
+                        is_upper_hex(bytes[i + 1]) && is_upper_hex(bytes[i + 2]),
+                        "non-uppercase-hex escape in {encoded:?}"
+                    );
+                    i += 3;
+                } else {
+                    assert!(
+                        is_rfc3986_unreserved(b),
+                        "non-unreserved byte {b:#x} in {encoded:?}"
+                    );
+                    i += 1;
+                }
+            }
+            assert_eq!(percent_decode_form_strict(&encoded), Ok(s));
+        }
+
+        #[hegel::test]
+        fn endpoint_url_fragment_contract(tc: TestCase) {
+            let s = match tc.draw_silent(gs::integers::<u8>().max_value(2)) {
+                0 => tc.draw(gs::text()),
+                1 => draw_url_like(&tc),
+                _ => draw_valid_like_http_url(&tc),
+            };
+            if let Ok(parsed) = validate_http_url(&s) {
+                if s.contains('#') {
+                    assert_eq!(
+                        validate_http_endpoint_url(&s),
+                        Err(UrlError::FragmentNotAllowed)
+                    );
+                } else {
+                    assert_eq!(validate_http_endpoint_url(&s), Ok(parsed));
+                }
+            }
+        }
+
+        #[hegel::test]
+        fn query_param_rejects_semicolon(tc: TestCase) {
+            let prefix = draw_text_or_url_like(&tc);
+            let suffix = draw_text_or_url_like(&tc);
+            let query = format!("{prefix};{suffix}");
+            assert_eq!(
+                for_each_decoded_query_param::<()>(&query, |_, _, _| Err(())),
+                Err(QueryParamError::Semicolon)
+            );
+        }
+
+        #[hegel::test]
+        fn rfc3986_percent_encode_into_appends_to_prefix(tc: TestCase) {
+            let prefix = tc.draw(gs::text());
+            let input = tc.draw(gs::text());
+            let mut buf = prefix.clone();
+            rfc3986_percent_encode_into(&input, &mut buf);
+            assert_eq!(buf, format!("{prefix}{}", rfc3986_percent_encode(&input)));
+        }
+
+        #[hegel::test]
+        fn validate_http_url_rejects_extra_fragment_hash(tc: TestCase) {
+            const FRAG_ALPHABET: &str =
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?@!$&'()*+,;=";
+            let url = draw_valid_fragmentless_http_url(&tc);
+            let f1 = tc.draw(gs::text().alphabet(FRAG_ALPHABET).max_size(16));
+            let f2 = tc.draw(gs::text().alphabet(FRAG_ALPHABET).max_size(16));
+            assert_eq!(
+                validate_http_url(&format!("{url}#{f1}#{f2}")),
+                Err(UrlError::InvalidCharacter)
+            );
+        }
+
+        #[hegel::test]
+        fn append_query_params_preserves_fragment_and_matches_split(tc: TestCase) {
+            let url = if tc.draw(gs::booleans()) {
+                tc.draw(gs::text())
+            } else {
+                draw_valid_like_http_url(&tc)
+            };
+            let params = tc.draw(gs::text().exclude_characters("#"));
+            let appended = append_query_params(&url, &params);
+            if params.is_empty() {
+                assert_eq!(appended, url);
+                return;
+            }
+            let (before_query, query, fragment) = split_uri_query_fragment(&url);
+            let expected_query = match query {
+                None => params,
+                Some(q) if q.is_empty() || q.ends_with('&') => format!("{q}{params}"),
+                Some(q) => format!("{q}&{params}"),
+            };
+            assert_eq!(
+                split_uri_query_fragment(&appended),
+                (before_query, Some(expected_query.as_str()), fragment)
+            );
+        }
+
+        #[hegel::test]
+        fn for_each_decoded_query_param_round_trips_encoded_pairs(tc: TestCase) {
+            let pairs = tc.draw(
+                gs::vecs(tuples!(
+                    gs::text().min_size(1).max_size(24),
+                    gs::optional(gs::text().exclude_characters("&;").max_size(24)),
+                ))
+                .max_size(12),
+            );
+            let leading = tc.draw(gs::integers::<usize>().max_value(3));
+            let mut query = "&".repeat(leading);
+            let mut expected = Vec::with_capacity(pairs.len());
+            for (idx, (key, val)) in pairs.into_iter().enumerate() {
+                if idx > 0 {
+                    let seps = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+                    for _ in 0..seps {
+                        query.push('&');
+                    }
+                }
+                let raw_key = rfc3986_percent_encode(&key);
+                query.push_str(&raw_key);
+                if let Some(ref v) = val {
+                    query.push('=');
+                    query.push_str(v);
+                }
+                expected.push((raw_key, key, val));
+            }
+            let trailing = tc.draw(gs::integers::<usize>().max_value(3));
+            for _ in 0..trailing {
+                query.push('&');
+            }
+            let mut actual = Vec::new();
+            for_each_decoded_query_param::<()>(&query, |raw_key, decoded_key, raw_val| {
+                actual.push((
+                    raw_key.to_owned(),
+                    decoded_key.to_owned(),
+                    raw_val.map(str::to_owned),
+                ));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, expected);
         }
     }
 }

@@ -1739,6 +1739,38 @@ fn ignores_prefixed_xmldsig_attrs_and_preserves_key_too_small_error() {
             min_bits: 2048
         })
     ));
+    // Unsupported key algorithms (e.g. Ed25519) must not mask `KeyTooSmall` in either order.
+    let ed_cert = {
+        use der::Encode as _;
+        use der::asn1::BitStringRef;
+        use spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
+
+        let ed_spki = SubjectPublicKeyInfoRef {
+            algorithm: AlgorithmIdentifierRef {
+                oid: der::oid::ObjectIdentifier::new_unwrap("1.3.101.112"),
+                parameters: None,
+            },
+            subject_public_key: BitStringRef::from_bytes(&[0x42u8; 32]).unwrap(),
+        }
+        .to_der()
+        .unwrap();
+        let der = crate::x509::tests::build_test_cert(RSA_CERT_DER, None, Some(&ed_spki), None);
+        Certificate::from_der(der).unwrap()
+    };
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &[alt_rsa_cert(), ed_cert.clone()], &policy),
+        Err(CryptoError::KeyTooSmall {
+            bits: 1024,
+            min_bits: 2048
+        })
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(&resp, &[ed_cert, alt_rsa_cert()], &policy),
+        Err(CryptoError::KeyTooSmall {
+            bits: 1024,
+            min_bits: 2048
+        })
+    ));
 
     // Conversely, an unrelated RSA-1024 cert must not report `KeyTooSmall` on an ECDSA signature.
     let ec_alg = SignatureAlgorithm::EcdsaSha256.uri();
@@ -1873,6 +1905,19 @@ fn verify_and_extract_self_signed_and_sign_xml_edge_cases() {
     assert!(matches!(
         verify_and_extract_self_signed(&dup_id_bad_cert, 4, &policy),
         Err(CryptoError::DuplicateIdAttribute { ref id }) if id == "resp1"
+    ));
+    assert!(matches!(
+        verify_and_extract_self_signed(r#"<r ID="a"><c ID="a"/></r>"#, 4, &policy),
+        Err(CryptoError::DuplicateIdAttribute { ref id }) if id == "a"
+    ));
+    assert!(matches!(
+        verify_and_extract_self_signed(r#"<r ID="1bad"/>"#, 4, &policy),
+        Err(CryptoError::InvalidIdAttribute { ref id }) if id == "1bad"
+    ));
+    let single_sig_policy = policy.clone().with_max_signatures(1);
+    assert!(matches!(
+        verify_and_extract_self_signed(&self_dual_signed, 0, &single_sig_policy),
+        Err(CryptoError::TooManySignatures { actual: 2, max: 1 })
     ));
 
     // `sign_xml` rejects an existing sibling SHA-1 signature under default policy.
@@ -2368,8 +2413,12 @@ mod prop_tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::OnceLock;
 
-    use proptest::prelude::*;
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use samael_core::cert_encoding::decode_base64_xml_bounded;
+    use samael_core::traits::strip_utf8_bom;
 
+    use super::super::parse::prepare_xml_with_summary;
     use super::*;
 
     fn shared_cert() -> &'static Certificate {
@@ -2393,12 +2442,7 @@ mod prop_tests {
         );
     }
 
-    fn utf8_strategy() -> impl Strategy<Value = String> {
-        prop::collection::vec(any::<char>(), 0..=256)
-            .prop_map(|cs| cs.into_iter().collect::<String>())
-    }
-
-    fn xml_like_strategy() -> impl Strategy<Value = String> {
+    fn draw_xml_like(tc: &TestCase) -> String {
         const TOKENS: &[&str] = &[
             "<",
             ">",
@@ -2445,7 +2489,8 @@ mod prop_tests {
             SAML_PROTOCOL_NS,
             SAML_ASSERTION_NS,
         ];
-        prop::collection::vec(prop::sample::select(TOKENS), 0..=40).prop_map(|parts| parts.concat())
+        tc.draw(gs::vecs(gs::sampled_from(TOKENS)).max_size(40))
+            .concat()
     }
 
     const PREFIXES: &[&str] = &["", "p", "q", "r"];
@@ -2482,77 +2527,79 @@ mod prop_tests {
         Comment(&'static str),
     }
 
-    fn attr_val_strategy() -> impl Strategy<Value = String> {
+    fn draw_attr_val(tc: &TestCase) -> String {
         const PARTS: &[&str] = &[
             "x", " ", "&amp;", "&lt;", ">", "&quot;", "&apos;", "\r", "\n", "\t", "&#xD;", "&#xA;",
         ];
-        prop::collection::vec(prop::sample::select(PARTS), 0..=8).prop_map(|parts| parts.concat())
+        tc.draw(gs::vecs(gs::sampled_from(PARTS)).max_size(8))
+            .concat()
     }
 
-    fn text_strategy() -> impl Strategy<Value = String> {
+    fn draw_text(tc: &TestCase) -> String {
         const PARTS: &[&str] = &[
             "txt", " ", "&amp;", "&lt;", "&gt;", ">", "\"", "'", "\r", "\n", "\r\n", "&#xD;",
         ];
-        prop::collection::vec(prop::sample::select(PARTS), 0..=8).prop_map(|parts| parts.concat())
+        tc.draw(gs::vecs(gs::sampled_from(PARTS)).max_size(8))
+            .concat()
     }
 
-    fn attr_spec_strategy() -> impl Strategy<Value = AttrSpec> {
-        prop_oneof![
-            3 => (
-                prop::sample::select(PREFIXES),
-                prop::sample::select(NAMES),
-                attr_val_strategy(),
-                any::<bool>(),
-            )
-                .prop_map(|(prefix, name, val, single_quote)| AttrSpec::Normal {
-                    prefix,
-                    name,
-                    val,
-                    single_quote,
-                }),
-            1 => prop::sample::select(&["en", "fr", "en-US", ""]).prop_map(AttrSpec::XmlLang),
-            1 => prop::sample::select(&["default", "preserve"]).prop_map(AttrSpec::XmlSpace),
-        ]
+    fn draw_attr_spec(tc: &TestCase) -> AttrSpec {
+        match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(4)) {
+            0..=2 => AttrSpec::Normal {
+                prefix: tc.draw(gs::sampled_from(PREFIXES)),
+                name: tc.draw(gs::sampled_from(NAMES)),
+                val: draw_attr_val(tc),
+                single_quote: tc.draw(gs::booleans()),
+            },
+            3 => AttrSpec::XmlLang(tc.draw(gs::sampled_from(&["en", "fr", "en-US", ""][..]))),
+            _ => AttrSpec::XmlSpace(tc.draw(gs::sampled_from(&["default", "preserve"][..]))),
+        }
     }
 
-    fn elem_spec_strategy() -> impl Strategy<Value = ElemSpec> {
-        let leaf = elem_with_children(Just(Vec::new()).boxed());
-        leaf.prop_recursive(3, 16, 4, |inner| {
-            let child = prop_oneof![
-                2 => inner.prop_map(ChildSpec::Elem),
-                2 => text_strategy().prop_map(ChildSpec::Text),
-                1 => prop::sample::select(&["", " note ", "a-b", "line1\rline2"])
-                    .prop_map(ChildSpec::Comment),
-            ];
-            elem_with_children(prop::collection::vec(child, 0..=4).boxed())
-        })
-    }
-
-    fn elem_with_children(
-        children: BoxedStrategy<Vec<ChildSpec>>,
-    ) -> impl Strategy<Value = ElemSpec> {
-        let decl = (
-            prop::sample::select(PREFIXES),
-            prop::option::of(prop::sample::select(URIS)),
-        );
-        (
-            prop::collection::vec(decl, 0..=4),
-            prop::sample::select(PREFIXES),
-            prop::sample::select(NAMES),
-            prop::collection::vec(attr_spec_strategy(), 0..=5),
-            any::<bool>(),
+    fn draw_elem_spec(tc: &TestCase, depth: usize, budget: &mut usize) -> ElemSpec {
+        const MAX_DEPTH: usize = 4;
+        let decl_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+        let mut decls = Vec::with_capacity(decl_count);
+        for _ in 0..decl_count {
+            let prefix = tc.draw(gs::sampled_from(PREFIXES));
+            let uri = tc.draw(gs::optional(gs::sampled_from(URIS)));
+            decls.push((prefix, uri));
+        }
+        let prefix = tc.draw(gs::sampled_from(PREFIXES));
+        let name = tc.draw(gs::sampled_from(NAMES));
+        let attr_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
+        let mut attrs = Vec::with_capacity(attr_count);
+        for _ in 0..attr_count {
+            attrs.push(draw_attr_spec(tc));
+        }
+        let self_closing = tc.draw(gs::booleans());
+        let mut children = Vec::new();
+        if depth < MAX_DEPTH && *budget > 0 {
+            let child_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+            children.reserve(child_count);
+            for _ in 0..child_count {
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
+                let child = match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(4)) {
+                    0..=1 => ChildSpec::Elem(draw_elem_spec(tc, depth + 1, budget)),
+                    2..=3 => ChildSpec::Text(draw_text(tc)),
+                    _ => ChildSpec::Comment(
+                        tc.draw(gs::sampled_from(&["", " note ", "a-b", "line1\rline2"][..])),
+                    ),
+                };
+                children.push(child);
+            }
+        }
+        ElemSpec {
+            decls,
+            prefix,
+            name,
+            attrs,
+            self_closing,
             children,
-        )
-            .prop_map(
-                |(decls, prefix, name, attrs, self_closing, children)| ElemSpec {
-                    decls,
-                    prefix,
-                    name,
-                    attrs,
-                    self_closing,
-                    children,
-                },
-            )
+        }
     }
 
     fn render_elem(
@@ -2665,83 +2712,233 @@ mod prop_tests {
         out.push('>');
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            failure_persistence: None,
-            cases: 128,
-            ..ProptestConfig::default()
-        })]
+    #[hegel::test]
+    fn verify_never_panics_on_arbitrary_utf8(tc: TestCase) {
+        let input = tc.draw(gs::text().max_size(256));
+        assert_verify_never_panics(&input);
+    }
 
-        #[test]
-        fn verify_never_panics_on_arbitrary_utf8(input in utf8_strategy()) {
-            assert_verify_never_panics(&input);
-        }
+    #[hegel::test]
+    fn verify_never_panics_on_xml_like_strings(tc: TestCase) {
+        let input = draw_xml_like(&tc);
+        assert_verify_never_panics(&input);
+    }
 
-        #[test]
-        fn verify_never_panics_on_xml_like_strings(input in xml_like_strategy()) {
-            assert_verify_never_panics(&input);
-        }
+    #[hegel::test]
+    fn c14n_is_idempotent_for_inclusive_and_exclusive(tc: TestCase) {
+        let mut budget = 24;
+        let root = draw_elem_spec(&tc, 0, &mut budget);
+        let with_comments = tc.draw(gs::booleans());
+        let prefix_list = tc.draw(gs::sampled_from(PREFIX_LISTS));
 
-        #[test]
-        fn c14n_is_idempotent_for_inclusive_and_exclusive(
-            root in elem_spec_strategy(),
-            with_comments in any::<bool>(),
-            prefix_list in prop::sample::select(PREFIX_LISTS),
-        ) {
-            let empty = HashMap::new();
-            let mut xml = String::new();
-            let mut flipped_xml = String::new();
-            render_elem(&root, &empty, false, &mut xml);
-            render_elem(&root, &empty, true, &mut flipped_xml);
+        let empty = HashMap::new();
+        let mut xml = String::new();
+        let mut flipped_xml = String::new();
+        render_elem(&root, &empty, false, &mut xml);
+        render_elem(&root, &empty, true, &mut flipped_xml);
 
-            let prepared = prepare_xml(&xml, 1024 * 1024, 100_000, 128).unwrap();
-            let doc = parse_prepared_xml(&prepared, 100_000).unwrap();
-            let first_child = doc
-                .root_element()
-                .children()
-                .find(roxmltree::Node::is_element);
+        let prepared = prepare_xml(&xml, 1024 * 1024, 100_000, 128).unwrap();
+        let doc = parse_prepared_xml(&prepared, 100_000).unwrap();
+        let first_child = doc
+            .root_element()
+            .children()
+            .find(roxmltree::Node::is_element);
 
-            for (mode, plist) in [
-                (C14nMode::Inclusive, ""),
-                (C14nMode::Exclusive, prefix_list),
-            ] {
-                let once = c14n_elem(&doc, doc.root_element(), mode, with_comments, plist, false);
-                let twice = c14n_str(&once, mode, with_comments, plist, false);
-                let flipped = c14n_str(&flipped_xml, mode, with_comments, plist, false);
-                prop_assert_eq!(
-                    &once,
-                    &twice,
-                    "C14N not idempotent (mode={:?}, with_comments={}, plist={:?}) for:\n{}",
-                    mode,
-                    with_comments,
-                    plist,
-                    xml
+        for (mode, plist) in [
+            (C14nMode::Inclusive, ""),
+            (C14nMode::Exclusive, prefix_list),
+        ] {
+            let once = c14n_elem(&doc, doc.root_element(), mode, with_comments, plist, false);
+            let twice = c14n_str(&once, mode, with_comments, plist, false);
+            let flipped = c14n_str(&flipped_xml, mode, with_comments, plist, false);
+            if !with_comments {
+                assert!(
+                    !once.contains("<!--"),
+                    "C14N emitted comment with with_comments=false (mode={mode:?}, plist={plist:?}) for:\n{xml}"
                 );
-                prop_assert_eq!(
-                    &once,
-                    &flipped,
-                    "C14N not style-invariant (mode={:?}, with_comments={}, plist={:?}) for:\nA={}\nB={}",
-                    mode,
-                    with_comments,
-                    plist,
-                    xml,
-                    flipped_xml
-                );
+            }
+            assert_eq!(
+                &once, &twice,
+                "C14N not idempotent (mode={mode:?}, with_comments={with_comments}, plist={plist:?}) for:\n{xml}"
+            );
+            assert_eq!(
+                &once, &flipped,
+                "C14N not style-invariant (mode={mode:?}, with_comments={with_comments}, plist={plist:?}) for:\nA={xml}\nB={flipped_xml}"
+            );
 
-                if let Some(child) = first_child {
-                    let child_once = c14n_elem(&doc, child, mode, with_comments, plist, false);
-                    let child_twice = c14n_str(&child_once, mode, with_comments, plist, false);
-                    prop_assert_eq!(
-                        child_once,
-                        child_twice,
-                        "child C14N not idempotent (mode={:?}, with_comments={}, plist={:?}) for:\n{}",
-                        mode,
-                        with_comments,
-                        plist,
-                        xml
+            if let Some(child) = first_child {
+                let child_once = c14n_elem(&doc, child, mode, with_comments, plist, false);
+                let child_twice = c14n_str(&child_once, mode, with_comments, plist, false);
+                if !with_comments {
+                    assert!(
+                        !child_once.contains("<!--"),
+                        "child C14N emitted comment with with_comments=false (mode={mode:?}, plist={plist:?}) for:\n{xml}"
                     );
                 }
+                assert_eq!(
+                    child_once, child_twice,
+                    "child C14N not idempotent (mode={mode:?}, with_comments={with_comments}, plist={plist:?}) for:\n{xml}"
+                );
             }
+        }
+    }
+
+    #[hegel::test(test_cases = 40)]
+    fn decode_node_base64_bounded_matches_core_and_streams_boundary(tc: TestCase) {
+        let is_boundary = tc.draw(gs::booleans());
+        let raw = if is_boundary {
+            let len = tc.draw(gs::integers::<usize>().min_value(3065).max_value(3085));
+            let pattern = tc.draw(gs::binary().min_size(1).max_size(32));
+            let tail = tc.draw(gs::binary().max_size(4));
+            let mut buf: Vec<u8> = pattern.into_iter().cycle().take(len).collect();
+            let tail_start = len - tail.len();
+            buf[tail_start..].copy_from_slice(&tail);
+            buf
+        } else {
+            tc.draw(gs::binary().max_size(64))
+        };
+
+        let b64 = if tc.draw(gs::booleans()) {
+            let mut encoded = encode_base64_compact(&raw);
+            let ws_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
+            for _ in 0..ws_count {
+                let pos = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(encoded.len()),
+                );
+                let ws = tc.draw(gs::sampled_from(&[" ", "\t", "\n", "\r\n", "\r"][..]));
+                encoded.insert_str(pos, ws);
+            }
+            encoded
+        } else if is_boundary {
+            let mut encoded = encode_base64_compact(&raw);
+            match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(2)) {
+                0 => encoded.push_str("AAAA"),
+                1 => {
+                    let pos = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(encoded.len() - 1),
+                    );
+                    encoded.replace_range(pos..=pos, "!");
+                }
+                _ => {
+                    let drop_n = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+                    encoded.truncate(encoded.len() - drop_n);
+                }
+            }
+            encoded
+        } else {
+            tc.draw(gs::text().alphabet("ABZabz09+/= \t\n\r!-_").max_size(64))
+        };
+
+        let chunk_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
+        let mut cuts = Vec::with_capacity(chunk_count - 1);
+        for _ in 1..chunk_count {
+            cuts.push(tc.draw(gs::integers::<usize>().min_value(0).max_value(b64.len())));
+        }
+        cuts.sort_unstable();
+        let mut inner = String::with_capacity(b64.len() + 64);
+        let mut prev = 0usize;
+        for cut in cuts {
+            inner.push_str(&b64[prev..cut]);
+            let sep = tc.draw(gs::sampled_from(
+                &["<!--c-->", "<?pi?>", " ", "\t", "\n", "\r\n"][..],
+            ));
+            inner.push_str(sep);
+            prev = cut;
+        }
+        inner.push_str(&b64[prev..]);
+
+        let xml = format!("<v>{inner}</v>");
+        let prepared = prepare_xml(&xml, 64 * 1024, 64, 8).unwrap();
+        let doc = parse_prepared_xml(&prepared, 64).unwrap();
+        let root = doc.root_element();
+
+        let mut joined = String::new();
+        for child in root.children() {
+            if child.is_text() {
+                joined.push_str(child.text().unwrap_or(""));
+            }
+        }
+
+        let max_decoded = match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(2)) {
+            0 => raw.len(),
+            1 => raw.len().saturating_sub(1),
+            _ => raw.len().saturating_add(3),
+        };
+        let max_raw = joined.len().saturating_add(16);
+        if joined.len() <= max_decoded.saturating_mul(2).max(256) {
+            assert_eq!(
+                decode_node_base64_bounded(root, max_raw, max_decoded).ok(),
+                decode_base64_xml_bounded(&joined, max_decoded).ok(),
+            );
+        }
+        if !joined.is_empty() {
+            assert_eq!(
+                decode_node_base64_bounded(root, joined.len() - 1, max_decoded),
+                Err(()),
+            );
+        }
+
+        let with_elem_xml = format!("<v>{inner}<x/></v>");
+        let with_elem_prepared = prepare_xml(&with_elem_xml, 64 * 1024, 64, 8).unwrap();
+        let with_elem_doc = parse_prepared_xml(&with_elem_prepared, 64).unwrap();
+        assert_eq!(
+            decode_node_base64_bounded(with_elem_doc.root_element(), max_raw, max_decoded),
+            Err(()),
+        );
+    }
+
+    #[hegel::test]
+    fn prepared_xml_deferred_normalization_matches_naive_oracle(tc: TestCase) {
+        const DECL_WS: &[&str] = &[" ", "\t", "\n", "\r", "\r\n"];
+        const BODY_TOKENS: &[&str] = &[
+            "\r",
+            "\n",
+            "\r\n",
+            "<a/>",
+            "<a>",
+            "</a>",
+            "&#xD;",
+            "&amp;",
+            "x",
+            "<!--\r-->",
+        ];
+
+        let bom_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+        let decl_ws = tc.draw(gs::optional(gs::sampled_from(DECL_WS)));
+        let body = tc.draw(gs::vecs(gs::sampled_from(BODY_TOKENS)).max_size(16));
+
+        let mut xml = "\u{FEFF}".repeat(bom_count);
+        if let Some(ws) = decl_ws {
+            xml.push_str("<?xml");
+            xml.push_str(ws);
+            xml.push_str("version=\"1.0\"?>");
+        }
+        for tok in body {
+            xml.push_str(tok);
+        }
+
+        if let Ok((prepared, _)) = prepare_xml_with_summary(&xml, 64 * 1024, 1024, 32) {
+            let stripped = strip_utf8_bom(&xml);
+            let mut expected = stripped.as_bytes().to_vec();
+            for i in 0..expected.len() {
+                if expected[i] == b'\r' && expected.get(i + 1) != Some(&b'\n') {
+                    expected[i] = b'\n';
+                }
+            }
+            if expected.starts_with(b"<?xml")
+                && matches!(expected.get(5), Some(b'\t' | b'\n' | b'\r'))
+            {
+                expected[5] = b' ';
+            }
+
+            let out = prepared.into_normalized();
+            assert_eq!(out.as_bytes(), expected.as_slice());
+            assert_eq!(out.len(), stripped.len());
+            assert_eq!(matches!(out, Cow::Borrowed(_)), out.as_ref() == stripped);
         }
     }
 }

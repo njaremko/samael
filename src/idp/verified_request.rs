@@ -463,8 +463,12 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     }
 
     /// Converts this unverified request into an owned value that does not borrow from its
-    /// input string, avoiding allocation when already owned (such as from
+    /// input string, avoiding copying already-owned string buffers (such as from
     /// [`UnverifiedAuthnRequest::from_post`]).
+    ///
+    /// For HTTP-Redirect requests, the boxed query metadata is still moved into a fresh `Box`
+    /// when changing lifetime from `'a` to `'static`, even though an already-owned query string
+    /// is not copied.
     #[must_use]
     pub fn into_owned(self) -> UnverifiedAuthnRequest<'static> {
         let source = match self.source {
@@ -1156,5 +1160,269 @@ mod test {
             reparsed_unverified.unverified_request(),
             &expected_verified.into_request()
         );
+    }
+
+    mod props {
+        use std::io::Write;
+
+        use flate2::{Compression, write::DeflateEncoder};
+        use hegel::TestCase;
+        use hegel::generators as gs;
+        use jiff::Timestamp;
+        use samael_core::cert_encoding::encode_base64_compact;
+        use samael_core::ns::DEFAULT_MAX_XML_BYTES;
+        use samael_core::traits::{ParseError, ToXml};
+        use samael_core::url::rfc3986_percent_encode;
+        use samael_schema::{AuthnRequest, Issuer};
+
+        use crate::idp::Error;
+
+        use super::super::UnverifiedAuthnRequest;
+
+        const MIN_YEAR1_NS: i128 = -62_135_596_800_i128 * 1_000_000_000;
+        const NCNAME_START: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+        const NCNAME_CONT: &str =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.";
+        const SAFE_URI_CHARS: &str =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?=&";
+        const SAFE_ISSUER_CHARS: &str =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/";
+        const RAW_PARAM_VAL_CHARS: &str =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?+=@!$%()*,'";
+        const SAFE_FRAGMENT_CHARS: &str =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?@!$&'()*+,;=%";
+
+        fn draw_redirect_like(tc: &TestCase) -> String {
+            const TOKENS: &[&str] = &[
+                "https://idp.example.com/sso",
+                "/sso",
+                "?",
+                "??",
+                "&",
+                "=",
+                ";",
+                "#",
+                "#frag",
+                "SAMLRequest=",
+                "SAMLResponse=",
+                "samlrequest=",
+                "SAML%52equest=",
+                "RelayState=",
+                "SigAlg=",
+                "Signature=",
+                "foo=1",
+                "%ZZ",
+                "%20",
+                "+",
+                "/",
+                "%2B",
+                "%2F",
+                "%3D",
+                "AAAA",
+                "==",
+                " \t\r\n",
+                "\0",
+            ];
+            tc.draw(gs::vecs(gs::sampled_from(TOKENS)).max_size(16))
+                .concat()
+        }
+
+        fn draw_minimal_authn_request(tc: &TestCase) -> AuthnRequest {
+            let first = tc.draw(gs::text().alphabet(NCNAME_START).min_size(1).max_size(1));
+            let rest = tc.draw(gs::text().alphabet(NCNAME_CONT).max_size(24));
+            let ns = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(MIN_YEAR1_NS)
+                    .max_value(Timestamp::MAX.as_nanosecond()),
+            );
+            let destination = tc.draw(gs::optional(
+                gs::text().alphabet(SAFE_URI_CHARS).max_size(40),
+            ));
+            let issuer = tc
+                .draw(gs::optional(
+                    gs::text()
+                        .alphabet(SAFE_ISSUER_CHARS)
+                        .min_size(1)
+                        .max_size(40),
+                ))
+                .map(|value| Issuer {
+                    value: Some(value),
+                    ..Issuer::default()
+                });
+            AuthnRequest {
+                id: format!("{first}{rest}"),
+                version: "2.0".to_owned(),
+                issue_instant: Timestamp::from_nanosecond(ns).unwrap(),
+                destination,
+                issuer,
+                ..AuthnRequest::default()
+            }
+        }
+
+        fn deflate_raw(bytes: &[u8]) -> Vec<u8> {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        #[hegel::test]
+        fn from_redirect_never_panics(tc: TestCase) {
+            let input = if tc.draw(gs::booleans()) {
+                tc.draw(gs::text())
+            } else {
+                draw_redirect_like(&tc)
+            };
+            let max_bytes = tc.draw(gs::integers::<usize>().min_value(0).max_value(512));
+            let _ = UnverifiedAuthnRequest::from_redirect_url_with_max_bytes(&input, max_bytes);
+            let _ = UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(&input, max_bytes);
+        }
+
+        #[hegel::test]
+        fn from_redirect_round_trip_and_into_owned(tc: TestCase) {
+            let req = draw_minimal_authn_request(&tc);
+            let xml = req.to_xml().unwrap();
+            let compressed = deflate_raw(xml.as_bytes());
+            let raw_payload = rfc3986_percent_encode(&encode_base64_compact(&compressed));
+
+            let relay_state: Option<String> = match tc.draw(gs::integers::<u8>().max_value(3)) {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("%ZZ".to_owned()),
+                _ => Some(tc.draw(gs::text().alphabet(RAW_PARAM_VAL_CHARS).max_size(32))),
+            };
+            let sig_alg = tc.draw(gs::optional(
+                gs::text().alphabet(RAW_PARAM_VAL_CHARS).max_size(32),
+            ));
+            let signature = tc.draw(gs::optional(
+                gs::text().alphabet(RAW_PARAM_VAL_CHARS).max_size(32),
+            ));
+            let double_q_prefix = tc.draw(gs::booleans());
+            let fragment = tc.draw(gs::optional(
+                gs::text().alphabet(SAFE_FRAGMENT_CHARS).max_size(24),
+            ));
+
+            let mut query = format!("SAMLRequest={raw_payload}");
+            if let Some(rs) = &relay_state {
+                query.push_str("&RelayState=");
+                query.push_str(rs);
+            }
+            if let Some(sa) = &sig_alg {
+                query.push_str("&SigAlg=");
+                query.push_str(sa);
+            }
+            if let Some(sig) = &signature {
+                query.push_str("&Signature=");
+                query.push_str(sig);
+            }
+
+            let mut url = String::from("https://idp.example.com/sso?");
+            if double_q_prefix {
+                // `??` must precede a non-reserved parameter name so `SAMLRequest` stays exact.
+                url.push_str("?foo=1&");
+            }
+            url.push_str(&query);
+            if let Some(frag) = &fragment {
+                url.push('#');
+                url.push_str(frag);
+            }
+
+            let expected_has_sig = sig_alg.is_some() || signature.is_some();
+            let parsed = UnverifiedAuthnRequest::from_redirect_url_with_max_bytes(
+                &url,
+                DEFAULT_MAX_XML_BYTES,
+            )
+            .unwrap();
+            assert_eq!(parsed.unverified_request(), &req);
+            assert_eq!(parsed.unverified_raw_relay_state(), relay_state.as_deref());
+            assert_eq!(parsed.has_signature(), expected_has_sig);
+            assert!(parsed.is_redirect());
+
+            let owned = parsed.into_owned();
+            drop(url);
+            assert_eq!(owned.unverified_request(), &req);
+            assert_eq!(owned.unverified_raw_relay_state(), relay_state.as_deref());
+            assert_eq!(owned.has_signature(), expected_has_sig);
+            assert!(owned.is_redirect());
+
+            assert!(
+                UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(
+                    &format!("?{query}"),
+                    DEFAULT_MAX_XML_BYTES,
+                )
+                .is_err()
+            );
+            let frag_text = fragment.as_deref().unwrap_or("");
+            assert!(
+                UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(
+                    &format!("{query}#{frag_text}"),
+                    DEFAULT_MAX_XML_BYTES,
+                )
+                .is_err()
+            );
+        }
+
+        #[hegel::test]
+        fn from_redirect_rejects_trailing_deflate_bytes(tc: TestCase) {
+            let req = draw_minimal_authn_request(&tc);
+            let xml = req.to_xml().unwrap();
+            let mut compressed = deflate_raw(xml.as_bytes());
+            let trailing = tc.draw(gs::binary().min_size(1).max_size(16));
+            compressed.extend_from_slice(&trailing);
+
+            let raw_payload = rfc3986_percent_encode(&encode_base64_compact(&compressed));
+            let query = format!("SAMLRequest={raw_payload}");
+            let url = format!("https://idp.example.com/sso?{query}");
+            assert!(
+                UnverifiedAuthnRequest::from_redirect_url_with_max_bytes(
+                    &url,
+                    DEFAULT_MAX_XML_BYTES,
+                )
+                .is_err()
+            );
+            assert!(
+                UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(
+                    &query,
+                    DEFAULT_MAX_XML_BYTES,
+                )
+                .is_err()
+            );
+        }
+
+        #[hegel::test]
+        fn from_redirect_max_bytes_boundary_exact(tc: TestCase) {
+            let req = draw_minimal_authn_request(&tc);
+            let xml = req.to_xml().unwrap();
+            let compressed = deflate_raw(xml.as_bytes());
+            let raw_payload = rfc3986_percent_encode(&encode_base64_compact(&compressed));
+            let relay_state = tc.draw(gs::optional(
+                gs::text().alphabet(RAW_PARAM_VAL_CHARS).max_size(64),
+            ));
+            let relay_len = relay_state.as_deref().map_or(0, str::len);
+            let query = match &relay_state {
+                Some(rs) => format!("SAMLRequest={raw_payload}&RelayState={rs}"),
+                None => format!("SAMLRequest={raw_payload}"),
+            };
+
+            let combined = raw_payload.len() + relay_len;
+            let min_ok = [combined, compressed.len(), xml.len()]
+                .into_iter()
+                .max()
+                .unwrap();
+            assert!(
+                UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(&query, min_ok).is_ok()
+            );
+            let err =
+                UnverifiedAuthnRequest::from_redirect_query_with_max_bytes(&query, min_ok - 1)
+                    .unwrap_err();
+            if xml.len() > combined {
+                assert!(
+                    matches!(
+                        err,
+                        Error::ParseAuthnRequest(ParseError::InputTooLarge { .. })
+                    ),
+                    "expected InputTooLarge at min_ok - 1, got {err:?}"
+                );
+            }
+        }
     }
 }

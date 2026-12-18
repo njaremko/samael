@@ -9,6 +9,7 @@ use std::ops::{ControlFlow, Range};
 use base64::{Engine as _, engine::general_purpose};
 use roxmltree::{Attribute, Document, Node, NodeId, ParsingOptions};
 
+use samael_core::cert_encoding::XmlBase64Decoder;
 use samael_core::ns::{
     DEFAULT_MAX_XML_DEPTH, MAX_CERT_DER_BYTES, SAML_ASSERTION_NS, XML_DSIG_NS, XML_NAMESPACE,
 };
@@ -1013,44 +1014,16 @@ pub(crate) fn decode_node_base64_bounded(
     } else if !encoded_len.is_multiple_of(4) {
         return Err(());
     } else {
-        const CHUNK_LEN: usize = 4096;
-        const CHUNK_OUT_LEN: usize = (CHUNK_LEN / 4) * 3;
-        let mut out = vec![0u8; (encoded_len / 4) * 3];
-        let mut out_len = 0usize;
-        let mut chunk = [0u8; CHUNK_LEN];
-        let mut chunk_len = 0usize;
+        let mut decoder = XmlBase64Decoder::new((encoded_len / 4) * 3, max_decoded_bytes);
         for child in node.children() {
             if !child.is_text() {
                 continue;
             }
-            for &b in child.text().unwrap_or("").as_bytes() {
-                if is_xml_ws_byte(b) {
-                    continue;
-                }
-                if chunk_len == CHUNK_LEN {
-                    let written = general_purpose::STANDARD
-                        .decode_slice(chunk, &mut out[out_len..out_len + CHUNK_OUT_LEN])
-                        .map_err(|_| ())?;
-                    if written != CHUNK_OUT_LEN {
-                        // Padding `=` is only valid at the end of the final 4-byte quantum.
-                        return Err(());
-                    }
-                    out_len += written;
-                    chunk_len = 0;
-                }
-                chunk[chunk_len] = b;
-                chunk_len += 1;
-            }
-        }
-        if chunk_len > 0 {
-            let estimate = (chunk_len / 4) * 3;
-            let written = general_purpose::STANDARD
-                .decode_slice(&chunk[..chunk_len], &mut out[out_len..out_len + estimate])
+            decoder
+                .push_bytes(child.text().unwrap_or("").as_bytes())
                 .map_err(|_| ())?;
-            out_len += written;
         }
-        out.truncate(out_len);
-        out
+        decoder.finish().map_err(|_| ())?
     };
     if decoded.len() > max_decoded_bytes {
         return Err(());

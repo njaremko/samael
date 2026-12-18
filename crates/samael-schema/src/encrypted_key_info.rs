@@ -56,7 +56,7 @@ impl ToXml for EncryptedKeyInfo {
 }
 
 /// XML-DSig `<ds:RetrievalMethod>` element locating key material by URI.
-#[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RetrievalMethod {
     /// Optional URI (typically a same-document `#id` fragment) identifying the referenced key element (`URI`).
     #[serde(rename = "@URI")]

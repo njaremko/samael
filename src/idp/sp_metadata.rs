@@ -152,8 +152,8 @@ impl SpMetadata {
     /// signing-capable X.509 certificates.
     ///
     /// SP metadata containing zero signing certificates is accepted. At most
-    /// `MAX_METADATA_SIGNING_CERTS` (128) signing-capable `<ds:X509Certificate>` entries are
-    /// examined across all SAML 2.0 `SPSSODescriptor`s (returning
+    /// [`crate::MAX_METADATA_SIGNING_CERTS`] (128) signing-capable `<ds:X509Certificate>`
+    /// entries are examined across all SAML 2.0 `SPSSODescriptor`s (returning
     /// [`Error::TooManyCertificates`] if exceeded); identical certificates within the same
     /// descriptor are deduplicated.
     pub fn from_descriptor(descriptor: EntityDescriptor) -> Result<Self, Error> {
@@ -229,8 +229,10 @@ impl SpMetadata {
     /// `SPSSODescriptor`s at the current system timestamp using SAML 2.0 Metadata §2.2.3
     /// `isDefault` precedence (`true`, then omitted, then `false`).
     ///
-    /// Returns [`Error::InvalidAcsUrl`] if the selected endpoint's `Location` is not a valid
-    /// `http://` or `https://` endpoint URL (fragments are rejected).
+    /// Returns [`Error::MissingAcsUrl`] if no `AssertionConsumerService` exists in unexpired
+    /// SAML 2.0 descriptors, [`Error::NonHttpPostBindingUnsupported`] if endpoints exist only for
+    /// other bindings, or [`Error::InvalidAcsUrl`] if the selected endpoint's `Location` is not a
+    /// valid `http://` or `https://` endpoint URL (fragments are rejected).
     pub fn acs(&self) -> Result<&IndexedEndpoint, Error> {
         self.acs_at(Timestamp::now())
     }
@@ -239,8 +241,10 @@ impl SpMetadata {
     /// `SPSSODescriptor`s at `now` using SAML 2.0 Metadata §2.2.3 `isDefault` precedence
     /// (`true`, then omitted, then `false`).
     ///
-    /// Returns [`Error::InvalidAcsUrl`] if the selected endpoint's `Location` is not a valid
-    /// `http://` or `https://` endpoint URL (fragments are rejected).
+    /// Returns [`Error::MissingAcsUrl`] if no `AssertionConsumerService` exists in unexpired
+    /// SAML 2.0 descriptors, [`Error::NonHttpPostBindingUnsupported`] if endpoints exist only for
+    /// other bindings, or [`Error::InvalidAcsUrl`] if the selected endpoint's `Location` is not a
+    /// valid `http://` or `https://` endpoint URL (fragments are rejected).
     pub fn acs_at(&self, now: Timestamp) -> Result<&IndexedEndpoint, Error> {
         self.acs_for_request_params_at(None, None, None, now)
     }
@@ -282,7 +286,9 @@ impl SpMetadata {
     ///   SAML 2.0 Metadata §2.2.3 `isDefault` precedence (`true`, then omitted, then
     ///   `false`), or [`Error::InvalidAcsUrl`] when none matches.
     /// - Otherwise returns the default `HTTP-POST` endpoint using the same `isDefault`
-    ///   precedence.
+    ///   precedence, returning [`Error::NonHttpPostBindingUnsupported`] if endpoints exist only
+    ///   for other bindings or [`Error::MissingAcsUrl`] when no `AssertionConsumerService` is
+    ///   present.
     /// - Returns [`Error::InvalidAcsUrl`] if the selected endpoint's `Location` is not a
     ///   valid `http://` or `https://` endpoint URL (fragments are rejected).
     /// - Returns [`Error::MetadataExpired`] when the metadata or all of its SAML 2.0

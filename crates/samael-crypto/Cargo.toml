@@ -10,7 +10,7 @@ repository.workspace = true
 description = "Pure-Rust cryptography, C14N, XMLDSig, and XML-Enc for samael"
 keywords.workspace = true
 categories.workspace = true
-exclude = ["/tests/"]
+exclude = ["/.hegel/", "/tests/"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -52,7 +52,7 @@ aes-gcm = { workspace = true, optional = true }
 cbc = { workspace = true, optional = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
+hegeltest = { workspace = true }
 
 [lints]
 workspace = true

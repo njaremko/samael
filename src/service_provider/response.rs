@@ -11,7 +11,7 @@ use samael_core::ns::{
 use samael_core::timing::IssueInstantStatus;
 use samael_core::traits::{
     ParseError, deserialize_xml_bounded, deserialize_xml_bounded_strict_root, is_valid_ncname,
-    trim_xml_ws,
+    non_empty_trimmed, trim_xml_ws,
 };
 use samael_crypto::{
     Certificate, CryptoError, EntropySource, SystemRng, VerifiedXml, VerifyResponseOutcome,
@@ -54,7 +54,7 @@ impl ExpectedRequest<'_> {
     #[must_use]
     pub fn matches(self, received: Option<&str>) -> bool {
         match (self, received) {
-            (_, Some(id)) if id.trim().is_empty() => false,
+            (_, Some(id)) if trim_xml_ws(id).is_empty() => false,
             (Self::One(expected), Some(id)) => expected == id,
             (
                 Self::AnyOf(allowed)
@@ -589,12 +589,7 @@ impl ServiceProvider {
             .status
             .as_ref()
             .ok_or(Error::ResponseMissingStatus)?;
-        let status_value = status
-            .status_code
-            .value
-            .as_deref()
-            .map(trim_xml_ws)
-            .filter(|s| !s.is_empty())
+        let status_value = non_empty_trimmed(status.status_code.value.as_deref())
             .ok_or(Error::ResponseMissingStatus)?;
         if status_value != SAML_STATUS_SUCCESS {
             return Err(Error::ResponseBadStatusCode {
@@ -603,13 +598,7 @@ impl ServiceProvider {
                     .status_code
                     .nested
                     .as_deref()
-                    .and_then(|nested| {
-                        nested
-                            .value
-                            .as_deref()
-                            .map(trim_xml_ws)
-                            .filter(|s| !s.is_empty())
-                    })
+                    .and_then(|nested| non_empty_trimmed(nested.value.as_deref()))
                     .map(str::to_owned),
                 message: status
                     .status_message
@@ -718,7 +707,7 @@ impl ServiceProvider {
                     constant_candidate_count,
                     prefer_signed,
                     policy.max_xml_depth,
-                    policy.max_xml_nodes,
+                    policy.max_xml_nodes.saturating_sub(1),
                     rng,
                 ) {
                     Ok((xml, is_signed)) => {
@@ -751,6 +740,8 @@ impl ServiceProvider {
                         SAML_ASSERTION_NS,
                     )
                     .map_err(Error::ParseSamlAssertion)?;
+                // Retained as defense-in-depth alongside the pre-parse inspection cap above
+                // (which already subtracts 1 for `roxmltree`'s synthetic document root node).
                 if xml_nodes > policy.max_xml_nodes {
                     return Err(Error::SignatureValidation(CryptoError::TooManyXmlNodes {
                         max: policy.max_xml_nodes,

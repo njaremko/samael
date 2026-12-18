@@ -14,21 +14,22 @@ pub enum Error {
     /// No active signing X.509 certificate was available to verify the request.
     #[error("no signing X.509 certificate found")]
     NoCertificate,
-    /// The XML digital signature contained more embedded certificates than permitted.
-    #[error(
-        "XML digital signature contains {actual} embedded certificates, exceeding maximum {max}"
-    )]
+    /// An XML digital signature or SP metadata contained more X.509 certificates than permitted.
+    ///
+    /// Counting stops once the limit is exceeded, so `actual` may stop at `max + 1` rather than
+    /// the full number of certificates present in the input.
+    #[error("contains {actual} X.509 certificates, exceeding maximum {max}")]
     TooManyCertificates {
-        /// Number of embedded certificates found in the signature.
+        /// Number of X.509 certificates examined (may stop at `max + 1`).
         actual: usize,
-        /// Maximum number of embedded certificates permitted.
+        /// Maximum number of X.509 certificates permitted.
         max: usize,
     },
     /// The SP metadata does not contain any SAML 2.0 `SPSSODescriptor`.
     #[error("SP metadata does not contain a SAML 2.0 SPSSODescriptor")]
     NoSpSsoDescriptors,
     /// An X.509 certificate in SP metadata or an XML signature is invalidly encoded.
-    #[error("invalid X.509 certificate encoding: {0}")]
+    #[error("{0}")]
     InvalidCertificateEncoding(#[source] CryptoError),
 
     /// The SP metadata `entityID` is missing, empty, or whitespace-only.

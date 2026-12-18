@@ -1,7 +1,7 @@
 use jiff::{SignedDuration, Timestamp};
 use samael_core::attribute::{Attribute, AttributeValue};
 use samael_core::ns::{SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER};
-use samael_core::traits::is_valid_ncname;
+use samael_core::traits::{is_valid_ncname, trim_xml_ws};
 use samael_core::url::validate_http_endpoint_url;
 use samael_crypto::{
     EntropySource, SigningCredentials, gen_saml_assertion_id_with_rng,
@@ -384,7 +384,7 @@ pub(crate) fn build_response_template(
         ("in_response_to", params.in_response_to),
         ("session_index", params.session_index),
     ] {
-        if value.is_some_and(|s| s.trim().is_empty()) {
+        if value.is_some_and(|s| trim_xml_ws(s).is_empty()) {
             return Err(Error::InvalidConfiguration(format!(
                 "response {field} must not be empty"
             )));
@@ -404,7 +404,7 @@ pub(crate) fn build_response_template(
             ("format", attr.format()),
             ("friendly_name", attr.friendly_name()),
         ] {
-            if value.is_some_and(|s| s.trim().is_empty()) {
+            if value.is_some_and(|s| trim_xml_ws(s).is_empty()) {
                 return Err(Error::InvalidConfiguration(format!(
                     "response attribute {field} must not be empty"
                 )));

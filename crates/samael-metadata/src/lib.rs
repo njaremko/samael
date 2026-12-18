@@ -21,8 +21,8 @@ pub use encryption_method::EncryptionMethod;
 pub use endpoint::*;
 pub use entity_descriptor::{
     EntitiesDescriptor, EntityDescriptor, EntityDescriptorIterator, EntityDescriptorType,
-    EntityDescriptorValidUntilIterator, MAX_ENTITIES_DESCRIPTOR_DEPTH,
-    MAX_ROLE_DESCRIPTORS_PER_ENTITY,
+    EntityDescriptorValidUntilIterator, MAX_CONTACT_PEOPLE_PER_ENTITY,
+    MAX_ENTITIES_DESCRIPTOR_DEPTH, MAX_ROLE_DESCRIPTORS_PER_ENTITY,
 };
 pub use key_descriptor::KeyDescriptor;
 pub use localized::*;
@@ -41,8 +41,8 @@ use quick_xml::events::BytesStart;
 use samael_core::attribute::Attribute;
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    push_opt_attr, push_opt_bool_attr, push_opt_timestamp_attr, write_all, write_opt,
-    write_text_elements,
+    push_opt_attr, push_opt_bool_attr, push_opt_timestamp_attr, supports_saml2_protocol, write_all,
+    write_opt, write_text_elements,
 };
 use serde::Deserialize;
 
@@ -398,9 +398,21 @@ pub struct IdpSsoDescriptor {
 }
 
 impl IdpSsoDescriptor {
+    fn is_active_saml2_at(&self, now: Timestamp) -> bool {
+        self.valid_until.is_none_or(|v| v > now)
+            && supports_saml2_protocol(self.protocol_support_enumeration.as_deref())
+    }
+
     /// Returns the first `SingleSignOnService` location matching `binding`.
+    ///
+    /// # Warning
+    ///
+    /// Unlike [`Self::sso_binding_location_at`], this method ignores `self.valid_until`, any
+    /// enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`] `valid_until`, and
+    /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
+    /// from the metadata XML (unlike `ServiceProvider::idp_sso_url_at`).
     #[must_use]
-    pub fn sso_binding_location(&self, binding: &str) -> Option<&str> {
+    pub fn sso_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
         self.single_sign_on_services
             .iter()
             .find(|service| service.binding == binding)
@@ -408,12 +420,51 @@ impl IdpSsoDescriptor {
     }
 
     /// Returns the first `SingleLogoutService` location matching `binding`.
+    ///
+    /// # Warning
+    ///
+    /// Unlike [`Self::slo_binding_location_at`], this method ignores `self.valid_until`, any
+    /// enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`] `valid_until`, and
+    /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
+    /// from the metadata XML (unlike `ServiceProvider::idp_sso_url_at`).
     #[must_use]
-    pub fn slo_binding_location(&self, binding: &str) -> Option<&str> {
+    pub fn slo_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
         self.single_logout_services
             .iter()
             .find(|service| service.binding == binding)
             .map(|service| service.location.as_str())
+    }
+
+    /// Returns the first `SingleSignOnService` location matching `binding` when this descriptor
+    /// has not expired at `now` (`valid_until > now` when set) and supports SAML 2.0
+    /// (`protocol_support_enumeration` is omitted or includes the SAML 2.0 protocol namespace).
+    ///
+    /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
+    /// `valid_until` (or use [`EntityDescriptor::sso_binding_location_at`]). The returned
+    /// `Location` string is raw and unvalidated (unlike `ServiceProvider::idp_sso_url_at`).
+    #[must_use]
+    pub fn sso_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
+        if self.is_active_saml2_at(now) {
+            self.sso_binding_location_ignoring_expiry(binding)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the first `SingleLogoutService` location matching `binding` when this descriptor
+    /// has not expired at `now` (`valid_until > now` when set) and supports SAML 2.0
+    /// (`protocol_support_enumeration` is omitted or includes the SAML 2.0 protocol namespace).
+    ///
+    /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
+    /// `valid_until` (or use [`EntityDescriptor::slo_binding_location_at`]). The returned
+    /// `Location` string is raw and unvalidated (unlike `ServiceProvider::idp_sso_url_at`).
+    #[must_use]
+    pub fn slo_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
+        if self.is_active_saml2_at(now) {
+            self.slo_binding_location_ignoring_expiry(binding)
+        } else {
+            None
+        }
     }
 }
 
@@ -765,5 +816,94 @@ mod tests {
                 "expected InvalidValue for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn idp_sso_descriptor_binding_location_at_checks_expiry_and_protocol() {
+        let valid_until: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let before: Timestamp = "2026-06-01T11:59:59Z".parse().unwrap();
+        let after: Timestamp = "2026-06-01T12:00:01Z".parse().unwrap();
+
+        let base = IdpSsoDescriptor {
+            valid_until: Some(valid_until),
+            protocol_support_enumeration: Some(samael_core::ns::SAML_PROTOCOL_NS.to_owned()),
+            single_sign_on_services: vec![Endpoint {
+                binding: HTTP_POST_BINDING.to_owned(),
+                location: "https://idp.example.org/sso".to_owned(),
+                response_location: None,
+            }],
+            single_logout_services: vec![Endpoint {
+                binding: HTTP_REDIRECT_BINDING.to_owned(),
+                location: "https://idp.example.org/slo".to_owned(),
+                response_location: None,
+            }],
+            ..IdpSsoDescriptor::default()
+        };
+
+        assert_eq!(
+            base.sso_binding_location_at(HTTP_POST_BINDING, before),
+            Some("https://idp.example.org/sso")
+        );
+        assert_eq!(
+            base.slo_binding_location_at(HTTP_REDIRECT_BINDING, before),
+            Some("https://idp.example.org/slo")
+        );
+        assert_eq!(
+            base.sso_binding_location_at(HTTP_REDIRECT_BINDING, before),
+            None
+        );
+
+        // Exact `validUntil == now` and past timestamps are rejected; `*_ignoring_expiry` keeps them.
+        for expired_now in [valid_until, after] {
+            assert_eq!(
+                base.sso_binding_location_at(HTTP_POST_BINDING, expired_now),
+                None
+            );
+            assert_eq!(
+                base.slo_binding_location_at(HTTP_REDIRECT_BINDING, expired_now),
+                None
+            );
+        }
+        assert_eq!(
+            base.sso_binding_location_ignoring_expiry(HTTP_POST_BINDING),
+            Some("https://idp.example.org/sso")
+        );
+        assert_eq!(
+            base.slo_binding_location_ignoring_expiry(HTTP_REDIRECT_BINDING),
+            Some("https://idp.example.org/slo")
+        );
+
+        // Non-SAML 2.0 protocol is rejected by `*_at` and ignored by `*_ignoring_expiry`.
+        let non_saml2 = IdpSsoDescriptor {
+            protocol_support_enumeration: Some("urn:oasis:names:tc:SAML:1.1:protocol".to_owned()),
+            ..base.clone()
+        };
+        assert_eq!(
+            non_saml2.sso_binding_location_at(HTTP_POST_BINDING, before),
+            None
+        );
+        assert_eq!(
+            non_saml2.slo_binding_location_at(HTTP_REDIRECT_BINDING, before),
+            None
+        );
+        assert_eq!(
+            non_saml2.sso_binding_location_ignoring_expiry(HTTP_POST_BINDING),
+            Some("https://idp.example.org/sso")
+        );
+
+        // Omitted `protocolSupportEnumeration` and omitted `validUntil` are accepted.
+        let omitted = IdpSsoDescriptor {
+            valid_until: None,
+            protocol_support_enumeration: None,
+            ..base
+        };
+        assert_eq!(
+            omitted.sso_binding_location_at(HTTP_POST_BINDING, after),
+            Some("https://idp.example.org/sso")
+        );
+        assert_eq!(
+            omitted.slo_binding_location_at(HTTP_REDIRECT_BINDING, after),
+            Some("https://idp.example.org/slo")
+        );
     }
 }

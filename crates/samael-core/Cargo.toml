@@ -10,7 +10,7 @@ repository.workspace = true
 description = "Core XML traits, namespaces, algorithms, and AST primitives for samael"
 keywords.workspace = true
 categories.workspace = true
-exclude = ["/tests/"]
+exclude = ["/.hegel/", "/tests/"]
 
 [features]
 # Internal helper gate for cross-crate workspace tests; not part of the public API.
@@ -24,7 +24,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
+hegeltest = { workspace = true }
 
 [lints]
 workspace = true

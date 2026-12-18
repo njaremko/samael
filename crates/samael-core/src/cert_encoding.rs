@@ -15,6 +15,11 @@ const MIN_RAW_BASE64_LIMIT: usize = 256;
 /// Stack buffer size (multiple of 4) for streaming whitespace-stripped base64 decoding.
 const STREAM_CHUNK_BYTES: usize = 4096;
 
+/// Decoded byte length of a full unpadded [`STREAM_CHUNK_BYTES`] block.
+const STREAM_CHUNK_OUT_BYTES: usize = (STREAM_CHUNK_BYTES / 4) * 3;
+
+const _: () = assert!(STREAM_CHUNK_BYTES.is_multiple_of(4));
+
 /// Error returned by [`decode_base64_xml`] and [`decode_base64_xml_bounded`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Error)]
 #[non_exhaustive]
@@ -37,24 +42,83 @@ pub enum Base64DecodeError {
     },
 }
 
-fn flush_chunk(
-    chunk: &[u8],
-    decoded: &mut Vec<u8>,
-    saw_padding: &mut bool,
-) -> Result<(), Base64DecodeError> {
-    if *saw_padding {
-        return Err(Base64DecodeError::Invalid(
-            "unexpected data after base64 padding".to_owned(),
-        ));
+/// Streaming standard base64 decoder that ignores XML 1.0 whitespace (`' '`, `'\t'`, `'\r'`,
+/// `'\n'`), buffers into a fixed 4 KiB stack block, rejects mid-stream padding, and enforces a
+/// decoded byte ceiling.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct XmlBase64Decoder {
+    chunk: [u8; STREAM_CHUNK_BYTES],
+    chunk_len: usize,
+    out: Vec<u8>,
+    max_decoded_bytes: usize,
+}
+
+impl XmlBase64Decoder {
+    /// Creates a new decoder pre-allocating `initial_cap` bytes for output and rejecting decoded
+    /// payloads larger than `max_decoded_bytes`.
+    #[must_use]
+    pub fn new(initial_cap: usize, max_decoded_bytes: usize) -> Self {
+        Self {
+            chunk: [0u8; STREAM_CHUNK_BYTES],
+            chunk_len: 0,
+            out: Vec::with_capacity(
+                initial_cap.min(max_decoded_bytes.div_ceil(3).saturating_mul(3)),
+            ),
+            max_decoded_bytes,
+        }
     }
-    let old_len = decoded.len();
-    general_purpose::STANDARD
-        .decode_vec(chunk, decoded)
-        .map_err(|err| Base64DecodeError::Invalid(err.to_string()))?;
-    if decoded.len() - old_len < (chunk.len() / 4) * 3 {
-        *saw_padding = true;
+
+    fn flush(&mut self, require_full: bool) -> Result<(), Base64DecodeError> {
+        let old_len = self.out.len();
+        general_purpose::STANDARD
+            .decode_vec(&self.chunk[..self.chunk_len], &mut self.out)
+            .map_err(|err| Base64DecodeError::Invalid(err.to_string()))?;
+        let written = self.out.len() - old_len;
+        if self.out.len() > self.max_decoded_bytes {
+            return Err(Base64DecodeError::TooLarge {
+                actual: self.out.len(),
+                max: self.max_decoded_bytes,
+            });
+        }
+        if require_full && written < STREAM_CHUNK_OUT_BYTES {
+            return Err(Base64DecodeError::Invalid(
+                "unexpected data after base64 padding".to_owned(),
+            ));
+        }
+        self.chunk_len = 0;
+        Ok(())
     }
-    Ok(())
+
+    /// Feeds raw bytes into the decoder, ignoring XML 1.0 whitespace (`' '`, `'\t'`, `'\r'`,
+    /// `'\n'`).
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), Base64DecodeError> {
+        for &b in bytes {
+            if is_xml_ws_byte(b) {
+                continue;
+            }
+            if self.chunk_len == STREAM_CHUNK_BYTES {
+                self.flush(true)?;
+            }
+            self.chunk[self.chunk_len] = b;
+            self.chunk_len += 1;
+        }
+        Ok(())
+    }
+
+    /// Flushes any remaining buffered bytes, checks padding alignment and the decoded size limit,
+    /// and returns the decoded output.
+    pub fn finish(mut self) -> Result<Vec<u8>, Base64DecodeError> {
+        if self.chunk_len > 0 {
+            if !self.chunk_len.is_multiple_of(4) {
+                return Err(Base64DecodeError::Invalid(
+                    "invalid base64 length".to_owned(),
+                ));
+            }
+            self.flush(false)?;
+        }
+        Ok(self.out)
+    }
 }
 
 /// Strips XML 1.0 whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) from `input` and decodes it
@@ -123,36 +187,11 @@ pub fn decode_base64_xml_bounded(
                 ));
             }
 
-            let mut decoded = Vec::with_capacity(base64::decoded_len_estimate(non_ws));
-            let mut chunk = [0u8; STREAM_CHUNK_BYTES];
-            let mut saw_padding = false;
-
-            let mut prefix = &bytes[..first_ws];
-            while prefix.len() >= STREAM_CHUNK_BYTES {
-                flush_chunk(
-                    &prefix[..STREAM_CHUNK_BYTES],
-                    &mut decoded,
-                    &mut saw_padding,
-                )?;
-                prefix = &prefix[STREAM_CHUNK_BYTES..];
-            }
-            chunk[..prefix.len()].copy_from_slice(prefix);
-            let mut chunk_len = prefix.len();
-
-            for &b in &bytes[first_ws + 1..] {
-                if !is_xml_ws_byte(b) {
-                    chunk[chunk_len] = b;
-                    chunk_len += 1;
-                    if chunk_len == STREAM_CHUNK_BYTES {
-                        flush_chunk(&chunk, &mut decoded, &mut saw_padding)?;
-                        chunk_len = 0;
-                    }
-                }
-            }
-            if chunk_len > 0 {
-                flush_chunk(&chunk[..chunk_len], &mut decoded, &mut saw_padding)?;
-            }
-            decoded
+            let mut decoder =
+                XmlBase64Decoder::new(base64::decoded_len_estimate(non_ws), max_decoded_bytes);
+            decoder.push_bytes(&bytes[..first_ws])?;
+            decoder.push_bytes(&bytes[first_ws + 1..])?;
+            return decoder.finish();
         }
     };
     if decoded.len() > max_decoded_bytes {
@@ -183,6 +222,12 @@ pub fn mime_encode_x509_cert(cert_der: &[u8]) -> String {
         general_purpose::STANDARD.encode_string(chunk, &mut out);
     }
     out
+}
+
+/// Appends `bytes` encoded as single-line standard base64 without whitespace to `out`.
+#[doc(hidden)]
+pub fn encode_base64_compact_into(bytes: &[u8], out: &mut String) {
+    general_purpose::STANDARD.encode_string(bytes, out);
 }
 
 /// Encodes `bytes` as single-line standard base64 without whitespace.
@@ -382,59 +427,167 @@ mod tests {
         assert_eq!(&encoded_115[76..78], "\r\n");
         assert_eq!(&encoded_115[154..156], "\r\n");
         assert_eq!(decode_base64_xml(&encoded_115).unwrap(), bytes_115);
+
+        let mut appended = String::from("prefix:");
+        encode_base64_compact_into(b"Hello, world!", &mut appended);
+        assert_eq!(appended, "prefix:SGVsbG8sIHdvcmxkIQ==");
+
+        // XmlBase64Decoder enforces max_decoded_bytes on flush and alignment on finish.
+        let mut dec = XmlBase64Decoder::new(0, 2);
+        dec.push_bytes(b"AA A").unwrap();
+        assert!(matches!(dec.finish(), Err(Base64DecodeError::Invalid(_))));
+        let mut dec_big = XmlBase64Decoder::new(0, 2);
+        dec_big.push_bytes(b"AAAA").unwrap();
+        assert_eq!(
+            dec_big.finish(),
+            Err(Base64DecodeError::TooLarge { actual: 3, max: 2 })
+        );
     }
 
     mod props {
-        use super::*;
-        use proptest::prelude::*;
+        use hegel::generators as gs;
+        use hegel::{Generator, TestCase, one_of, tuples};
 
-        fn base64_like_string() -> impl Strategy<Value = String> {
-            const ALPHABET: &[char] = &[
-                'A', 'B', 'Z', 'a', 'z', '0', '9', '+', '/', '=', ' ', '\t', '\r', '\n', '!', '-',
-                '_', '\x0c', '\0',
-            ];
-            prop::collection::vec(prop::sample::select(ALPHABET), 0..=300)
-                .prop_map(|chars| chars.into_iter().collect())
+        use super::*;
+
+        #[hegel::test]
+        fn compact_and_xml_whitespace_round_trip(tc: TestCase) {
+            let bytes = tc.draw(gs::binary().max_size(512));
+            let ws_inserts = tc.draw(
+                gs::vecs(tuples!(
+                    gs::integers::<usize>(),
+                    gs::sampled_from(&b" \t\r\n"[..]),
+                ))
+                .max_size(256),
+            );
+            let encoded = encode_base64_compact(&bytes);
+            assert_eq!(
+                decode_base64_xml_bounded(&encoded, bytes.len()),
+                Ok(bytes.clone())
+            );
+
+            let max_raw = bytes.len().saturating_mul(2).max(MIN_RAW_BASE64_LIMIT);
+            let ws_budget = max_raw.saturating_sub(encoded.len());
+            let mut with_ws = encoded.into_bytes();
+            for (pos, ws) in ws_inserts.into_iter().take(ws_budget) {
+                let idx = pos % (with_ws.len() + 1);
+                with_ws.insert(idx, ws);
+            }
+            let with_ws = String::from_utf8(with_ws).unwrap();
+            assert_eq!(decode_base64_xml_bounded(&with_ws, bytes.len()), Ok(bytes));
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig {
-                failure_persistence: None,
-                ..ProptestConfig::default()
-            })]
+        #[hegel::test]
+        fn decode_bounded_never_panics(tc: TestCase) {
+            let input = tc.draw(one_of!(
+                gs::text(),
+                gs::text()
+                    .alphabet("ABZa z09+/=\t\r\n!-_\x0c\0")
+                    .max_size(300),
+            ));
+            let max_bytes = tc.draw(one_of!(
+                gs::integers::<usize>().max_value(512),
+                gs::integers::<usize>(),
+            ));
+            let _ = decode_base64_xml_bounded(&input, max_bytes);
+        }
 
-            #[test]
-            fn compact_and_xml_whitespace_round_trip(
-                bytes in prop::collection::vec(any::<u8>(), 0..=512),
-                ws_inserts in prop::collection::vec(
-                    (any::<usize>(), prop::sample::select(&b" \t\r\n"[..])),
-                    0..=256,
-                ),
-            ) {
-                let encoded = encode_base64_compact(&bytes);
-                prop_assert_eq!(
-                    decode_base64_xml_bounded(&encoded, bytes.len()),
-                    Ok(bytes.clone())
-                );
+        #[hegel::test(test_cases = 40)]
+        fn decode_base64_xml_bounded_streaming_boundary_round_trip(tc: TestCase) {
+            let len = tc.draw(one_of!(
+                gs::integers::<usize>().max_value(16),
+                gs::integers::<usize>().min_value(3060).max_value(3090),
+                gs::integers::<usize>().min_value(6130).max_value(6160),
+            ));
+            let pattern = tc.draw(gs::binary().min_size(1).max_size(64));
+            let tail = tc.draw(gs::binary().max_size(32));
+            let mut bytes = Vec::with_capacity(len);
+            while bytes.len() < len {
+                let take = (len - bytes.len()).min(pattern.len());
+                bytes.extend_from_slice(&pattern[..take]);
+            }
+            let tail_len = tail.len().min(len);
+            bytes[len - tail_len..].copy_from_slice(&tail[..tail_len]);
 
-                let max_raw = bytes.len().saturating_mul(2).max(MIN_RAW_BASE64_LIMIT);
-                let ws_budget = max_raw.saturating_sub(encoded.len());
-                let mut with_ws = encoded.into_bytes();
-                for (pos, ws) in ws_inserts.into_iter().take(ws_budget) {
-                    let idx = pos % (with_ws.len() + 1);
-                    with_ws.insert(idx, ws);
+            let encoded = encode_base64_compact(&bytes);
+            let max_raw = bytes.len().saturating_mul(2).max(MIN_RAW_BASE64_LIMIT);
+            let mut ws_budget = max_raw.saturating_sub(encoded.len());
+            let mut with_ws = encoded.into_bytes();
+            for pos in [4098usize, 4097, 4096, 4095, 4094] {
+                if ws_budget > 0 && pos <= with_ws.len() && tc.draw(gs::booleans()) {
+                    let ws = tc.draw(gs::sampled_from(&b" \t\r\n"[..]));
+                    with_ws.insert(pos, ws);
+                    ws_budget -= 1;
                 }
-                let with_ws = String::from_utf8(with_ws).unwrap();
-                prop_assert_eq!(decode_base64_xml_bounded(&with_ws, bytes.len()), Ok(bytes));
             }
+            let ws_inserts = tc.draw(
+                gs::vecs(tuples!(
+                    gs::integers::<usize>(),
+                    gs::sampled_from(&b" \t\r\n"[..]),
+                ))
+                .max_size(64),
+            );
+            for (pos, ws) in ws_inserts.into_iter().take(ws_budget) {
+                let idx = pos % (with_ws.len() + 1);
+                with_ws.insert(idx, ws);
+            }
+            let with_ws = String::from_utf8(with_ws).unwrap();
+            assert_eq!(decode_base64_xml_bounded(&with_ws, len), Ok(bytes.clone()));
+            if len > 0 {
+                assert!(matches!(
+                    decode_base64_xml_bounded(&with_ws, len - 1),
+                    Err(Base64DecodeError::TooLarge { .. })
+                ));
+            }
+            let mime = mime_encode_x509_cert(&bytes);
+            assert_eq!(decode_base64_xml_bounded(&mime, len), Ok(bytes));
+        }
 
-            #[test]
-            fn decode_bounded_never_panics(
-                input in prop_oneof![any::<String>(), base64_like_string()],
-                max_bytes in 0usize..=256,
-            ) {
-                let _ = decode_base64_xml_bounded(&input, max_bytes);
-            }
+        #[hegel::test]
+        fn decode_base64_xml_bounded_rejects_non_canonical_padding(tc: TestCase) {
+            const B64: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let blocks = tc.draw(gs::integers::<usize>().max_value(64));
+            let rem = if tc.draw(gs::booleans()) { 1 } else { 2 };
+            let len = blocks * 3 + rem;
+            let bytes = tc.draw(gs::binary().min_size(len).max_size(len));
+            let mut encoded = encode_base64_compact(&bytes).into_bytes();
+            let (char_idx, max_mask) = if rem == 1 {
+                (encoded.len() - 3, 0b1111u8)
+            } else {
+                (encoded.len() - 2, 0b0011u8)
+            };
+            let flip = tc.draw(gs::integers::<u8>().min_value(1).max_value(max_mask));
+            let val = B64.iter().position(|&b| b == encoded[char_idx]).unwrap() as u8;
+            encoded[char_idx] = B64[(val ^ flip) as usize];
+            let compact = String::from_utf8(encoded).unwrap();
+            assert!(matches!(
+                decode_base64_xml_bounded(&compact, len + 4),
+                Err(Base64DecodeError::Invalid(_))
+            ));
+            let with_ws = format!(" {compact}\n");
+            assert!(matches!(
+                decode_base64_xml_bounded(&with_ws, len + 4),
+                Err(Base64DecodeError::Invalid(_))
+            ));
+        }
+
+        #[hegel::test(test_cases = 40)]
+        fn decode_base64_xml_bounded_rejects_midstream_padding(tc: TestCase) {
+            let len = tc.draw(one_of!(
+                gs::sampled_from(&[1usize, 2, 4, 5, 3070, 3071, 6142, 6143][..]),
+                gs::integers::<usize>().max_value(64).map(|b| b * 3 + 1),
+                gs::integers::<usize>().max_value(64).map(|b| b * 3 + 2),
+            ));
+            let fill = tc.draw(gs::integers::<u8>());
+            let prefix = encode_base64_compact(&vec![fill; len]);
+            let mid_ws = tc.draw(gs::text().alphabet(" \t\r\n").max_size(12));
+            let tail_ws = tc.draw(gs::text().alphabet(" \t\r\n").max_size(12));
+            let input = format!("{prefix}{mid_ws}AAAA{tail_ws}");
+            assert!(matches!(
+                decode_base64_xml_bounded(&input, len + 64),
+                Err(Base64DecodeError::Invalid(_))
+            ));
         }
     }
 }

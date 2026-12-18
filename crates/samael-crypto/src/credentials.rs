@@ -15,7 +15,7 @@ use crate::keys::PrivateKey;
 use crate::rng::{EntropySource, SystemRng};
 use crate::x509::Certificate;
 #[cfg(feature = "cert-builder")]
-use crate::x509::{CertificateParams, validate_self_signed_params};
+use crate::x509::{CertificateParams, SelfSignedKeyBounds, validate_self_signed_params};
 
 struct SigningCredentialsInner {
     private_key: PrivateKey,
@@ -103,7 +103,8 @@ impl SigningCredentials {
         now: Timestamp,
         rng: &mut dyn EntropySource,
     ) -> Result<Self, CryptoError> {
-        let validated = validate_self_signed_params(params, now)?;
+        let validated =
+            validate_self_signed_params(params, now, SelfSignedKeyBounds::from_spec(spec))?;
         let private_key = PrivateKey::generate_with_rng(spec, rng)?;
         let certificate =
             Certificate::self_signed_validated_with_rng(&private_key, validated, rng)?;
@@ -265,5 +266,63 @@ mod tests {
             assert!(matches!(err, CryptoError::CertificateBuildFailed { .. }));
             assert_eq!(rng.calls, 0);
         }
+    }
+
+    #[cfg(feature = "cert-builder")]
+    #[test]
+    fn near_max_der_names_fail_before_drawing_entropy() {
+        use samael_core::ns::MAX_CERT_DER_BYTES;
+
+        use crate::rng::EntropyError;
+
+        struct CountingRng {
+            calls: usize,
+            bytes: usize,
+        }
+
+        impl EntropySource for CountingRng {
+            fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), EntropyError> {
+                self.calls += 1;
+                self.bytes += dest.len();
+                Err(EntropyError::new("unexpected entropy request"))
+            }
+        }
+
+        let now: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+        let cn = "a".repeat(MAX_CERT_DER_BYTES - 1);
+        let params = CertificateParams::new(&cn, "b", 30);
+
+        for spec in [
+            KeySpec::EcP256,
+            KeySpec::EcP384,
+            KeySpec::EcP521,
+            KeySpec::Rsa2048,
+            KeySpec::Rsa3072,
+            KeySpec::Rsa4096,
+        ] {
+            let mut rng = CountingRng { calls: 0, bytes: 0 };
+            let err =
+                SigningCredentials::generate_self_signed_at_with_rng(spec, &params, now, &mut rng)
+                    .unwrap_err();
+            assert!(matches!(
+                err,
+                CryptoError::CertificateBuildFailed {
+                    reason: "certificate DER exceeds maximum size",
+                }
+            ));
+            assert_eq!((rng.calls, rng.bytes), (0, 0), "{spec:?}");
+        }
+
+        let rsa_key = PrivateKey::from_rsa_pkcs1_der(IDP_KEY_DER).unwrap();
+        let mut rng = CountingRng { calls: 0, bytes: 0 };
+        let err =
+            Certificate::self_signed_at_with_rng(&rsa_key, &params, now, &mut rng).unwrap_err();
+        assert!(matches!(
+            err,
+            CryptoError::CertificateBuildFailed {
+                reason: "certificate DER exceeds maximum size",
+            }
+        ));
+        assert_eq!((rng.calls, rng.bytes), (0, 0));
     }
 }

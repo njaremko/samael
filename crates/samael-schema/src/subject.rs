@@ -17,6 +17,9 @@ use crate::{MixedText, NameId};
 const NAME: &str = "saml2:Subject";
 const SCHEMA: (&str, &str) = ("xmlns:saml2", SAML_ASSERTION_NS);
 
+/// Maximum number of `<saml2:SubjectConfirmation>` elements accepted per [`Subject`].
+pub const MAX_SUBJECT_CONFIRMATIONS: usize = 32;
+
 /// SAML 2.0 `<saml2:Subject>` element.
 ///
 /// `<EncryptedID>` is unsupported and ignored during deserialization.
@@ -24,7 +27,8 @@ const SCHEMA: (&str, &str) = ("xmlns:saml2", SAML_ASSERTION_NS);
 pub struct Subject {
     /// Principal identifier represented by `<saml2:NameID>`.
     pub name_id: Option<NameId>,
-    /// `<saml2:SubjectConfirmation>` entries describing how to confirm the attesting entity.
+    /// `<saml2:SubjectConfirmation>` entries describing how to confirm the attesting entity
+    /// (capped at [`MAX_SUBJECT_CONFIRMATIONS`] during deserialization).
     pub subject_confirmations: Vec<SubjectConfirmation>,
 }
 
@@ -34,7 +38,7 @@ impl_xml_struct_deserialize! {
             "NameID" => name_id,
         }
         vec {
-            "SubjectConfirmation" => subject_confirmations,
+            "SubjectConfirmation" => subject_confirmations [max = MAX_SUBJECT_CONFIRMATIONS],
         }
     }
 }
@@ -354,5 +358,27 @@ mod test {
                 "expected invalid timestamp ParseError::Xml for {bad_ts}, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_subject_confirmations_limit() {
+        let ok_items = "<saml2:SubjectConfirmation/>".repeat(MAX_SUBJECT_CONFIRMATIONS);
+        let at_limit = format!(
+            r#"<saml2:Subject xmlns:saml2="{SAML_ASSERTION_NS}">{ok_items}</saml2:Subject>"#
+        );
+        let parsed: Subject = deserialize_xml(&at_limit).unwrap();
+        assert_eq!(
+            parsed.subject_confirmations.len(),
+            MAX_SUBJECT_CONFIRMATIONS
+        );
+
+        let over_items = "<saml2:SubjectConfirmation/>".repeat(MAX_SUBJECT_CONFIRMATIONS + 1);
+        let over_limit = format!(
+            r#"<saml2:Subject xmlns:saml2="{SAML_ASSERTION_NS}">{over_items}</saml2:Subject>"#
+        );
+        assert!(matches!(
+            deserialize_xml::<Subject>(&over_limit),
+            Err(ParseError::Xml(ref msg)) if msg.contains("SubjectConfirmation")
+        ));
     }
 }

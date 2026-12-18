@@ -467,10 +467,18 @@ fn test_builder_validation_and_config_errors() {
     ));
 
     let idp_bad_cert = idp_metadata_with_cert(IDP_ENTITY_ID, "not-a-valid-der-cert");
+    let bad_cert_err = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .build_with_idp(idp_bad_cert)
+        .unwrap_err();
     assert!(matches!(
-        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL).build_with_idp(idp_bad_cert),
-        Err(ConfigError::InvalidIdpCertificate(_))
+        bad_cert_err,
+        ConfigError::InvalidIdpCertificate(_)
     ));
+    let bad_cert_msg = bad_cert_err.to_string();
+    assert!(
+        bad_cert_msg.starts_with("IdP metadata certificate: Invalid X.509 certificate: "),
+        "unexpected InvalidIdpCertificate display: {bad_cert_msg}"
+    );
 }
 
 #[test]
@@ -4369,7 +4377,8 @@ fn test_case1b_unsigned_inner_assertion_rejects_non_xmldsig_signature_and_invali
         )
     };
 
-    // Non-XMLDSig <Signature> inside unsigned decrypted assertion.
+    // Non-XMLDSig <Signature> inside unsigned decrypted assertion is treated as foreign
+    // (matching Case 1a and XMLDSig verification), never spoofing `assertion_was_signed`.
     let base_assertion = sample_assertion_xml(
         "a-1b-sig",
         "2025-03-04T21:05:00Z",
@@ -4385,10 +4394,12 @@ fn test_case1b_unsigned_inner_assertion_rejects_non_xmldsig_signature_and_invali
     spoofed.push_str(fake_sig);
     spoofed.push_str(&base_assertion[pos..]);
     let outer_spoofed = wrap_and_sign_outer("r-1b-spoof", &spoofed);
-    assert!(matches!(
-        sp_default.parse_xml_response_at(&outer_spoofed, ExpectedRequest::One("req-1b"), now),
-        Err(Error::SignatureValidation(CryptoError::InvalidSignature))
-    ));
+    let verified = sp_default
+        .parse_xml_response_at(&outer_spoofed, ExpectedRequest::One("req-1b"), now)
+        .unwrap();
+    assert!(verified.response_was_signed());
+    assert!(!verified.assertion_was_signed());
+    assert!(verified.assertion().signature.is_none());
     assert!(matches!(
         sp_strict.parse_xml_response_at(&outer_spoofed, ExpectedRequest::One("req-1b"), now),
         Err(Error::AssertionNotSigned)
@@ -4783,5 +4794,73 @@ fn test_r13_hash_case1b_unbound_prefix_xml_ws_and_post_errors() {
     assert!(matches!(
         sp.parse_post_response_at(&bad_utf8_b64, ExpectedRequest::IdpInitiated, now),
         Err(Error::ParseSamlResponse(ParseError::InvalidValue(_)))
+    ));
+}
+
+#[test]
+fn test_idp_metadata_cert_cap_and_xml_ws_trimming() {
+    assert_eq!(crate::MAX_METADATA_SIGNING_CERTS, 128);
+
+    let cert_b64 = idp_cert_b64();
+    let build_meta = |count: usize| -> EntityDescriptor {
+        let certs: String = (0..count)
+            .map(|_| format!("<ds:X509Certificate>{cert_b64}</ds:X509Certificate>"))
+            .collect();
+        format!(
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{IDP_ENTITY_ID}">
+  <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:KeyDescriptor use="signing">
+      <ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+        <ds:X509Data>{certs}</ds:X509Data>
+      </ds:KeyInfo>
+    </md:KeyDescriptor>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>"#
+        )
+        .parse()
+        .unwrap()
+    };
+
+    let now = ts("2025-03-04T21:05:00Z");
+    let sp_128 = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .build_with_idp(build_meta(128))
+        .expect("128 duplicate signing certs must be accepted");
+    assert_eq!(sp_128.idp_signing_certs_at(now).unwrap().len(), 1);
+
+    let err_129 = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .build_with_idp(build_meta(129))
+        .unwrap_err();
+    assert!(matches!(
+        err_129,
+        ConfigError::TooManyIdpSigningCertificates {
+            actual: 129,
+            max: 128,
+        }
+    ));
+    assert_eq!(
+        err_129.to_string(),
+        "IdP metadata contains 129 signing X.509 certificates, exceeding maximum 128"
+    );
+
+    // Non-XML Unicode whitespace (U+00A0) is not stripped as blank.
+    assert!(ExpectedRequest::One("\u{00A0}").matches(Some("\u{00A0}")));
+    assert!(!ExpectedRequest::One(" \t\r\n").matches(Some(" \t\r\n")));
+
+    let creds = SigningCredentials::new(ec_private_key(), ec_cert()).unwrap();
+    let req_xml_ws = AuthnRequest {
+        id: " \t\r\n".to_owned(),
+        ..AuthnRequest::default()
+    };
+    assert!(matches!(
+        req_xml_ws.to_signed_xml(&creds),
+        Err(SignXmlError::MissingId)
+    ));
+    let req_nbsp = AuthnRequest {
+        id: "\u{00A0}".to_owned(),
+        ..AuthnRequest::default()
+    };
+    assert!(matches!(
+        req_nbsp.to_signed_xml(&creds),
+        Err(SignXmlError::Crypto(_))
     ));
 }

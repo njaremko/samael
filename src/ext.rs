@@ -11,7 +11,7 @@ mod sealed {
 
 mod sign_ext {
     use samael_core::signature::Signature;
-    use samael_core::traits::XmlWriteError;
+    use samael_core::traits::{XmlWriteError, trim_xml_ws};
     use samael_crypto::{
         CryptoError, EntropySource, SignaturePolicy, SigningCredentials, SystemRng,
     };
@@ -61,7 +61,7 @@ mod sign_ext {
         let sig_opt = if let Some(sig) = req.signature.as_ref() {
             Some(sig)
         } else {
-            let id = req.id.trim();
+            let id = trim_xml_ws(&req.id);
             if id.is_empty() {
                 return Err(SignXmlError::MissingId);
             }
@@ -146,6 +146,7 @@ pub use sign_ext::{AuthnRequestSignExt, SignXmlError};
 mod xmlenc_ext {
     use samael_core::algorithms::{ContentEncryptionAlgorithm, KeyTransportAlgorithm};
     use samael_core::ns::{DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, XMLENC_ELEMENT_TYPE};
+    use samael_core::traits::non_empty_trimmed;
     use samael_crypto::{
         CryptoError, EntropySource, KeyTransportParams, PrivateKey, SecretString, SystemRng,
         decode_encrypted_value, decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes,
@@ -394,10 +395,7 @@ mod xmlenc_ext {
                 .with_oaep_params(if is_rsa_1_5 {
                     em.oaep_params.as_deref()
                 } else {
-                    em.oaep_params
-                        .as_deref()
-                        .map(|s| s.trim_matches([' ', '\t', '\r', '\n']))
-                        .filter(|s| !s.is_empty())
+                    non_empty_trimmed(em.oaep_params.as_deref())
                 })
                 .with_mgf(em.mgf.as_ref().map(|m| m.algorithm.as_str()))
                 .with_allow_rsa_1_5(cfg!(feature = "rsa-1-5") && allow_rsa_1_5);
@@ -451,6 +449,231 @@ mod xmlenc_ext {
         }
 
         tracker.finish()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use hegel::TestCase;
+        use hegel::generators as gs;
+        use samael_crypto::{CryptoError, SecretString};
+
+        use super::DecryptionCandidateTracker;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Event {
+            Valid { id: u8, is_signed: bool },
+            Unsupported(u8),
+            RngErr(u8),
+            OtherErr,
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum ErrKind {
+            Rng(String),
+            Unsupported(String),
+            Failed,
+        }
+
+        type Outcome = Result<(String, bool), ErrKind>;
+
+        fn replay(
+            constant_candidate_count: bool,
+            prefer_signed: bool,
+            events: &[Event],
+        ) -> Outcome {
+            let mut tracker =
+                DecryptionCandidateTracker::new(constant_candidate_count, prefer_signed);
+            for &event in events {
+                match event {
+                    Event::Valid { id, is_signed } => {
+                        let _ = tracker
+                            .record_valid(SecretString::from(format!("xml-{id}")), is_signed);
+                    }
+                    Event::Unsupported(id) => {
+                        tracker.record_unsupported_key_method(format!("urn:unsupported:{id}"));
+                    }
+                    Event::RngErr(id) => {
+                        tracker.record_other_error(CryptoError::RandomGenerationFailed(format!(
+                            "rng-{id}"
+                        )));
+                    }
+                    Event::OtherErr => {
+                        tracker.record_other_error(CryptoError::DecryptionFailed);
+                    }
+                }
+            }
+            match tracker.finish() {
+                Ok((xml, is_signed)) => Ok((xml.as_str().to_owned(), is_signed)),
+                Err(CryptoError::RandomGenerationFailed(msg)) => Err(ErrKind::Rng(msg)),
+                Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
+                    Err(ErrKind::Unsupported(method))
+                }
+                Err(CryptoError::DecryptionFailed) => Err(ErrKind::Failed),
+                Err(other) => panic!("unexpected CryptoError from tracker.finish(): {other:?}"),
+            }
+        }
+
+        fn oracle(prefer_signed: bool, events: &[Event]) -> Outcome {
+            let first_valid = events.iter().find_map(|&e| match e {
+                Event::Valid { id, is_signed } => Some((format!("xml-{id}"), is_signed)),
+                Event::Unsupported(_) | Event::RngErr(_) | Event::OtherErr => None,
+            });
+            let first_signed = events.iter().find_map(|&e| match e {
+                Event::Valid {
+                    id,
+                    is_signed: true,
+                } => Some((format!("xml-{id}"), true)),
+                Event::Valid {
+                    is_signed: false, ..
+                }
+                | Event::Unsupported(_)
+                | Event::RngErr(_)
+                | Event::OtherErr => None,
+            });
+            let last_rng = events.iter().rev().find_map(|&e| match e {
+                Event::RngErr(id) => Some(format!("rng-{id}")),
+                Event::Valid { .. } | Event::Unsupported(_) | Event::OtherErr => None,
+            });
+            let saw_supported = events.iter().any(|e| !matches!(e, Event::Unsupported(_)));
+            let first_unsupported = events.iter().find_map(|&e| match e {
+                Event::Unsupported(id) => Some(format!("urn:unsupported:{id}")),
+                Event::Valid { .. } | Event::RngErr(_) | Event::OtherErr => None,
+            });
+
+            let chosen = if prefer_signed {
+                first_signed.or(first_valid)
+            } else {
+                first_valid
+            };
+
+            if let Some(valid) = chosen {
+                if prefer_signed
+                    && !valid.1
+                    && let Some(msg) = last_rng
+                {
+                    return Err(ErrKind::Rng(msg));
+                }
+                return Ok(valid);
+            }
+            if let Some(msg) = last_rng {
+                return Err(ErrKind::Rng(msg));
+            }
+            if !saw_supported && let Some(method) = first_unsupported {
+                return Err(ErrKind::Unsupported(method));
+            }
+            Err(ErrKind::Failed)
+        }
+
+        struct TrackerMachine {
+            constant_candidate_count: bool,
+            prefer_signed: bool,
+            live: DecryptionCandidateTracker,
+            events: Vec<Event>,
+            stopped_at: Option<usize>,
+        }
+
+        #[hegel::state_machine]
+        impl TrackerMachine {
+            #[rule]
+            fn record_valid(&mut self, tc: TestCase) {
+                let id = tc.draw(gs::integers::<u8>().max_value(7));
+                let is_signed = tc.draw(gs::booleans());
+                let stop = self
+                    .live
+                    .record_valid(SecretString::from(format!("xml-{id}")), is_signed);
+                assert_eq!(
+                    stop,
+                    !self.constant_candidate_count && (!self.prefer_signed || is_signed)
+                );
+                let idx = self.events.len();
+                self.events.push(Event::Valid { id, is_signed });
+                if stop {
+                    self.stopped_at.get_or_insert(idx);
+                }
+            }
+
+            #[rule]
+            fn record_unsupported(&mut self, tc: TestCase) {
+                let id = tc.draw(gs::integers::<u8>().max_value(7));
+                self.live
+                    .record_unsupported_key_method(format!("urn:unsupported:{id}"));
+                self.events.push(Event::Unsupported(id));
+            }
+
+            #[rule]
+            fn record_rng_err(&mut self, tc: TestCase) {
+                let id = tc.draw(gs::integers::<u8>().max_value(7));
+                self.live
+                    .record_other_error(CryptoError::RandomGenerationFailed(format!("rng-{id}")));
+                self.events.push(Event::RngErr(id));
+            }
+
+            #[rule]
+            fn record_other_err(&mut self, tc: TestCase) {
+                let err = if tc.draw(gs::booleans()) {
+                    CryptoError::DecryptionFailed
+                } else {
+                    CryptoError::SigningFailed
+                };
+                self.live.record_other_error(err);
+                self.events.push(Event::OtherErr);
+            }
+
+            #[invariant(always_run)]
+            fn matches_oracle(&self, _: TestCase) {
+                let expected = oracle(self.prefer_signed, &self.events);
+                assert_eq!(
+                    replay(
+                        self.constant_candidate_count,
+                        self.prefer_signed,
+                        &self.events,
+                    ),
+                    expected
+                );
+                if let Some(stop) = self.stopped_at {
+                    assert_eq!(
+                        replay(
+                            self.constant_candidate_count,
+                            self.prefer_signed,
+                            &self.events[..=stop],
+                        ),
+                        expected
+                    );
+                }
+                let live_snapshot = DecryptionCandidateTracker {
+                    best_valid: self.live.best_valid.clone(),
+                    saw_supported_key: self.live.saw_supported_key,
+                    unsupported_key_method: self.live.unsupported_key_method.clone(),
+                    last_rng_err: self.live.last_rng_err.clone(),
+                    constant_candidate_count: self.live.constant_candidate_count,
+                    prefer_signed: self.live.prefer_signed,
+                };
+                let live_outcome = match live_snapshot.finish() {
+                    Ok((xml, is_signed)) => Ok((xml.as_str().to_owned(), is_signed)),
+                    Err(CryptoError::RandomGenerationFailed(msg)) => Err(ErrKind::Rng(msg)),
+                    Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
+                        Err(ErrKind::Unsupported(method))
+                    }
+                    Err(CryptoError::DecryptionFailed) => Err(ErrKind::Failed),
+                    Err(other) => panic!("unexpected CryptoError from live.finish(): {other:?}"),
+                };
+                assert_eq!(live_outcome, expected);
+            }
+        }
+
+        #[hegel::test]
+        fn decryption_candidate_tracker_matches_oracle(tc: TestCase) {
+            let constant_candidate_count = tc.draw(gs::booleans());
+            let prefer_signed = tc.draw(gs::booleans());
+            let machine = TrackerMachine {
+                constant_candidate_count,
+                prefer_signed,
+                live: DecryptionCandidateTracker::new(constant_candidate_count, prefer_signed),
+                events: Vec::new(),
+                stopped_at: None,
+            };
+            hegel::stateful::machine(machine).steps(30).run(tc);
+        }
     }
 }
 

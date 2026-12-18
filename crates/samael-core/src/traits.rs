@@ -435,13 +435,14 @@ macro_rules! impl_xml_struct_deserialize {
                                 $($(
                                     Field::$vec_field => {
                                         $(
-                                            if $vec_field.len() >= $vec_max {
+                                            let max: usize = $vec_max;
+                                            if $vec_field.len() >= max {
                                                 return ::core::result::Result::Err(
                                                     ::serde::de::Error::custom(
                                                         ::core::format_args!(
                                                             "too many `{}` elements (maximum {})",
                                                             $vec_xml,
-                                                            $vec_max
+                                                            max
                                                         ),
                                                     ),
                                                 );
@@ -469,6 +470,12 @@ macro_rules! impl_xml_struct_deserialize {
                             }
                         )*)?
 
+                        $($(
+                            $crate::impl_xml_struct_deserialize!(
+                                @maybe_shrink $vec_field $(, $vec_max)?
+                            );
+                        )*)?
+
                         ::core::result::Result::Ok($ty {
                             $($(
                                 $req_field: $req_field.ok_or_else(|| {
@@ -491,6 +498,12 @@ macro_rules! impl_xml_struct_deserialize {
     };
     (@set_unique $slot:ident, $map:ident, $xml:literal, timestamp) => {
         $crate::timing::set_unique_saml_timestamp(&mut $slot, &mut $map, $xml)
+    };
+    (@maybe_shrink $vec:ident) => {};
+    (@maybe_shrink $vec:ident, $max:expr) => {
+        if $vec.len() > 8 && $vec.capacity() > $vec.len() {
+            $vec.shrink_to_fit();
+        }
     };
 }
 
@@ -918,7 +931,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
         ));
     }
 
-    let raw = tag.as_ref();
+    let raw: &[u8] = tag.as_ref();
     let base = raw.as_ptr() as usize;
     let mut attrs = tag.attributes();
     for attr in attrs.with_checks(false) {
@@ -2802,19 +2815,35 @@ mod tests {
             Err(ParseError::InvalidValue(_))
         ));
 
-        // Crypto L1: unprefixed <Conditions><OneTimeUse/></Conditions> inside prefix-bound
-        // <saml:Assertion> qualifies the child as "{}".
+        // M1 + Crypto L1: unprefixed <Conditions> inside prefix-bound <saml:Assertion> is treated
+        // as foreign (ignored); prefixed <saml:Conditions> and unbound-prefix <ext:Conditions>
+        // inherit the bound-namespace mask and qualify unprefixed <OneTimeUse/> as "{}".
         #[derive(Debug, Deserialize)]
         struct AssertionWrap {
             #[serde(rename = "Conditions")]
-            conditions: Conditions,
+            conditions: Option<Conditions>,
         }
 
+        let unprefixed_cond_xml = format!(
+            r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"><Conditions><OneTimeUse/></Conditions></saml:Assertion>"#
+        );
+        let unprefixed_assertion: AssertionWrap = deserialize_xml(&unprefixed_cond_xml).unwrap();
+        assert!(unprefixed_assertion.conditions.is_none());
+
         let bound_xml = format!(
-            r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"><Conditions><OneTimeUse/><saml:OneTimeUse/></Conditions></saml:Assertion>"#
+            r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"><saml:Conditions><OneTimeUse/><saml:OneTimeUse/></saml:Conditions></saml:Assertion>"#
         );
         let assertion: AssertionWrap = deserialize_xml(&bound_xml).unwrap();
-        assert_eq!(assertion.conditions.0, vec!["{}", "OneTimeUse"]);
+        assert_eq!(assertion.conditions.unwrap().0, vec!["{}", "OneTimeUse"]);
+
+        let unbound_cond_xml = format!(
+            r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"><ext:Conditions><OneTimeUse/><saml:OneTimeUse/></ext:Conditions></saml:Assertion>"#
+        );
+        let unbound_assertion: AssertionWrap = deserialize_xml(&unbound_cond_xml).unwrap();
+        assert_eq!(
+            unbound_assertion.conditions.unwrap().0,
+            vec!["{}", "OneTimeUse"]
+        );
 
         // XML L6: <!Dog> returns ParseError::Xml, not DtdNotAllowed; truncated <!DO returns DtdNotAllowed.
         assert!(matches!(
@@ -3208,149 +3237,335 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn impl_xml_struct_deserialize_evaluates_max_once_and_shrinks() {
+        thread_local! {
+            static MAX_EVALS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn max_items() -> usize {
+            MAX_EVALS.with(|c| c.set(c.get() + 1));
+            9
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct Item {
+            #[serde(default, rename = "@v")]
+            _v: u8,
+        }
+
+        #[derive(Debug)]
+        struct BoundedList {
+            items: Vec<Item>,
+        }
+
+        crate::impl_xml_struct_deserialize! {
+            for BoundedList ("an item", "a BoundedList element") {
+                vec {
+                    "Item" => items [max = max_items()],
+                }
+            }
+        }
+
+        MAX_EVALS.with(|c| c.set(0));
+        let ok_xml = format!("<BoundedList>{}</BoundedList>", "<Item/>".repeat(9));
+        let parsed: BoundedList = deserialize_xml(&ok_xml).unwrap();
+        assert_eq!(parsed.items.len(), 9);
+        assert_eq!(parsed.items.capacity(), 9);
+        assert_eq!(MAX_EVALS.with(Cell::get), 9);
+
+        MAX_EVALS.with(|c| c.set(0));
+        let over_xml = format!("<BoundedList>{}</BoundedList>", "<Item/>".repeat(10));
+        assert!(deserialize_xml::<BoundedList>(&over_xml).is_err());
+        assert_eq!(MAX_EVALS.with(Cell::get), 10);
+    }
+
     mod props {
-        use std::collections::HashSet;
+        use std::collections::BTreeSet;
+
+        use hegel::generators as gs;
+        use hegel::{TestCase, one_of};
 
         use super::*;
         use crate::attribute::{Attribute as SamlAttribute, AttributeValue};
         use crate::key_info::KeyInfo;
-        use proptest::prelude::*;
 
-        fn attr_scratch_key() -> impl Strategy<Value = Vec<u8>> {
-            prop_oneof![
-                prop::collection::vec(0u8..=3, 0..=3),
-                prop::collection::vec(any::<u8>(), 0..=24),
-            ]
+        struct AttrScratchModel {
+            subject: AttrScratch,
+            model: BTreeSet<Vec<u8>>,
         }
 
-        fn attr_scratch_bursts() -> impl Strategy<Value = Vec<Vec<Vec<u8>>>> {
-            let burst_len = prop_oneof![0usize..=4, 0usize..=20, 17usize..=128];
-            prop::collection::vec(
-                burst_len.prop_flat_map(|len| prop::collection::vec(attr_scratch_key(), len)),
-                1..=12,
-            )
+        #[hegel::state_machine]
+        impl AttrScratchModel {
+            #[rule]
+            fn insert(&mut self, tc: TestCase) {
+                let k = tc.draw(one_of!(
+                    gs::vecs(gs::integers::<u8>().max_value(3)).max_size(3),
+                    gs::binary().max_size(32),
+                ));
+                assert_eq!(self.subject.insert(&k), self.model.insert(k));
+            }
+
+            #[rule]
+            fn insert_pair(&mut self, tc: TestCase) {
+                let ns_id = tc.draw(one_of!(
+                    gs::integers::<u32>().max_value(3),
+                    gs::integers::<u32>(),
+                ));
+                let local = tc.draw(gs::binary().max_size(16));
+                let combined = [ns_id.to_ne_bytes().as_slice(), &local].concat();
+                assert_eq!(
+                    self.subject.insert_pair(ns_id, &local),
+                    self.model.insert(combined)
+                );
+            }
+
+            #[rule(weight = 0.5)]
+            fn insert_burst(&mut self, tc: TestCase) {
+                let n = if tc.draw(gs::weighted_booleans(0.15)) {
+                    tc.draw(gs::integers::<usize>().min_value(260).max_value(300))
+                } else {
+                    tc.draw(gs::integers::<usize>().min_value(17).max_value(40))
+                };
+                let salt = tc.draw(gs::integers::<u8>());
+                for i in 0..n {
+                    let key = format!("{salt}:{i}");
+                    assert_eq!(
+                        self.subject.insert(key.as_bytes()),
+                        self.model.insert(key.into_bytes())
+                    );
+                }
+            }
+
+            #[rule]
+            fn clear(&mut self, _: TestCase) {
+                self.subject.clear();
+                self.model.clear();
+            }
+
+            #[invariant(always_run)]
+            fn matches_model(&self, _: TestCase) {
+                assert_eq!(self.subject.spans.len(), self.model.len());
+                if self.model.is_empty() {
+                    assert!(!self.subject.hashed);
+                    assert!(self.subject.bytes.is_empty());
+                    assert!(self.subject.next.is_empty());
+                    assert!(self.subject.buckets.is_empty());
+                }
+                if self.subject.hashed {
+                    assert_eq!(self.subject.next.len(), self.subject.spans.len());
+                    assert!(self.subject.buckets.len() <= self.subject.spans.len());
+                } else {
+                    assert!(self.subject.spans.len() <= SMALL_ATTR_SCAN_LIMIT);
+                }
+            }
         }
 
-        fn xml_tag_like_string() -> impl Strategy<Value = String> {
+        fn draw_xml_tag_like_string(tc: &TestCase) -> String {
             const TOKENS_NO_NUL: &[&str] = &[
                 "<", ">", "/", "=", "\"", "'", ":", "&", ";", "!", "?", "-", " ", "\r", "\n", "a",
                 "b", "x", "xmlns", "\u{00A0}",
             ];
-            let token = prop_oneof![
-                20 => prop::sample::select(TOKENS_NO_NUL),
-                1 => Just("\u{0000}"),
-            ];
-            prop::collection::vec(token, 0..=128).prop_map(|parts| parts.concat())
-        }
-
-        fn xml_char(weighted: &'static [char], ascii_start: char) -> impl Strategy<Value = char> {
-            prop_oneof![
-                // Weight XML-sensitive ASCII punctuation so escaping paths are exercised.
-                prop::sample::select(weighted),
-                prop::char::range(ascii_start, '\u{007E}'),
-                prop::char::range('\u{007F}', '\u{D7FF}'),
-                prop::char::range('\u{E000}', '\u{FFFD}'),
-                prop::char::range('\u{10000}', '\u{10FFFF}'),
-            ]
-        }
-
-        fn xml_non_ws_char() -> impl Strategy<Value = char> {
-            xml_char(&['<', '>', '&', '"', '\'', ']', '[', ':'], '!')
-        }
-
-        fn xml_attr_char() -> impl Strategy<Value = char> {
-            // XML 1.0 §3.3.3 normalizes literal `\t`, `\n`, and `\r` in attribute values to `' '`.
-            xml_char(&[' ', '<', '>', '&', '"', '\'', ':'], ' ')
-        }
-
-        fn xml_text_char() -> impl Strategy<Value = char> {
-            // XML 1.0 §2.11 normalizes `\r\n` and standalone `\r` to `\n`.
-            xml_char(&[' ', '\t', '\n', '<', '>', '&', '"', '\'', ']'], ' ')
-        }
-
-        fn xml_attr_string() -> impl Strategy<Value = String> {
-            prop::collection::vec(xml_attr_char(), 0..=32)
-                .prop_map(|chars| chars.into_iter().collect())
-        }
-
-        fn xml_non_ws_text_string() -> impl Strategy<Value = String> {
-            // `AttributeValue` skips empty and XML-whitespace-only `$value` text (decoding as `None`).
-            (
-                prop::collection::vec(xml_text_char(), 0..=32),
-                xml_non_ws_char(),
-                any::<usize>(),
-            )
-                .prop_map(|(mut chars, anchor, pos)| {
-                    let idx = pos % (chars.len() + 1);
-                    chars.insert(idx, anchor);
-                    chars.into_iter().collect()
-                })
-        }
-
-        fn saml_attribute() -> impl Strategy<Value = SamlAttribute> {
-            let attr_type = prop::option::of(prop_oneof![
-                xml_attr_string(),
-                xml_attr_string().prop_map(|rest| format!("xsd:{rest}")),
-                xml_attr_string().prop_map(|rest| format!("xs:{rest}")),
-            ]);
-            let attr_value = (attr_type, prop::option::of(xml_non_ws_text_string())).prop_map(
-                |(attribute_type, value)| AttributeValue {
-                    attribute_type,
-                    value,
-                },
-            );
-            (
-                prop::option::of(xml_attr_string()),
-                prop::option::of(xml_attr_string()),
-                prop::option::of(xml_attr_string()),
-                prop::collection::vec(attr_value, 0..=6),
-            )
-                .prop_map(|(friendly_name, name, name_format, values)| SamlAttribute {
-                    friendly_name,
-                    name,
-                    name_format,
-                    values,
-                })
-        }
-
-        proptest! {
-            #![proptest_config(ProptestConfig {
-                cases: 128,
-                failure_persistence: None,
-                ..ProptestConfig::default()
-            })]
-
-            #[test]
-            fn attr_scratch_matches_hash_set_oracle(bursts in attr_scratch_bursts()) {
-                let mut scratch = AttrScratch::new();
-                let mut model = HashSet::new();
-                for burst in bursts {
-                    for key in burst {
-                        let actual = scratch.insert(&key);
-                        let expected = model.insert(key);
-                        prop_assert_eq!(actual, expected);
-                    }
-                    scratch.clear();
-                    model.clear();
+            let len = tc.draw(gs::integers::<usize>().max_value(128));
+            let mut out = String::with_capacity(len);
+            for _ in 0..len {
+                if tc.draw(gs::weighted_booleans(1.0 / 21.0)) {
+                    out.push('\u{0000}');
+                } else {
+                    out.push_str(tc.draw(gs::sampled_from(TOKENS_NO_NUL)));
                 }
             }
+            out
+        }
 
-            #[test]
-            fn deserialize_xml_bounded_never_panics(
-                xml in prop_oneof![any::<String>(), xml_tag_like_string()],
-            ) {
-                let _ = deserialize_xml_bounded::<SamlAttribute>(&xml, 4096);
-                let _ = deserialize_xml_bounded::<KeyInfo>(&xml, 4096);
-            }
+        fn draw_xml_attr_string(tc: &TestCase) -> String {
+            // XML 1.0 §3.3.3 normalizes literal `\t`, `\n`, and `\r` in attribute values to `' '`.
+            const WEIGHTED: &[char] = &[' ', '<', '>', '&', '"', '\'', ':'];
+            let ch = one_of!(
+                gs::sampled_from(WEIGHTED),
+                gs::characters()
+                    .min_codepoint(0x20)
+                    .exclude_characters("\u{FFFE}\u{FFFF}"),
+            );
+            tc.draw(gs::vecs(ch).max_size(64)).into_iter().collect()
+        }
 
-            #[test]
-            fn attribute_xml_round_trip(attr in saml_attribute()) {
-                let xml = attr.to_xml().unwrap();
-                let parsed: SamlAttribute = deserialize_xml(&xml).map_err(|err| {
-                    TestCaseError::fail(format!("deserialize_xml failed for {xml:?}: {err}"))
-                })?;
-                prop_assert_eq!(parsed, attr);
+        fn draw_xml_non_ws_text_string(tc: &TestCase) -> String {
+            // XML 1.0 §2.11 normalizes `\r\n` and standalone `\r` to `\n`.
+            // `AttributeValue` skips empty and XML-whitespace-only `$value` text (decoding as `None`).
+            const WEIGHTED: &[char] = &[' ', '\t', '\n', '<', '>', '&', '"', '\'', ']'];
+            const ANCHOR_WEIGHTED: &[char] = &['<', '>', '&', '"', '\'', ']', '[', ':'];
+            let ch = one_of!(
+                gs::sampled_from(WEIGHTED),
+                gs::characters()
+                    .min_codepoint(0x20)
+                    .exclude_characters("\u{FFFE}\u{FFFF}")
+                    .include_characters("\t\n"),
+            );
+            let anchor_gen = one_of!(
+                gs::sampled_from(ANCHOR_WEIGHTED),
+                gs::characters()
+                    .min_codepoint(0x21)
+                    .exclude_characters("\u{FFFE}\u{FFFF}"),
+            );
+            let mut chars = tc.draw(gs::vecs(ch).max_size(64));
+            let anchor = tc.draw(anchor_gen);
+            let idx = tc.draw(gs::integers::<usize>().max_value(chars.len()));
+            chars.insert(idx, anchor);
+            chars.into_iter().collect()
+        }
+
+        fn draw_opt_xml_attr_string(tc: &TestCase) -> Option<String> {
+            tc.draw(gs::booleans()).then(|| draw_xml_attr_string(tc))
+        }
+
+        fn draw_saml_attribute(tc: &TestCase) -> SamlAttribute {
+            let friendly_name = draw_opt_xml_attr_string(tc);
+            let name = draw_opt_xml_attr_string(tc);
+            let name_format = draw_opt_xml_attr_string(tc);
+            let count = tc.draw(gs::integers::<usize>().max_value(6));
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                let attribute_type = if tc.draw(gs::booleans()) {
+                    let prefix = tc.draw(gs::sampled_from(&["", "xsd:", "xs:"][..]));
+                    let rest = draw_xml_attr_string(tc);
+                    Some(format!("{prefix}{rest}"))
+                } else {
+                    None
+                };
+                let value = tc
+                    .draw(gs::booleans())
+                    .then(|| draw_xml_non_ws_text_string(tc));
+                values.push(AttributeValue {
+                    attribute_type,
+                    value,
+                });
             }
+            SamlAttribute {
+                friendly_name,
+                name,
+                name_format,
+                values,
+            }
+        }
+
+        #[hegel::test]
+        fn attr_scratch_matches_hash_set_oracle(tc: TestCase) {
+            hegel::stateful::machine(AttrScratchModel {
+                subject: AttrScratch::new(),
+                model: BTreeSet::new(),
+            })
+            .steps(50)
+            .run(tc);
+        }
+
+        #[hegel::test]
+        fn attr_scratch_hysteresis_shrinks_after_eight_small_hashed_clears(tc: TestCase) {
+            let big_n = tc.draw(gs::integers::<usize>().min_value(260).max_value(320));
+            let pre_streak = tc.draw(gs::integers::<usize>().min_value(1).max_value(7));
+            let mut scratch = AttrScratch::new();
+            for i in 0..big_n {
+                assert!(scratch.insert(format!("big:{i}").as_bytes()));
+            }
+            assert!(scratch.buckets.capacity() > 256);
+            scratch.clear();
+            assert!(scratch.buckets.capacity() > 256);
+
+            // Interrupting a streak below 8 with a `> 64` cycle resets the hysteresis counter.
+            for round in 0..pre_streak {
+                let small_n = tc.draw(gs::integers::<usize>().min_value(17).max_value(64));
+                for i in 0..small_n {
+                    assert!(scratch.insert(format!("pre:{round}:{i}").as_bytes()));
+                }
+                scratch.clear();
+                assert!(scratch.buckets.capacity() > 256);
+            }
+            for i in 0..65usize {
+                assert!(scratch.insert(format!("mid:{i}").as_bytes()));
+            }
+            scratch.clear();
+            assert!(scratch.buckets.capacity() > 256);
+
+            // Eight consecutive small hashed clears shrink `buckets` back to capacity 0.
+            for round in 0..8usize {
+                let small_n = tc.draw(gs::integers::<usize>().min_value(17).max_value(64));
+                for i in 0..small_n {
+                    assert!(scratch.insert(format!("s:{round}:{i}").as_bytes()));
+                }
+                scratch.clear();
+                if round < 7 {
+                    assert!(scratch.buckets.capacity() > 256);
+                } else {
+                    assert_eq!(scratch.buckets.capacity(), 0);
+                }
+            }
+        }
+
+        #[hegel::test]
+        fn deserialize_xml_bounded_never_panics(tc: TestCase) {
+            let xml = if tc.draw(gs::booleans()) {
+                tc.draw(gs::text())
+            } else {
+                draw_xml_tag_like_string(&tc)
+            };
+            let _ = deserialize_xml_bounded::<SamlAttribute>(&xml, 4096);
+            let _ = deserialize_xml_bounded::<KeyInfo>(&xml, 4096);
+        }
+
+        #[hegel::test]
+        fn attribute_xml_round_trip(tc: TestCase) {
+            let attr = draw_saml_attribute(&tc);
+            let xml = attr.to_xml().unwrap();
+            let parsed: SamlAttribute = deserialize_xml(&xml)
+                .unwrap_or_else(|err| panic!("deserialize_xml failed for {xml:?}: {err}"));
+            assert_eq!(parsed, attr);
+        }
+
+        #[hegel::test]
+        fn trim_xml_ws_idempotent_and_reference(tc: TestCase) {
+            let s = tc.draw(one_of!(
+                gs::text(),
+                gs::text()
+                    .alphabet(" \t\r\n\x0b\x0c\u{0085}\u{00A0}\u{2003}\u{FEFF}a🦀")
+                    .max_size(64),
+            ));
+            let t = trim_xml_ws(&s);
+            assert_eq!(trim_xml_ws(t), t);
+            let start = (t.as_ptr() as usize) - (s.as_ptr() as usize);
+            let prefix = &s.as_bytes()[..start];
+            let suffix = &s.as_bytes()[start + t.len()..];
+            assert!(prefix.iter().copied().all(is_xml_ws_byte));
+            assert!(suffix.iter().copied().all(is_xml_ws_byte));
+            if let Some(&first) = t.as_bytes().first() {
+                assert!(!is_xml_ws_byte(first));
+                assert!(!is_xml_ws_byte(*t.as_bytes().last().unwrap()));
+            }
+        }
+
+        #[hegel::test]
+        fn trim_xml_ws_preserves_non_xml_unicode_ws(tc: TestCase) {
+            const NON_XML_WS: &[char] = &[
+                '\x0b', '\x0c', '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2003}',
+                '\u{2028}', '\u{2029}', '\u{3000}', '\u{FEFF}',
+            ];
+            let c = tc.draw(gs::sampled_from(NON_XML_WS));
+            let mid = tc.draw(gs::text().max_size(32));
+            let pre = tc.draw(gs::text().alphabet(" \t\r\n").max_size(8));
+            let post = tc.draw(gs::text().alphabet(" \t\r\n").max_size(8));
+            let wrapped = format!("{pre}{c}{mid}{c}{post}");
+            assert_eq!(trim_xml_ws(&wrapped), format!("{c}{mid}{c}"));
+        }
+
+        #[hegel::test]
+        fn non_empty_trimmed_matches_trim_xml_ws(tc: TestCase) {
+            assert_eq!(non_empty_trimmed(None), None);
+            let s = tc.draw(one_of!(
+                gs::text(),
+                gs::text()
+                    .alphabet(" \t\r\n\x0b\x0c\u{00A0}\u{FEFF}a")
+                    .max_size(64),
+            ));
+            let t = trim_xml_ws(&s);
+            assert_eq!(non_empty_trimmed(Some(&s)), (!t.is_empty()).then_some(t));
         }
     }
 }

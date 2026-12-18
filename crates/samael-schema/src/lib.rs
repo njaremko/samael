@@ -38,7 +38,9 @@ pub use response::Response;
 pub use samael_core::Timestamp;
 pub use samael_core::ns::DEFAULT_MAX_XML_BYTES;
 pub use samael_core::traits::{ParseError, ToXml, XmlWriteError, XmlWriter};
-pub use subject::{Subject, SubjectConfirmation, SubjectConfirmationData};
+pub use subject::{
+    MAX_SUBJECT_CONFIRMATIONS, Subject, SubjectConfirmation, SubjectConfirmationData,
+};
 
 use std::cell::Cell;
 use std::fmt;
@@ -255,6 +257,9 @@ impl ToXml for LogoutRequest {
     }
 }
 
+/// Maximum number of `<saml2:AuthnStatement>` elements accepted per [`Assertion`].
+pub const MAX_AUTHN_STATEMENTS: usize = 64;
+
 /// SAML 2.0 `<saml2:Assertion>` element packaging statements asserted by an issuer.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Assertion {
@@ -272,7 +277,8 @@ pub struct Assertion {
     pub subject: Option<Subject>,
     /// Validity constraints governing use of this assertion (`<saml2:Conditions>`).
     pub conditions: Option<Conditions>,
-    /// `<saml2:AuthnStatement>` elements describing authentication events.
+    /// `<saml2:AuthnStatement>` elements describing authentication events (capped at
+    /// [`MAX_AUTHN_STATEMENTS`] during deserialization).
     pub authn_statements: Vec<AuthnStatement>,
     /// `<saml2:AttributeStatement>` elements asserting attributes about the subject.
     pub attribute_statements: Vec<AttributeStatement>,
@@ -292,7 +298,7 @@ impl_xml_struct_deserialize! {
             "Conditions" => conditions,
         }
         vec {
-            "AuthnStatement" => authn_statements,
+            "AuthnStatement" => authn_statements [max = MAX_AUTHN_STATEMENTS],
             "AttributeStatement" => attribute_statements,
         }
     }
@@ -1479,10 +1485,55 @@ mod test {
         assert!(deserialize_xml::<AuthnStatement>("<saml2:AuthnStatement/>").is_ok());
     }
 
-    pub(crate) mod proptests {
+    #[test]
+    fn test_assertion_authn_statements_limit() {
+        let prefix = format!(
+            r#"<saml2:Assertion xmlns:saml2="{SAML_ASSERTION_NS}" ID="_lim" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer>"#
+        );
+        let ok_stmts = "<saml2:AuthnStatement/>".repeat(MAX_AUTHN_STATEMENTS);
+        let at_limit = format!("{prefix}{ok_stmts}</saml2:Assertion>");
+        let parsed: Assertion = at_limit.parse().unwrap();
+        assert_eq!(parsed.authn_statements.len(), MAX_AUTHN_STATEMENTS);
+
+        let over_stmts = "<saml2:AuthnStatement/>".repeat(MAX_AUTHN_STATEMENTS + 1);
+        let over_limit = format!("{prefix}{over_stmts}</saml2:Assertion>");
+        assert!(matches!(
+            over_limit.parse::<Assertion>(),
+            Err(ParseError::Xml(ref msg)) if msg.contains("AuthnStatement")
+        ));
+    }
+
+    #[test]
+    fn test_status_message_rejects_child_elements_and_enforces_xsi_nil() {
+        use samael_core::ns::XML_XSI_NS;
+
+        let nil_msg: StatusMessage = deserialize_xml(&format!(
+            r#"<samlp:StatusMessage xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:xsi="{XML_XSI_NS}" xsi:nil="true"/>"#
+        ))
+        .expect("empty xsi:nil StatusMessage should deserialize");
+        assert_eq!(nil_msg.value, None);
+
+        for bad in [
+            format!(
+                r#"<samlp:StatusMessage xmlns:samlp="{SAML_PROTOCOL_NS}"><child/></samlp:StatusMessage>"#
+            ),
+            format!(
+                r#"<samlp:StatusMessage xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:xsi="{XML_XSI_NS}" xsi:nil="true"> </samlp:StatusMessage>"#
+            ),
+        ] {
+            let res = deserialize_xml::<StatusMessage>(&bad);
+            assert!(
+                matches!(res, Err(ParseError::InvalidValue(_))),
+                "expected InvalidValue for {bad}, got {res:?}"
+            );
+        }
+    }
+
+    pub(crate) mod props {
+        use hegel::TestCase;
+        use hegel::generators as gs;
         use jiff::Timestamp;
-        use proptest::prelude::*;
-        use samael_core::traits::is_xml_whitespace;
+        use samael_core::traits::trim_xml_ws;
 
         use crate::{
             Assertion, AudienceRestriction, AuthnContextComparison, AuthnContextRefs, AuthnRequest,
@@ -1491,7 +1542,20 @@ mod test {
             Response, Subject, SubjectConfirmation, SubjectConfirmationData, ToXml,
         };
 
-        pub(crate) const XML_BASE_TOKENS: &[&str] = &[
+        // 0001-01-01T00:00:00Z in nanoseconds (smallest 4-digit RFC 3339 year).
+        const MIN_YEAR1_NS: i128 = -62_135_596_800_i128 * 1_000_000_000;
+
+        const ID_ALPHABET: &str =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_.";
+
+        const AUTH_COMPARISONS: &[AuthnContextComparison] = &[
+            AuthnContextComparison::Exact,
+            AuthnContextComparison::Minimum,
+            AuthnContextComparison::Maximum,
+            AuthnContextComparison::Better,
+        ];
+
+        const XML_BASE_TOKENS: &[&str] = &[
             "<", ">", "/>", "</", "=", "\"", "'", ":", "&", ";", "?", "!", "-", "[", "]", " ",
             "\t", "\n", "\r", "\u{FEFF}", "xmlns", "DOCTYPE", "CDATA",
         ];
@@ -1530,415 +1594,332 @@ mod test {
             ']', 'é', '中', '🦀',
         ];
 
-        pub(crate) fn prop_config(cases: u32) -> ProptestConfig {
-            ProptestConfig {
-                cases,
-                failure_persistence: None,
-                ..ProptestConfig::default()
+        // Non-XML-whitespace characters used to anchor generated text strings without filtering.
+        const XML_NON_WS_SPECIAL_CHARS: &[char] = &[
+            '<', '>', '&', '"', '\'', ':', '/', '=', '?', '!', '-', '_', '.', '[', ']', 'é', '中',
+            '🦀',
+        ];
+
+        pub(crate) fn draw_xml_like_string(tc: &TestCase, extra: &[&str]) -> String {
+            let len = tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(48));
+            let base_gen = gs::sampled_from(XML_BASE_TOKENS);
+            let extra_gen = (!extra.is_empty()).then(|| gs::sampled_from(extra));
+            let mut out = String::new();
+            for _ in 0..len {
+                let token = if tc.draw_silent(gs::weighted_booleans(1.0 / 201.0)) {
+                    "\0"
+                } else if let Some(eg) = &extra_gen
+                    && tc.draw_silent(gs::booleans())
+                {
+                    tc.draw_silent(eg)
+                } else {
+                    tc.draw_silent(&base_gen)
+                };
+                out.push_str(token);
+            }
+            out
+        }
+
+        fn insert_char_at(s: &mut String, char_idx: usize, ch: char) {
+            let byte_idx = s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b);
+            s.insert(byte_idx, ch);
+        }
+
+        fn draw_xml_string(
+            tc: &TestCase,
+            include_ws: Option<&str>,
+            special: &[char],
+            max_len: usize,
+        ) -> String {
+            let mut text_gen = gs::text()
+                .max_size(max_len)
+                .min_codepoint(0x20)
+                .exclude_characters("\u{FFFE}\u{FFFF}");
+            if let Some(ws) = include_ws {
+                text_gen = text_gen.include_characters(ws);
+            }
+            let mut s = tc.draw_silent(text_gen);
+            let mut char_count = s.chars().count();
+            let max_extra = max_len.saturating_sub(char_count).min(3);
+            if max_extra > 0 {
+                let extra =
+                    tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(max_extra));
+                let special_gen = gs::sampled_from(special);
+                for _ in 0..extra {
+                    let ch = tc.draw_silent(&special_gen);
+                    let idx =
+                        tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(char_count));
+                    insert_char_at(&mut s, idx, ch);
+                    char_count += 1;
+                }
+            }
+            s
+        }
+
+        fn draw_xml_attr_string(tc: &TestCase, max_len: usize) -> String {
+            draw_xml_string(tc, None, XML_ATTR_SPECIAL_CHARS, max_len)
+        }
+
+        fn draw_xml_text_string(tc: &TestCase, max_len: usize) -> String {
+            draw_xml_string(tc, Some("\t\n"), XML_TEXT_SPECIAL_CHARS, max_len)
+        }
+
+        fn draw_non_xml_ws_text_string(tc: &TestCase, max_len: usize) -> String {
+            // Struct `$value`/`$text` deserialization skips XML-whitespace-only text tokens, and
+            // `RequestedAuthnContext` rejects entries that are empty after `trim_xml_ws`.
+            let mut s = draw_xml_text_string(tc, max_len.saturating_sub(1));
+            if trim_xml_ws(&s).is_empty() {
+                let anchor = if tc.draw_silent(gs::booleans()) {
+                    tc.draw_silent(gs::sampled_from(XML_NON_WS_SPECIAL_CHARS))
+                } else {
+                    tc.draw_silent(
+                        gs::characters()
+                            .min_codepoint(0x21)
+                            .exclude_characters("\u{FFFE}\u{FFFF}"),
+                    )
+                };
+                let char_count = s.chars().count();
+                let idx =
+                    tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(char_count));
+                insert_char_at(&mut s, idx, anchor);
+            }
+            debug_assert!(!trim_xml_ws(&s).is_empty());
+            s
+        }
+
+        fn draw_id_string(tc: &TestCase) -> String {
+            tc.draw_silent(gs::text().alphabet(ID_ALPHABET).min_size(1).max_size(32))
+        }
+
+        fn draw_timestamp(tc: &TestCase) -> Timestamp {
+            Timestamp::from_nanosecond(
+                tc.draw_silent(
+                    gs::integers::<i128>()
+                        .min_value(MIN_YEAR1_NS)
+                        .max_value(Timestamp::MAX.as_nanosecond()),
+                ),
+            )
+            .unwrap()
+        }
+
+        fn draw_opt<T>(tc: &TestCase, draw_inner: impl FnOnce(&TestCase) -> T) -> Option<T> {
+            tc.draw_silent(gs::booleans()).then(|| draw_inner(tc))
+        }
+
+        fn draw_vec<T>(
+            tc: &TestCase,
+            min_len: usize,
+            max_len: usize,
+            mut draw_item: impl FnMut(&TestCase) -> T,
+        ) -> Vec<T> {
+            let len = tc.draw_silent(
+                gs::integers::<usize>()
+                    .min_value(min_len)
+                    .max_value(max_len),
+            );
+            (0..len).map(|_| draw_item(tc)).collect()
+        }
+
+        fn draw_issuer(tc: &TestCase) -> Issuer {
+            Issuer {
+                name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                sp_name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                format: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                sp_provided_id: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                value: draw_opt(tc, |tc| draw_non_xml_ws_text_string(tc, 24)),
             }
         }
 
-        pub(crate) fn xml_like_string(
-            extra: &'static [&'static str],
-        ) -> impl Strategy<Value = String> {
-            let token = prop_oneof![
-                100 => prop::sample::select(XML_BASE_TOKENS),
-                100 => prop::sample::select(extra),
-                1 => Just("\0"),
-            ];
-            prop::collection::vec(token, 0..=48).prop_map(|tokens| tokens.concat())
-        }
-
-        fn xml_string(special: &'static [char], max_len: usize) -> impl Strategy<Value = String> {
-            let ch = prop_oneof![
-                4 => prop::sample::select(special),
-                3 => prop::char::range(' ', '\u{007E}'),
-                1 => prop::char::range('\u{007F}', '\u{D7FF}'),
-                1 => prop::char::range('\u{E000}', '\u{FFFD}'),
-                1 => prop::char::range('\u{10000}', '\u{10FFFF}'),
-            ];
-            prop::collection::vec(ch, 0..=max_len).prop_map(|cs| cs.into_iter().collect())
-        }
-
-        fn non_xml_ws_text_string(max_len: usize) -> impl Strategy<Value = String> {
-            // Struct `$value`/`$text` deserialization skips XML-whitespace-only text tokens.
-            xml_string(XML_TEXT_SPECIAL_CHARS, max_len)
-                .prop_filter("contains non-XML-whitespace", |s| {
-                    !is_xml_whitespace(s.as_bytes())
-                })
-        }
-
-        fn non_blank_xml_text_string(max_len: usize) -> impl Strategy<Value = String> {
-            xml_string(XML_TEXT_SPECIAL_CHARS, max_len)
-                .prop_filter("non-blank string", |s| !s.trim().is_empty())
-        }
-
-        fn id_string() -> impl Strategy<Value = String> {
-            prop::collection::vec(
-                prop::char::ranges(std::borrow::Cow::Borrowed(&[
-                    '0'..='9',
-                    'A'..='Z',
-                    'a'..='z',
-                    '-'..='-',
-                    '_'..='_',
-                    '.'..='.',
-                ])),
-                1..=24,
-            )
-            .prop_map(|cs| cs.into_iter().collect::<String>())
-        }
-
-        fn timestamp_strategy() -> impl Strategy<Value = Timestamp> {
-            // 4-digit RFC 3339 years: 0001-01-01T00:00:00Z ..= 9999-12-31T23:59:59Z
-            (
-                -62_135_596_800i64..=253_402_300_799i64,
-                0i32..=999_999_999i32,
-            )
-                .prop_map(|(secs, nanos)| Timestamp::new(secs, nanos).expect("in-range timestamp"))
-        }
-
-        fn issuer_strategy() -> impl Strategy<Value = Issuer> {
-            (
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(non_xml_ws_text_string(24)),
-            )
-                .prop_map(
-                    |(name_qualifier, sp_name_qualifier, format, sp_provided_id, value)| Issuer {
-                        name_qualifier,
-                        sp_name_qualifier,
-                        format,
-                        sp_provided_id,
-                        value,
-                    },
-                )
-        }
-
-        fn name_id_strategy() -> impl Strategy<Value = NameId> {
-            let value = prop_oneof![Just(String::new()), non_xml_ws_text_string(24)];
-            (
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
+        fn draw_name_id(tc: &TestCase) -> NameId {
+            let value = if tc.draw_silent(gs::booleans()) {
+                String::new()
+            } else {
+                draw_non_xml_ws_text_string(tc, 24)
+            };
+            NameId {
+                name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                sp_name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                format: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                sp_provided_id: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
                 value,
-            )
-                .prop_map(
-                    |(name_qualifier, sp_name_qualifier, format, sp_provided_id, value)| NameId {
-                        name_qualifier,
-                        sp_name_qualifier,
-                        format,
-                        sp_provided_id,
-                        value,
-                    },
-                )
+            }
         }
 
-        fn subject_confirmation_data_strategy() -> impl Strategy<Value = SubjectConfirmationData> {
-            (
-                prop::option::of(timestamp_strategy()),
-                prop::option::of(timestamp_strategy()),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(non_xml_ws_text_string(24)),
-            )
-                .prop_map(
-                    |(not_before, not_on_or_after, recipient, in_response_to, address, content)| {
-                        SubjectConfirmationData {
-                            not_before,
-                            not_on_or_after,
-                            recipient,
-                            in_response_to,
-                            address,
-                            content,
-                        }
-                    },
-                )
+        fn draw_subject_confirmation_data(tc: &TestCase) -> SubjectConfirmationData {
+            SubjectConfirmationData {
+                not_before: draw_opt(tc, draw_timestamp),
+                not_on_or_after: draw_opt(tc, draw_timestamp),
+                recipient: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                in_response_to: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                address: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                content: draw_opt(tc, |tc| draw_non_xml_ws_text_string(tc, 24)),
+            }
         }
 
-        fn subject_strategy() -> impl Strategy<Value = Subject> {
-            let confirmation = (
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                prop::option::of(name_id_strategy()),
-                prop::option::of(subject_confirmation_data_strategy()),
-            )
-                .prop_map(
-                    |(method, name_id, subject_confirmation_data)| SubjectConfirmation {
-                        method,
-                        name_id,
-                        subject_confirmation_data,
-                    },
-                );
-            (
-                prop::option::of(name_id_strategy()),
-                prop::collection::vec(confirmation, 0..=2),
-            )
-                .prop_map(|(name_id, subject_confirmations)| Subject {
-                    name_id,
-                    subject_confirmations,
-                })
+        fn draw_subject(tc: &TestCase) -> Subject {
+            Subject {
+                name_id: draw_opt(tc, draw_name_id),
+                subject_confirmations: draw_vec(tc, 0, 2, |tc| SubjectConfirmation {
+                    method: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                    name_id: draw_opt(tc, draw_name_id),
+                    subject_confirmation_data: draw_opt(tc, draw_subject_confirmation_data),
+                }),
+            }
         }
 
-        fn conditions_strategy() -> impl Strategy<Value = Conditions> {
-            let audience_restriction =
-                prop::collection::vec(xml_string(XML_TEXT_SPECIAL_CHARS, 16), 1..=2)
-                    .prop_map(|audience| AudienceRestriction { audience });
-            let proxy_restriction = (
-                prop::option::of(any::<usize>()),
-                prop::collection::vec(xml_string(XML_TEXT_SPECIAL_CHARS, 16), 0..=2),
-            )
-                .prop_map(|(count, audiences)| ProxyRestriction { count, audiences });
-            (
-                prop::option::of(timestamp_strategy()),
-                prop::option::of(timestamp_strategy()),
-                prop::collection::vec(audience_restriction, 0..=2),
-                prop::option::of(Just(OneTimeUse {})),
-                prop::option::of(proxy_restriction),
-            )
-                .prop_map(
-                    |(
-                        not_before,
-                        not_on_or_after,
-                        audience_restrictions,
-                        one_time_use,
-                        proxy_restriction,
-                    )| Conditions {
-                        not_before,
-                        not_on_or_after,
-                        audience_restrictions,
-                        one_time_use,
-                        proxy_restriction,
-                        unknown_conditions: Vec::new(),
-                    },
-                )
+        fn draw_conditions(tc: &TestCase) -> Conditions {
+            Conditions {
+                not_before: draw_opt(tc, draw_timestamp),
+                not_on_or_after: draw_opt(tc, draw_timestamp),
+                audience_restrictions: draw_vec(tc, 0, 2, |tc| AudienceRestriction {
+                    audience: draw_vec(tc, 1, 2, |tc| draw_xml_text_string(tc, 16)),
+                }),
+                one_time_use: draw_opt(tc, |_| OneTimeUse {}),
+                proxy_restriction: draw_opt(tc, |tc| ProxyRestriction {
+                    count: draw_opt(tc, |tc| tc.draw_silent(gs::integers::<usize>())),
+                    audiences: draw_vec(tc, 0, 2, |tc| draw_xml_text_string(tc, 16)),
+                }),
+                unknown_conditions: Vec::new(),
+            }
         }
 
-        fn requested_authn_context_strategy() -> impl Strategy<Value = RequestedAuthnContext> {
-            let comparison = prop::option::of(prop_oneof![
-                Just(AuthnContextComparison::Exact),
-                Just(AuthnContextComparison::Minimum),
-                Just(AuthnContextComparison::Maximum),
-                Just(AuthnContextComparison::Better),
-            ]);
-            (
-                any::<bool>(),
-                prop::collection::vec(non_blank_xml_text_string(20), 1..=3),
-                comparison,
-            )
-                .prop_map(|(is_class, uris, comparison)| {
-                    let refs = if is_class {
-                        AuthnContextRefs::ClassRefs(uris)
-                    } else {
-                        AuthnContextRefs::DeclRefs(uris)
-                    };
-                    let mut ctx =
-                        RequestedAuthnContext::new(refs).expect("non-empty non-blank refs");
-                    ctx.comparison = comparison;
-                    ctx
-                })
+        fn draw_requested_authn_context(tc: &TestCase) -> RequestedAuthnContext {
+            let is_class = tc.draw_silent(gs::booleans());
+            let uris = draw_vec(tc, 1, 3, |tc| draw_non_xml_ws_text_string(tc, 20));
+            let comparison = draw_opt(tc, |tc| tc.draw_silent(gs::sampled_from(AUTH_COMPARISONS)));
+            let refs = if is_class {
+                AuthnContextRefs::ClassRefs(uris)
+            } else {
+                AuthnContextRefs::DeclRefs(uris)
+            };
+            let mut ctx = RequestedAuthnContext::new(refs).expect("non-empty non-blank refs");
+            ctx.comparison = comparison;
+            ctx
         }
 
-        fn authn_request_strategy() -> impl Strategy<Value = AuthnRequest> {
-            let part_a = (
-                id_string(),
-                xml_string(XML_ATTR_SPECIAL_CHARS, 12),
-                timestamp_strategy(),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                prop::option::of(issuer_strategy()),
-                prop::option::of(subject_strategy()),
-                prop::option::of((
-                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 16)),
-                    prop::option::of(any::<bool>()),
-                )),
-            );
-            let part_b = (
-                prop::option::of(conditions_strategy()),
-                prop::option::of(requested_authn_context_strategy()),
-                prop::option::of(any::<bool>()),
-                prop::option::of(any::<bool>()),
-                prop::option::of(any::<usize>()),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                prop::option::of(any::<usize>()),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-            );
-            (part_a, part_b).prop_map(
-                |(
-                    (id, version, issue_instant, destination, consent, issuer, subject, policy),
-                    (
-                        conditions,
-                        requested_authn_context,
-                        force_authn,
-                        is_passive,
-                        assertion_consumer_service_index,
-                        assertion_consumer_service_url,
-                        protocol_binding,
-                        attribute_consuming_service_index,
-                        provider_name,
-                    ),
-                )| AuthnRequest {
-                    id,
-                    version,
-                    issue_instant,
-                    destination,
-                    consent,
-                    issuer,
-                    signature: None,
-                    subject,
-                    name_id_policy: policy.map(|(format, sp_name_qualifier, allow_create)| {
-                        NameIdPolicy {
-                            format,
-                            sp_name_qualifier,
-                            allow_create,
-                        }
-                    }),
-                    conditions,
-                    requested_authn_context,
-                    force_authn,
-                    is_passive,
-                    assertion_consumer_service_index,
-                    assertion_consumer_service_url,
-                    protocol_binding,
-                    attribute_consuming_service_index,
-                    provider_name,
-                },
-            )
+        fn draw_authn_request(tc: &TestCase) -> AuthnRequest {
+            AuthnRequest {
+                id: draw_id_string(tc),
+                version: draw_xml_attr_string(tc, 12),
+                issue_instant: draw_timestamp(tc),
+                destination: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                consent: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                issuer: draw_opt(tc, draw_issuer),
+                signature: None,
+                subject: draw_opt(tc, draw_subject),
+                name_id_policy: draw_opt(tc, |tc| NameIdPolicy {
+                    format: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                    sp_name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                    allow_create: draw_opt(tc, |tc| tc.draw_silent(gs::booleans())),
+                }),
+                conditions: draw_opt(tc, draw_conditions),
+                requested_authn_context: draw_opt(tc, draw_requested_authn_context),
+                force_authn: draw_opt(tc, |tc| tc.draw_silent(gs::booleans())),
+                is_passive: draw_opt(tc, |tc| tc.draw_silent(gs::booleans())),
+                assertion_consumer_service_index: draw_opt(tc, |tc| {
+                    tc.draw_silent(gs::integers::<usize>())
+                }),
+                assertion_consumer_service_url: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                protocol_binding: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                attribute_consuming_service_index: draw_opt(tc, |tc| {
+                    tc.draw_silent(gs::integers::<usize>())
+                }),
+                provider_name: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+            }
         }
 
-        fn logout_request_strategy() -> impl Strategy<Value = LogoutRequest> {
-            (
-                (
-                    prop::option::of(id_string()),
-                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 12)),
-                    prop::option::of(timestamp_strategy()),
-                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                ),
-                (
-                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                    prop::option::of(timestamp_strategy()),
-                    prop::option::of(issuer_strategy()),
-                    prop::collection::vec(xml_string(XML_TEXT_SPECIAL_CHARS, 20), 0..=3),
-                    prop::option::of(name_id_strategy()),
-                ),
-            )
-                .prop_map(
-                    |(
-                        (id, version, issue_instant, destination, consent),
-                        (reason, not_on_or_after, issuer, session_indexes, name_id),
-                    )| LogoutRequest {
-                        id,
-                        version,
-                        issue_instant,
-                        destination,
-                        consent,
-                        reason,
-                        not_on_or_after,
-                        issuer,
-                        signature: None,
-                        session_indexes,
-                        name_id,
-                    },
-                )
+        fn draw_logout_request(tc: &TestCase) -> LogoutRequest {
+            LogoutRequest {
+                id: draw_opt(tc, draw_id_string),
+                version: draw_opt(tc, |tc| draw_xml_attr_string(tc, 12)),
+                issue_instant: draw_opt(tc, draw_timestamp),
+                destination: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                consent: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                reason: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                not_on_or_after: draw_opt(tc, draw_timestamp),
+                issuer: draw_opt(tc, draw_issuer),
+                signature: None,
+                session_indexes: draw_vec(tc, 0, 3, |tc| draw_xml_text_string(tc, 20)),
+                name_id: draw_opt(tc, draw_name_id),
+            }
         }
 
-        fn check_all_parsers_no_panic(input: &str, max_bytes: usize) -> Result<(), TestCaseError> {
-            fn check<T>(
-                name: &str,
-                res: Result<T, ParseError>,
-                too_large: bool,
-            ) -> Result<(), TestCaseError> {
+        fn check_all_parsers_no_panic(input: &str, max_bytes: usize) {
+            fn check<T>(name: &str, res: Result<T, ParseError>, too_large: bool) {
                 if too_large {
-                    prop_assert!(
+                    assert!(
                         matches!(res, Err(ParseError::InputTooLarge { .. })),
                         "expected InputTooLarge for {name}"
                     );
                 }
-                Ok(())
             }
             let too_large = input.len() > max_bytes;
             check(
                 "AuthnRequest",
                 AuthnRequest::from_xml_with_max_bytes(input, max_bytes),
                 too_large,
-            )?;
+            );
             check(
                 "Response",
                 Response::from_xml_with_max_bytes(input, max_bytes),
                 too_large,
-            )?;
+            );
             check(
                 "Assertion",
                 Assertion::from_xml_with_max_bytes(input, max_bytes),
                 too_large,
-            )?;
+            );
             check(
                 "LogoutRequest",
                 LogoutRequest::from_xml_with_max_bytes(input, max_bytes),
                 too_large,
-            )?;
+            );
             check(
                 "LogoutResponse",
                 LogoutResponse::from_xml_with_max_bytes(input, max_bytes),
                 too_large,
-            )?;
-            Ok(())
+            );
         }
 
         fn assert_eq_parsed<T: PartialEq + std::fmt::Debug>(
             parsed: Result<T, ParseError>,
             expected: &T,
             xml: &str,
-        ) -> Result<(), TestCaseError> {
+        ) {
             match parsed {
-                Ok(actual) => {
-                    prop_assert_eq!(&actual, expected, "xml: {}", xml);
-                    Ok(())
-                }
-                Err(err) => Err(TestCaseError::fail(format!(
-                    "failed to parse round-tripped XML ({err}): {xml}"
-                ))),
+                Ok(actual) => assert_eq!(&actual, expected, "xml: {xml}"),
+                Err(err) => panic!("failed to parse round-tripped XML ({err}): {xml}"),
             }
         }
 
-        proptest! {
-            #![proptest_config(prop_config(96))]
+        #[hegel::test]
+        fn bounded_parsers_no_panic_utf8(tc: TestCase) {
+            let input = tc.draw(gs::text().max_size(128));
+            let max_bytes = tc.draw(gs::integers::<usize>().min_value(0).max_value(256));
+            check_all_parsers_no_panic(&input, max_bytes);
+        }
 
-            #[test]
-            fn bounded_parsers_no_panic_utf8(
-                chars in prop::collection::vec(any::<char>(), 0..=128),
-                max_bytes in 0usize..=256usize,
-            ) {
-                let input: String = chars.into_iter().collect();
-                check_all_parsers_no_panic(&input, max_bytes)?;
-            }
+        #[hegel::test]
+        fn bounded_parsers_no_panic_xml_like(tc: TestCase) {
+            let input = draw_xml_like_string(&tc, SCHEMA_XML_TOKENS);
+            let max_bytes = tc.draw(gs::integers::<usize>().min_value(0).max_value(256));
+            check_all_parsers_no_panic(&input, max_bytes);
+        }
 
-            #[test]
-            fn bounded_parsers_no_panic_xml_like(
-                input in xml_like_string(SCHEMA_XML_TOKENS),
-                max_bytes in 0usize..=256usize,
-            ) {
-                check_all_parsers_no_panic(&input, max_bytes)?;
-            }
+        #[hegel::test]
+        fn authn_request_round_trip(tc: TestCase) {
+            let req = draw_authn_request(&tc);
+            let xml = req.to_xml().unwrap();
+            let parsed = AuthnRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES);
+            assert_eq_parsed(parsed, &req, &xml);
+        }
 
-            #[test]
-            fn authn_request_round_trip(req in authn_request_strategy()) {
-                let xml = req.to_xml().unwrap();
-                let parsed = AuthnRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES);
-                assert_eq_parsed(parsed, &req, &xml)?;
-            }
-
-            #[test]
-            fn logout_request_round_trip(req in logout_request_strategy()) {
-                let xml = req.to_xml().unwrap();
-                let parsed = LogoutRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES);
-                assert_eq_parsed(parsed, &req, &xml)?;
-            }
+        #[hegel::test]
+        fn logout_request_round_trip(tc: TestCase) {
+            let req = draw_logout_request(&tc);
+            let xml = req.to_xml().unwrap();
+            let parsed = LogoutRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES);
+            assert_eq_parsed(parsed, &req, &xml);
         }
     }
 }

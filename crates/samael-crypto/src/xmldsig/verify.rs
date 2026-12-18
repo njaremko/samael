@@ -499,12 +499,18 @@ pub fn verify_and_extract_self_signed(
         policy.max_xml_nodes,
         policy.max_xml_depth,
     )?;
-    if summary.root_closed && !summary.saw_signature {
+    if summary.root_closed && !summary.saw_signature && !summary.saw_id_attr {
         return Err(CryptoError::MissingSignature);
     }
     let normalized = prepared.into_normalized();
     let doc = parse_prepared_xml(&normalized, policy.max_xml_nodes)?;
     let scan = scan_document(&doc, policy.max_xml_depth)?;
+    if scan.signature_nodes.len() > policy.max_signatures {
+        return Err(CryptoError::TooManySignatures {
+            actual: scan.signature_nodes.len(),
+            max: policy.max_signatures,
+        });
+    }
     let mut certs = extract_root_signature_certs_from_doc(&doc, max_certs)?;
     if certs.is_empty() {
         return Err(CryptoError::EmptyCertificates);
@@ -648,6 +654,7 @@ fn verify_scanned_doc<'a>(
 
         let mut matched: Option<usize> = None;
         let mut any_usable_key = false;
+        let mut key_too_small_err: Option<CryptoError> = None;
         let mut last_key_err: Option<CryptoError> = None;
 
         for key_idx in 0..source.len() {
@@ -661,7 +668,7 @@ fn verify_scanned_doc<'a>(
             if meta.sig_alg.is_rsa()
                 && let Err(err) = policy.check_rsa_bits(key.rsa_bits())
             {
-                last_key_err = Some(err);
+                key_too_small_err.get_or_insert(err);
                 continue;
             }
 
@@ -685,7 +692,9 @@ fn verify_scanned_doc<'a>(
 
         let Some(matched_idx) = matched else {
             if !any_usable_key {
-                return Err(last_key_err.unwrap_or(CryptoError::InvalidSignature));
+                return Err(key_too_small_err
+                    .or(last_key_err)
+                    .unwrap_or(CryptoError::InvalidSignature));
             }
             return Err(CryptoError::InvalidSignature);
         };

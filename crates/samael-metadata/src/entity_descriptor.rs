@@ -30,6 +30,9 @@ pub const MAX_ENTITIES_DESCRIPTOR_DEPTH: usize = 64;
 /// Maximum number of role descriptors of each kind permitted per `<EntityDescriptor>`.
 pub const MAX_ROLE_DESCRIPTORS_PER_ENTITY: usize = 64;
 
+/// Maximum number of `<md:ContactPerson>` elements accepted per [`EntityDescriptor`].
+pub const MAX_CONTACT_PEOPLE_PER_ENTITY: usize = 64;
+
 thread_local! {
     static ENTITIES_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
@@ -135,7 +138,7 @@ pub struct EntitiesDescriptor {
     /// Optional maximum cache lifetime as an `xs:duration` string (`cacheDuration`).
     pub cache_duration: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this descriptor.
-    pub signature: Option<Signature>,
+    pub signature: Option<Box<Signature>>,
     /// Presence marker for `<md:Extensions>` (parsed and discarded; not emitted by [`ToXml`]).
     pub extensions: Option<IgnoredElement>,
     /// Contained `<md:EntityDescriptor>` and nested `<md:EntitiesDescriptor>` entries in document order.
@@ -180,7 +183,7 @@ impl EntitiesDescriptor {
         push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until);
         push_opt_attr(&mut root, "cacheDuration", self.cache_duration.as_deref());
         writer.inner_mut().write_event(Event::Start(root))?;
-        write_opt(writer, self.signature.as_ref())
+        write_opt(writer, self.signature.as_deref())
     }
 }
 
@@ -365,6 +368,11 @@ impl ToXml for EntitiesDescriptor {
 const ENTITY_DESCRIPTOR_NAME: &str = "md:EntityDescriptor";
 
 /// SAML 2.0 `<md:EntityDescriptor>` element specifying metadata for a single SAML entity.
+///
+/// During deserialization, each role-descriptor collection is capped at
+/// [`MAX_ROLE_DESCRIPTORS_PER_ENTITY`] (64) entries per kind, and `contact_people` is capped
+/// at [`MAX_CONTACT_PEOPLE_PER_ENTITY`] (64) entries; documents exceeding either limit are
+/// rejected.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct EntityDescriptor {
     /// Unique URI identifying the entity (`entityID`).
@@ -391,10 +399,11 @@ pub struct EntityDescriptor {
     pub pdp_descriptors: Vec<PdpDescriptor>,
     /// Optional affiliation descriptor (`<md:AffiliationDescriptor>`) for a group of entities.
     pub affiliation_descriptor: Option<Box<AffiliationDescriptor>>,
-    /// Contacts associated with this entity (`<md:ContactPerson>`).
+    /// Contacts associated with this entity (`<md:ContactPerson>`; capped at
+    /// [`MAX_CONTACT_PEOPLE_PER_ENTITY`] during deserialization).
     pub contact_people: Vec<ContactPerson>,
     /// Optional organization responsible for this entity (`<md:Organization>`).
-    pub organization: Option<Organization>,
+    pub organization: Option<Box<Organization>>,
 }
 
 impl_xml_struct_deserialize! {
@@ -418,7 +427,7 @@ impl_xml_struct_deserialize! {
             "AuthnAuthorityDescriptor" => authn_authority_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
             "AttributeAuthorityDescriptor" => attribute_authority_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
             "PDPDescriptor" => pdp_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
-            "ContactPerson" => contact_people,
+            "ContactPerson" => contact_people [max = MAX_CONTACT_PEOPLE_PER_ENTITY],
         }
     }
 }
@@ -456,38 +465,54 @@ impl EntityDescriptor {
     /// SAML 2.0 `IDPSSODescriptor`s (skipping descriptors whose
     /// `protocolSupportEnumeration` is present and excludes SAML 2.0).
     ///
+    /// The returned `Location` is the raw, unvalidated string from the metadata XML
+    /// (unlike `ServiceProvider::idp_sso_url_at`).
+    ///
     /// **Note:** Unlike [`Self::sso_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
     #[must_use]
     pub fn sso_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
-        self.idp_binding_location(None, |d| d.sso_binding_location(binding))
+        self.idp_binding_location(None, |d| d.sso_binding_location_ignoring_expiry(binding))
     }
 
     /// Returns the first `SingleLogoutService` location matching `binding` across all
     /// SAML 2.0 `IDPSSODescriptor`s (skipping descriptors whose
     /// `protocolSupportEnumeration` is present and excludes SAML 2.0).
     ///
+    /// The returned `Location` is the raw, unvalidated string from the metadata XML
+    /// (unlike `ServiceProvider::idp_sso_url_at`).
+    ///
     /// **Note:** Unlike [`Self::slo_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
     #[must_use]
     pub fn slo_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
-        self.idp_binding_location(None, |d| d.slo_binding_location(binding))
+        self.idp_binding_location(None, |d| d.slo_binding_location_ignoring_expiry(binding))
     }
 
     /// Like [`Self::sso_binding_location_ignoring_expiry`], returning `None` when this entity's
     /// `validUntil` is at or before `now` and skipping `IDPSSODescriptor`s whose
     /// `validUntil` is at or before `now`.
+    ///
+    /// The returned `Location` is the raw, unvalidated string from the metadata XML
+    /// (unlike `ServiceProvider::idp_sso_url_at`).
     #[must_use]
     pub fn sso_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
-        self.idp_binding_location(Some(now), |d| d.sso_binding_location(binding))
+        self.idp_binding_location(Some(now), |d| {
+            d.sso_binding_location_ignoring_expiry(binding)
+        })
     }
 
     /// Like [`Self::slo_binding_location_ignoring_expiry`], returning `None` when this entity's
     /// `validUntil` is at or before `now` and skipping `IDPSSODescriptor`s whose
     /// `validUntil` is at or before `now`.
+    ///
+    /// The returned `Location` is the raw, unvalidated string from the metadata XML
+    /// (unlike `ServiceProvider::idp_sso_url_at`).
     #[must_use]
     pub fn slo_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
-        self.idp_binding_location(Some(now), |d| d.slo_binding_location(binding))
+        self.idp_binding_location(Some(now), |d| {
+            d.slo_binding_location_ignoring_expiry(binding)
+        })
     }
 }
 
@@ -519,7 +544,7 @@ impl ToXml for EntityDescriptor {
         write_all(writer, &self.attribute_authority_descriptors)?;
         write_all(writer, &self.pdp_descriptors)?;
         write_opt(writer, self.affiliation_descriptor.as_deref())?;
-        write_opt(writer, self.organization.as_ref())?;
+        write_opt(writer, self.organization.as_deref())?;
         write_all(writer, &self.contact_people)?;
 
         writer
@@ -649,8 +674,8 @@ mod test {
     };
 
     use super::{
-        EntitiesDescriptor, EntityDescriptor, EntityDescriptorType, MAX_ENTITIES_DESCRIPTOR_DEPTH,
-        MAX_ROLE_DESCRIPTORS_PER_ENTITY,
+        EntitiesDescriptor, EntityDescriptor, EntityDescriptorType, MAX_CONTACT_PEOPLE_PER_ENTITY,
+        MAX_ENTITIES_DESCRIPTOR_DEPTH, MAX_ROLE_DESCRIPTORS_PER_ENTITY, SAML_METADATA_NS,
     };
 
     fn ts(s: &str) -> Timestamp {
@@ -1560,6 +1585,30 @@ mod test {
 
         let ed_no_ki: EntityDescriptor = without_ki.parse().expect("signed without KeyInfo");
         assert!(ed_no_ki.signature.as_ref().unwrap().key_info.is_none());
+
+        let entities_sig = r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata">
+          <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+            <ds:SignedInfo>
+              <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+              <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+              <ds:Reference URI="">
+                <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+                <ds:DigestValue/>
+              </ds:Reference>
+            </ds:SignedInfo>
+            <ds:SignatureValue/>
+          </ds:Signature>
+        </md:EntitiesDescriptor>"#;
+        let entities: EntitiesDescriptor = entities_sig.parse().expect("signed EntitiesDescriptor");
+        assert!(entities.signature.is_some());
+        let entities_xml = entities
+            .to_xml()
+            .expect("serialize signed EntitiesDescriptor");
+        assert_strict_namespaces(&entities_xml);
+        assert_eq!(
+            entities_xml.parse::<EntitiesDescriptor>().unwrap(),
+            entities
+        );
     }
 
     #[test]
@@ -2135,5 +2184,156 @@ mod test {
                 .parse::<EntitiesDescriptor>(),
             Err(ParseError::Xml(_))
         ));
+    }
+
+    #[test]
+    fn test_contact_people_limit() {
+        let ok_contacts = "<md:ContactPerson/>".repeat(MAX_CONTACT_PEOPLE_PER_ENTITY);
+        let at_limit = format!(
+            r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}">{ok_contacts}</md:EntityDescriptor>"#
+        );
+        let parsed: EntityDescriptor = at_limit.parse().unwrap();
+        assert_eq!(parsed.contact_people.len(), MAX_CONTACT_PEOPLE_PER_ENTITY);
+
+        let over_contacts = "<md:ContactPerson/>".repeat(MAX_CONTACT_PEOPLE_PER_ENTITY + 1);
+        let over_limit = format!(
+            r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}">{over_contacts}</md:EntityDescriptor>"#
+        );
+        assert!(matches!(
+            over_limit.parse::<EntityDescriptor>(),
+            Err(ParseError::Xml(ref msg)) if msg.contains("ContactPerson")
+        ));
+    }
+
+    mod props {
+        use hegel::TestCase;
+        use hegel::generators as gs;
+        use jiff::Timestamp;
+
+        use super::super::{EntitiesDescriptor, EntityDescriptor, EntityDescriptorType};
+
+        const TS_POOL: &[i64] = &[
+            1_700_000_000,
+            1_700_001_000,
+            1_700_002_000,
+            1_700_003_000,
+            1_700_004_000,
+        ];
+
+        fn draw_opt_ts(tc: &TestCase) -> Option<Timestamp> {
+            tc.draw_silent(gs::booleans()).then(|| {
+                let secs = tc.draw_silent(gs::sampled_from(TS_POOL));
+                Timestamp::new(secs, 0).unwrap()
+            })
+        }
+
+        fn draw_entities(
+            tc: &TestCase,
+            depth: usize,
+            max_depth: usize,
+            budget: &mut usize,
+            next_id: &mut usize,
+        ) -> EntitiesDescriptor {
+            let valid_until = draw_opt_ts(tc);
+            if *budget == 0 {
+                let mut ed = EntitiesDescriptor::default();
+                ed.valid_until = valid_until;
+                return ed;
+            }
+            let max_children = (*budget).min(5);
+            let count =
+                tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(max_children));
+            let mut descriptors = Vec::with_capacity(count);
+            for _ in 0..count {
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
+                if depth < max_depth && tc.draw_silent(gs::weighted_booleans(0.4)) {
+                    let nested = draw_entities(tc, depth + 1, max_depth, budget, next_id);
+                    descriptors.push(EntityDescriptorType::EntitiesDescriptor(Box::new(nested)));
+                } else {
+                    let id = *next_id;
+                    *next_id += 1;
+                    descriptors.push(EntityDescriptorType::EntityDescriptor(Box::new(
+                        EntityDescriptor {
+                            entity_id: Some(format!("urn:entity:{id}")),
+                            valid_until: draw_opt_ts(tc),
+                            ..EntityDescriptor::default()
+                        },
+                    )));
+                }
+            }
+            let mut ed = EntitiesDescriptor::default();
+            ed.valid_until = valid_until;
+            ed.descriptors = descriptors;
+            ed
+        }
+
+        fn earlier(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        }
+
+        fn oracle_entities(
+            node: &EntitiesDescriptor,
+            inherited: Option<Timestamp>,
+            out: &mut Vec<(String, Option<Timestamp>)>,
+        ) {
+            let effective = earlier(inherited, node.valid_until);
+            for child in &node.descriptors {
+                match child {
+                    EntityDescriptorType::EntitiesDescriptor(nested) => {
+                        oracle_entities(nested, effective, out);
+                    }
+                    EntityDescriptorType::EntityDescriptor(ed) => {
+                        out.push((
+                            ed.entity_id.as_deref().unwrap().to_owned(),
+                            earlier(effective, ed.valid_until),
+                        ));
+                    }
+                }
+            }
+        }
+
+        #[hegel::test]
+        fn entities_descriptor_iter_with_valid_until_matches_recursive_oracle(tc: TestCase) {
+            let mut budget = 40;
+            let mut next_id = 0;
+            let root = draw_entities(&tc, 0, 10, &mut budget, &mut next_id);
+
+            let mut expected = Vec::new();
+            oracle_entities(&root, None, &mut expected);
+
+            let mut iter = root.iter_with_valid_until();
+            let actual: Vec<(String, Option<Timestamp>)> = iter
+                .by_ref()
+                .map(|(ed, v)| (ed.entity_id.as_deref().unwrap().to_owned(), v))
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
+
+            let mut id_iter = root.iter();
+            let actual_ids: Vec<&str> = id_iter
+                .by_ref()
+                .map(|ed| ed.entity_id.as_deref().unwrap())
+                .collect();
+            let expected_ids: Vec<&str> = expected.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(actual_ids, expected_ids);
+            assert_eq!(id_iter.next(), None);
+
+            let wrapped = EntityDescriptorType::EntitiesDescriptor(Box::new(root));
+            let mut wrapped_iter = wrapped.iter_with_valid_until();
+            let wrapped_actual: Vec<(String, Option<Timestamp>)> = wrapped_iter
+                .by_ref()
+                .map(|(ed, v)| (ed.entity_id.as_deref().unwrap().to_owned(), v))
+                .collect();
+            assert_eq!(wrapped_actual, expected);
+            assert_eq!(wrapped_iter.next(), None);
+        }
     }
 }

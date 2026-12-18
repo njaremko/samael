@@ -794,3 +794,81 @@ fn write_pi<S: C14nSink>(
     }
     sink.write("?>")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use hegel::TestCase;
+    use hegel::generators as gs;
+
+    use super::ScopedNsMap;
+
+    const PREFIXES: &[&str] = &["", "p", "q", "r", "s", "t"];
+    const URIS: &[&str] = &["", "urn:1", "urn:2", "urn:3"];
+
+    #[derive(Default)]
+    struct ScopedNsMapMachine {
+        subject: ScopedNsMap<'static>,
+        model: BTreeMap<&'static str, &'static str>,
+        checkpoints: Vec<(usize, BTreeMap<&'static str, &'static str>)>,
+    }
+
+    #[hegel::state_machine]
+    impl ScopedNsMapMachine {
+        #[rule]
+        fn set(&mut self, tc: TestCase) {
+            let prefix = tc.draw(gs::sampled_from(PREFIXES));
+            let uri = tc.draw(gs::optional(gs::sampled_from(URIS)));
+            let normalized = uri.filter(|u| !u.is_empty());
+            let prev = match normalized {
+                Some(u) => self.model.insert(prefix, u),
+                None => self.model.remove(prefix),
+            };
+            assert_eq!(self.subject.set(prefix, uri), prev != normalized);
+        }
+
+        #[rule]
+        fn checkpoint(&mut self, _: TestCase) {
+            let cp = self.subject.checkpoint();
+            self.checkpoints.push((cp, self.model.clone()));
+        }
+
+        #[rule]
+        fn rollback_to(&mut self, tc: TestCase) {
+            tc.assume(!self.checkpoints.is_empty());
+            let idx = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(self.checkpoints.len() - 1),
+            );
+            let (cp, snapshot) = self.checkpoints[idx].clone();
+            self.checkpoints.truncate(idx);
+            self.subject.rollback(cp);
+            self.model = snapshot;
+        }
+
+        #[rule]
+        fn clear(&mut self, _: TestCase) {
+            self.subject.clear();
+            self.model.clear();
+            self.checkpoints.clear();
+        }
+
+        #[invariant(always_run)]
+        fn matches_model(&self, _: TestCase) {
+            for &prefix in PREFIXES {
+                assert_eq!(self.subject.get(prefix), self.model.get(prefix).copied());
+            }
+            assert_eq!(self.subject.current.len(), self.model.len());
+            assert!(self.subject.current.values().all(|uri| !uri.is_empty()));
+        }
+    }
+
+    #[hegel::test]
+    fn scoped_ns_map_matches_model(tc: TestCase) {
+        hegel::stateful::machine(ScopedNsMapMachine::default())
+            .steps(60)
+            .run(tc);
+    }
+}

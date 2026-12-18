@@ -10,7 +10,7 @@ repository.workspace = true
 description = "SAML 2.0 metadata and MDUI types for samael"
 keywords.workspace = true
 categories.workspace = true
-exclude = ["/tests/"]
+exclude = ["/.hegel/", "/tests/"]
 
 [dependencies]
 samael-core = { workspace = true }
@@ -20,6 +20,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 samael-core = { workspace = true, features = ["__test-utils"] }
+hegeltest = { workspace = true }
 
 [lints]
 workspace = true

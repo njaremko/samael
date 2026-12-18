@@ -130,6 +130,39 @@ pub enum SignatureAlgorithm {
 }
 
 impl SignatureAlgorithm {
+    /// All known XMLDSig / SAML 2.0 signature algorithms.
+    pub const ALL: &[Self] = &[
+        Self::RsaSha256,
+        Self::RsaSha384,
+        Self::RsaSha512,
+        Self::EcdsaSha256,
+        Self::EcdsaSha384,
+        Self::EcdsaSha512,
+        Self::RsaSha224,
+        Self::RsaSha1,
+    ];
+
+    /// Returns the canonical uppercase RFC 3986 percent-encoded algorithm URI.
+    #[must_use]
+    pub const fn encoded_uri(self) -> &'static str {
+        match self {
+            Self::RsaSha256 => "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha256",
+            Self::RsaSha384 => "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha384",
+            Self::RsaSha512 => "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha512",
+            Self::EcdsaSha256 => {
+                "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha256"
+            }
+            Self::EcdsaSha384 => {
+                "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha384"
+            }
+            Self::EcdsaSha512 => {
+                "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha512"
+            }
+            Self::RsaSha224 => "http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha224",
+            Self::RsaSha1 => "http%3A%2F%2Fwww.w3.org%2F2000%2F09%2Fxmldsig%23rsa-sha1",
+        }
+    }
+
     /// Returns the digest algorithm paired with this signature algorithm.
     #[must_use]
     pub const fn digest(self) -> DigestAlgorithm {
@@ -445,18 +478,14 @@ mod tests {
 
     #[test]
     fn round_trip_all_algorithm_enums() {
-        for alg in [
-            SignatureAlgorithm::RsaSha256,
-            SignatureAlgorithm::RsaSha384,
-            SignatureAlgorithm::RsaSha512,
-            SignatureAlgorithm::EcdsaSha256,
-            SignatureAlgorithm::EcdsaSha384,
-            SignatureAlgorithm::EcdsaSha512,
-            SignatureAlgorithm::RsaSha224,
-            SignatureAlgorithm::RsaSha1,
-        ] {
+        assert_eq!(SignatureAlgorithm::ALL.len(), 8);
+        for &alg in SignatureAlgorithm::ALL {
             assert_eq!(SignatureAlgorithm::from_uri(alg.uri()), Some(alg));
             assert_eq!(alg.to_string().parse::<SignatureAlgorithm>().unwrap(), alg);
+            assert_eq!(
+                alg.encoded_uri(),
+                crate::url::rfc3986_percent_encode(alg.uri())
+            );
             let uri = AlgorithmUri::from(alg);
             assert_eq!(uri.as_known(), Some(alg));
             assert_eq!(uri.uri(), alg.uri());

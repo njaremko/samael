@@ -427,6 +427,10 @@ fn test_too_many_embedded_certificates_and_bounds_rejected() {
         err,
         Error::TooManyCertificates { actual: 9, max: 8 }
     ));
+    assert_eq!(
+        err.to_string(),
+        "contains 9 X.509 certificates, exceeding maximum 8"
+    );
 
     // Size policy in verify_self_signed is checked before decoding embedded certificates.
     let small_policy = SignaturePolicy::default().with_max_xml_bytes(xml.len() - 1);
@@ -1663,12 +1667,14 @@ fn test_sp_metadata_from_descriptor_maps_invalid_certificate_encoding() {
 </md:EntityDescriptor>"#
         );
         let descriptor: EntityDescriptor = xml.parse().expect("valid XML structure");
+        let err = SpMetadata::from_descriptor(descriptor).unwrap_err();
         assert!(
-            matches!(
-                SpMetadata::from_descriptor(descriptor),
-                Err(Error::InvalidCertificateEncoding(_))
-            ),
+            matches!(err, Error::InvalidCertificateEncoding(_)),
             "expected InvalidCertificateEncoding for {bad_cert:?}"
+        );
+        assert!(
+            err.to_string().starts_with("Invalid X.509 certificate: "),
+            "unexpected InvalidCertificateEncoding display: {err}"
         );
     }
 }
@@ -3335,4 +3341,67 @@ fn test_r13_redirect_limits_ed25519_has_signature_cert_cap_and_hash() {
         .validate_at(&sp, dest, samael_core::timing::TimingPolicy::default(), now)
         .unwrap();
     assert_eq!(hash_of(&validated), hash_of(&validated.clone()));
+}
+
+#[test]
+fn test_response_builder_xml_ws_only_and_cert_cap_const() {
+    assert_eq!(crate::MAX_METADATA_SIGNING_CERTS, 128);
+
+    let idp = test_idp_from_fixtures();
+    let now: Timestamp = "2027-01-15T12:00:00Z".parse().unwrap();
+    let nbsp_attrs = [ResponseAttribute::new("\u{00A0}", "v")
+        .with_format("\u{00A0}")
+        .with_friendly_name("\u{00A0}")];
+    let nbsp_params = AuthnResponseParams::new(
+        "\u{00A0}",
+        "\u{00A0}",
+        "https://sp.example.com/acs",
+        "\u{00A0}",
+    )
+    .session_index("\u{00A0}")
+    .attributes(&nbsp_attrs);
+    assert!(idp.build_response_template_at(&nbsp_params, now).is_ok());
+
+    let nbsp_irt = AuthnResponseParams::new(
+        "https://idp.example.com",
+        "https://sp.example.com",
+        "https://sp.example.com/acs",
+        "alice",
+    )
+    .in_response_to("\u{00A0}");
+    let irt_err = idp.build_response_template_at(&nbsp_irt, now).unwrap_err();
+    assert!(matches!(
+        irt_err,
+        Error::InvalidConfiguration(ref msg) if msg.contains("NCName")
+    ));
+
+    let blank_issuer = AuthnResponseParams::new(
+        " \t\r\n",
+        "https://sp.example.com",
+        "https://sp.example.com/acs",
+        "alice",
+    );
+    assert!(matches!(
+        idp.build_response_template_at(&blank_issuer, now),
+        Err(Error::InvalidConfiguration(_))
+    ));
+
+    for bad_attr in [
+        ResponseAttribute::new(" \t\r\n", "v"),
+        ResponseAttribute::new("a", "v").with_format(" \t"),
+        ResponseAttribute::new("a", "v").with_friendly_name("\r\n"),
+    ] {
+        let attrs = [bad_attr];
+        let params = AuthnResponseParams::new(
+            "https://idp.example.com",
+            "https://sp.example.com",
+            "https://sp.example.com/acs",
+            "alice",
+        )
+        .attributes(&attrs);
+        assert!(matches!(
+            idp.build_response_template_at(&params, now),
+            Err(Error::InvalidConfiguration(_))
+        ));
+    }
 }

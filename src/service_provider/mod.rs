@@ -22,8 +22,8 @@ use samael_core::timing::{TimingPolicy, now_millis};
 use samael_core::traits::non_empty_trimmed;
 use samael_core::url::validate_http_url;
 use samael_crypto::{
-    Certificate, EntropySource, SUPPORTED_ENCRYPTION_METHODS, SignaturePolicy, SigningCredentials,
-    SystemRng, gen_saml_request_id_with_rng,
+    Certificate, CryptoError, EntropySource, SUPPORTED_ENCRYPTION_METHODS, SignaturePolicy,
+    SigningCredentials, SystemRng, gen_saml_request_id_with_rng,
 };
 use samael_metadata::{
     Binding, ContactPerson, EncryptionMethod, Endpoint, EntityDescriptor, HTTP_POST_BINDING,
@@ -308,7 +308,11 @@ impl ServiceProvider {
     /// Creates a [`ServiceProvider`] from a validated [`SpConfig`] and `idp_metadata`.
     ///
     /// Requires a non-empty `entityID` and at least one valid DER-encoded X.509 signing
-    /// certificate across SAML 2.0 `IDPSSODescriptor`s.
+    /// certificate across SAML 2.0 `IDPSSODescriptor`s. At most
+    /// [`crate::MAX_METADATA_SIGNING_CERTS`] (128) signing-capable `<ds:X509Certificate>`
+    /// entries are examined across all SAML 2.0 `IDPSSODescriptor`s (returning
+    /// [`ConfigError::TooManyIdpSigningCertificates`] if exceeded); identical certificates within
+    /// the same descriptor are deduplicated.
     pub fn from_config(
         config: SpConfig,
         idp_metadata: EntityDescriptor,
@@ -316,8 +320,16 @@ impl ServiceProvider {
         let idp_entity_id = non_empty_trimmed(idp_metadata.entity_id.as_deref())
             .ok_or(ConfigError::MissingIdpEntityId)?
             .to_owned();
-        let idp_certs = MetadataCertCache::from_idp_metadata(&idp_metadata)
-            .map_err(ConfigError::InvalidIdpCertificate)?;
+        let idp_certs =
+            MetadataCertCache::from_idp_metadata(&idp_metadata).map_err(|err| match err {
+                CryptoError::TooManyCertificates { actual, max } => {
+                    ConfigError::TooManyIdpSigningCertificates { actual, max }
+                }
+                err @ CryptoError::InvalidCertificate { .. } => {
+                    ConfigError::InvalidIdpCertificate(err)
+                }
+                other => ConfigError::Crypto(other),
+            })?;
         if idp_certs.total_certs() == 0 {
             return Err(ConfigError::MissingIdpSigningCertificates);
         }
@@ -438,7 +450,7 @@ impl ServiceProvider {
     ///
     /// Returns `None` if the IdP's `EntityDescriptor` is expired at `now`, and skips expired
     /// `IDPSSODescriptor`s. Returns the raw, unvalidated `Location` attribute string from
-    /// metadata; callers should validate it (for example with `crate::url::validate_http_url`)
+    /// metadata; callers should validate it (for example with [`crate::url::validate_http_url`])
     /// before treating it as a safe navigation target.
     #[must_use]
     pub fn idp_slo_url_at(&self, binding: Binding, now: Timestamp) -> Option<&str> {

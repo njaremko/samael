@@ -318,7 +318,7 @@ impl ToXml for EncryptedAssertion {
             .and_then(|c| c.cipher_value.as_ref())
             .map_or(0, |v| v.value.len())
             .saturating_add(1024)
-            .clamp(512, 1024 * 1024)
+            .min(1024 * 1024)
     }
 }
 
@@ -1091,12 +1091,13 @@ mod test {
         ));
     }
 
-    mod proptests {
-        use proptest::prelude::*;
+    mod props {
+        use hegel::TestCase;
+        use hegel::generators as gs;
         use samael_core::ns::{SAML_ASSERTION_NS, XML_DSIG_NS};
 
         use super::inspect_single_assertion_root;
-        use crate::test::proptests::{prop_config, xml_like_string};
+        use crate::test::props::draw_xml_like_string;
 
         const PREFIXES: &[&str] = &["", "ds", "sig"];
         const OTHER_NS: &str = "urn:other";
@@ -1113,6 +1114,9 @@ mod test {
             XML_DSIG_NS,
             OTHER_NS,
         ];
+
+        const ROOT_BINDINGS: &[RootBinding] =
+            &[RootBinding::None, RootBinding::Dsig, RootBinding::Other];
 
         #[derive(Clone, Copy, Debug)]
         enum RootBinding {
@@ -1148,150 +1152,130 @@ mod test {
             nested_sig: bool,
         }
 
-        fn root_binding_strategy() -> impl Strategy<Value = RootBinding> {
-            prop_oneof![
-                Just(RootBinding::None),
-                Just(RootBinding::Dsig),
-                Just(RootBinding::Other),
-            ]
-        }
-
-        fn child_spec_strategy() -> impl Strategy<Value = ChildSpec> {
-            (
-                any::<bool>(),
-                prop::sample::select(PREFIXES),
-                0u8..4u8,
-                any::<bool>(),
-                any::<bool>(),
-            )
-                .prop_map(
-                    |(is_signature, prefix, bind_tag, self_closing, nested_sig)| {
-                        // XML Namespaces 1.0 forbids `xmlns:p=""` on prefixed bindings.
-                        let binding = match bind_tag {
-                            0 => ChildBinding::Inherit,
-                            1 => ChildBinding::Dsig,
-                            2 => ChildBinding::Other,
-                            _ if prefix.is_empty() => ChildBinding::Unbind,
-                            _ => ChildBinding::Other,
-                        };
-                        ChildSpec {
-                            is_signature,
-                            prefix,
-                            binding,
-                            self_closing,
-                            nested_sig,
-                        }
-                    },
-                )
-        }
-
-        proptest! {
-            #![proptest_config(prop_config(96))]
-
-            #[test]
-            fn inspect_single_assertion_root_no_panic_utf8(
-                chars in prop::collection::vec(any::<char>(), 0..=128)
-            ) {
-                let input: String = chars.into_iter().collect();
-                let _ = inspect_single_assertion_root(&input);
-            }
-
-            #[test]
-            fn inspect_single_assertion_root_no_panic_xml_like(
-                input in xml_like_string(EXTRA_XML_TOKENS),
-            ) {
-                let _ = inspect_single_assertion_root(&input);
+        fn draw_child_spec(tc: &TestCase) -> ChildSpec {
+            let is_signature = tc.draw_silent(gs::booleans());
+            let prefix = tc.draw_silent(gs::sampled_from(PREFIXES));
+            let bind_tag = tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(3));
+            let self_closing = tc.draw_silent(gs::booleans());
+            let nested_sig = tc.draw_silent(gs::booleans());
+            // XML Namespaces 1.0 forbids `xmlns:p=""` on prefixed bindings.
+            let binding = match bind_tag {
+                0 => ChildBinding::Inherit,
+                1 => ChildBinding::Dsig,
+                2 => ChildBinding::Other,
+                _ if prefix.is_empty() => ChildBinding::Unbind,
+                _ => ChildBinding::Other,
+            };
+            ChildSpec {
+                is_signature,
+                prefix,
+                binding,
+                self_closing,
+                nested_sig,
             }
         }
 
-        proptest! {
-            #![proptest_config(prop_config(128))]
+        #[hegel::test]
+        fn inspect_single_assertion_root_no_panic_utf8(tc: TestCase) {
+            let input = tc.draw(gs::text().max_size(128));
+            let _ = inspect_single_assertion_root(&input);
+        }
 
-            #[test]
-            fn inspect_single_assertion_root_structural_oracle(
-                root_prefixed in any::<bool>(),
-                root_default in root_binding_strategy(),
-                root_ds in root_binding_strategy(),
-                root_sig in root_binding_strategy(),
-                children in prop::collection::vec(child_spec_strategy(), 0..=8),
-            ) {
-                let (root_tag, effective_default) = if root_prefixed {
-                    ("saml:Assertion", root_default.uri())
+        #[hegel::test]
+        fn inspect_single_assertion_root_no_panic_xml_like(tc: TestCase) {
+            let input = draw_xml_like_string(&tc, EXTRA_XML_TOKENS);
+            let _ = inspect_single_assertion_root(&input);
+        }
+
+        #[hegel::test]
+        fn inspect_single_assertion_root_structural_oracle(tc: TestCase) {
+            let root_prefixed = tc.draw(gs::booleans());
+            let root_default = tc.draw(gs::sampled_from(ROOT_BINDINGS));
+            let root_ds = tc.draw(gs::sampled_from(ROOT_BINDINGS));
+            let root_sig = tc.draw(gs::sampled_from(ROOT_BINDINGS));
+            let child_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(12));
+            let children: Vec<ChildSpec> = (0..child_count).map(|_| draw_child_spec(&tc)).collect();
+
+            let (root_tag, effective_default) = if root_prefixed {
+                ("saml:Assertion", root_default.uri())
+            } else {
+                ("Assertion", Some(SAML_ASSERTION_NS))
+            };
+
+            let mut xml = format!("<{root_tag}");
+            if root_prefixed {
+                xml.push_str(&format!(r#" xmlns:saml="{SAML_ASSERTION_NS}""#));
+                if let Some(uri) = effective_default {
+                    xml.push_str(&format!(r#" xmlns="{uri}""#));
+                }
+            } else {
+                xml.push_str(&format!(r#" xmlns="{SAML_ASSERTION_NS}""#));
+            }
+            if let Some(uri) = root_ds.uri() {
+                xml.push_str(&format!(r#" xmlns:ds="{uri}""#));
+            }
+            if let Some(uri) = root_sig.uri() {
+                xml.push_str(&format!(r#" xmlns:sig="{uri}""#));
+            }
+            xml.push('>');
+
+            let mut expected_has_sig = false;
+            for child in &children {
+                let local = if child.is_signature {
+                    "Signature"
                 } else {
-                    ("Assertion", Some(SAML_ASSERTION_NS))
+                    "Other"
+                };
+                let qname = if child.prefix.is_empty() {
+                    local.to_owned()
+                } else {
+                    format!("{}:{local}", child.prefix)
                 };
 
-                let mut xml = format!("<{root_tag}");
-                if root_prefixed {
-                    xml.push_str(&format!(r#" xmlns:saml="{SAML_ASSERTION_NS}""#));
-                    if let Some(uri) = effective_default {
+                xml.push('<');
+                xml.push_str(&qname);
+                let (declared, resolved) = match child.binding {
+                    ChildBinding::Inherit => {
+                        let inherited = match child.prefix {
+                            "" => effective_default,
+                            "ds" => root_ds.uri(),
+                            _ => root_sig.uri(),
+                        };
+                        (None, inherited)
+                    }
+                    ChildBinding::Dsig => (Some(XML_DSIG_NS), Some(XML_DSIG_NS)),
+                    ChildBinding::Other => (Some(OTHER_NS), Some(OTHER_NS)),
+                    ChildBinding::Unbind => (Some(""), None),
+                };
+                if let Some(uri) = declared {
+                    if child.prefix.is_empty() {
                         xml.push_str(&format!(r#" xmlns="{uri}""#));
+                    } else {
+                        xml.push_str(&format!(r#" xmlns:{}="{uri}""#, child.prefix));
                     }
+                }
+                if child.is_signature && resolved == Some(XML_DSIG_NS) {
+                    expected_has_sig = true;
+                }
+
+                if child.self_closing {
+                    xml.push_str("/>");
                 } else {
-                    xml.push_str(&format!(r#" xmlns="{SAML_ASSERTION_NS}""#));
-                }
-                if let Some(uri) = root_ds.uri() {
-                    xml.push_str(&format!(r#" xmlns:ds="{uri}""#));
-                }
-                if let Some(uri) = root_sig.uri() {
-                    xml.push_str(&format!(r#" xmlns:sig="{uri}""#));
-                }
-                xml.push('>');
-
-                let mut expected_has_sig = false;
-                for child in &children {
-                    let local = if child.is_signature { "Signature" } else { "Other" };
-                    let qname = if child.prefix.is_empty() {
-                        local.to_owned()
-                    } else {
-                        format!("{}:{local}", child.prefix)
-                    };
-
-                    xml.push('<');
+                    xml.push('>');
+                    if child.nested_sig {
+                        xml.push_str(&format!(r#"<ds:Signature xmlns:ds="{XML_DSIG_NS}"/>"#));
+                    }
+                    xml.push_str("</");
                     xml.push_str(&qname);
-                    let (declared, resolved) = match child.binding {
-                        ChildBinding::Inherit => {
-                            let inherited = match child.prefix {
-                                "" => effective_default,
-                                "ds" => root_ds.uri(),
-                                _ => root_sig.uri(),
-                            };
-                            (None, inherited)
-                        }
-                        ChildBinding::Dsig => (Some(XML_DSIG_NS), Some(XML_DSIG_NS)),
-                        ChildBinding::Other => (Some(OTHER_NS), Some(OTHER_NS)),
-                        ChildBinding::Unbind => (Some(""), None),
-                    };
-                    if let Some(uri) = declared {
-                        if child.prefix.is_empty() {
-                            xml.push_str(&format!(r#" xmlns="{uri}""#));
-                        } else {
-                            xml.push_str(&format!(r#" xmlns:{}="{uri}""#, child.prefix));
-                        }
-                    }
-                    if child.is_signature && resolved == Some(XML_DSIG_NS) {
-                        expected_has_sig = true;
-                    }
-
-                    if child.self_closing {
-                        xml.push_str("/>");
-                    } else {
-                        xml.push('>');
-                        if child.nested_sig {
-                            xml.push_str(&format!(r#"<ds:Signature xmlns:ds="{XML_DSIG_NS}"/>"#));
-                        }
-                        xml.push_str("</");
-                        xml.push_str(&qname);
-                        xml.push('>');
-                    }
+                    xml.push('>');
                 }
-
-                xml.push_str(&format!("</{root_tag}>"));
-
-                let actual = inspect_single_assertion_root(&xml)
-                    .map_err(|err| TestCaseError::fail(format!("unexpected error for {xml}: {err}")))?;
-                prop_assert_eq!(actual, expected_has_sig, "xml: {}", xml);
             }
+
+            xml.push_str(&format!("</{root_tag}>"));
+
+            let actual = inspect_single_assertion_root(&xml)
+                .unwrap_or_else(|err| panic!("unexpected error for {xml}: {err}"));
+            assert_eq!(actual, expected_has_sig, "xml: {xml}");
         }
     }
 }

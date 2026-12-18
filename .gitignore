@@ -7,3 +7,6 @@
 # direnv / local dev tooling
 /.direnv
 .pre-commit-config.yaml
+
+# Hegel PBT example database
+**/.hegel/

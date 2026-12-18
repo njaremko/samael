@@ -73,6 +73,10 @@ pub use crate::ext::EncryptedAssertionExt;
 #[cfg(any(feature = "sp", feature = "idp"))]
 mod cert_cache;
 
+#[cfg(any(feature = "sp", feature = "idp"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "sp", feature = "idp"))))]
+pub use crate::cert_cache::MAX_METADATA_SIGNING_CERTS;
+
 #[cfg(feature = "sp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "sp")))]
 pub mod service_provider;

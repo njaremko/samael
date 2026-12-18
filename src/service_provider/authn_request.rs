@@ -4,11 +4,12 @@ use std::io::Write;
 
 use flate2::{Compression, write::DeflateEncoder};
 use samael_core::algorithms::SignatureAlgorithm;
-use samael_core::cert_encoding::encode_base64_compact;
+use samael_core::cert_encoding::{encode_base64_compact, encode_base64_compact_into};
 use samael_core::traits::{ToXml, XmlWriter};
 use samael_core::url::{
-    ParsedHttpUrl, QueryParamError, append_query_params, for_each_decoded_query_param,
-    is_reserved_saml_param_ignore_ascii_case, rfc3986_percent_encode_into, validate_http_url,
+    ParsedHttpUrl, QueryParamError, append_query_params_with, for_each_decoded_query_param,
+    is_reserved_saml_param_ignore_ascii_case, rfc3986_encoded_len, rfc3986_percent_encode_into,
+    validate_http_url,
 };
 use samael_crypto::{
     EntropySource, PrivateKey, SignaturePolicy, SigningCredentials, SystemRng, default_policy,
@@ -89,22 +90,27 @@ fn build_post_payload(dest: &str, xml: &str, relay_state: &str) -> PostBinding {
     }
 }
 
-fn render_post_form(action: &str, saml_request: &str, relay_state: Option<&str>) -> String {
+fn render_post_form(action: &str, xml: &str, relay_state: &str) -> String {
     const PREFIX: &str = "\n            <form method=\"post\" action=\"";
     const MID: &str = "\" id=\"SAMLRequestForm\">\n                <input type=\"hidden\" name=\"SAMLRequest\" value=\"";
     const RELAY_PREFIX: &str =
         "\" />\n                <input type=\"hidden\" name=\"RelayState\" value=\"";
     const SUFFIX: &str = "\" />\n                <input id=\"SAMLSubmitButton\" type=\"submit\" value=\"Submit\" />\n            </form>\n            <script>\n                document.getElementById('SAMLSubmitButton').style.visibility=\"hidden\";\n                document.getElementById('SAMLRequestForm').submit();\n            </script>\n        ";
 
-    let relay_len = relay_state.map_or(0, |rs| RELAY_PREFIX.len() + rs.len());
+    let encoded_len = xml.len().div_ceil(3).saturating_mul(4);
+    let relay_len = if relay_state.is_empty() {
+        0
+    } else {
+        RELAY_PREFIX.len() + relay_state.len()
+    };
     let mut out = String::with_capacity(
-        PREFIX.len() + action.len() + MID.len() + saml_request.len() + relay_len + SUFFIX.len(),
+        PREFIX.len() + action.len() + MID.len() + encoded_len + relay_len + SUFFIX.len(),
     );
     out.push_str(PREFIX);
     push_html_escaped(action, &mut out);
     out.push_str(MID);
-    out.push_str(saml_request);
-    if let Some(relay_state) = relay_state {
+    encode_base64_compact_into(xml.as_bytes(), &mut out);
+    if !relay_state.is_empty() {
         out.push_str(RELAY_PREFIX);
         push_html_escaped(relay_state, &mut out);
     }
@@ -300,9 +306,7 @@ impl AuthnRequestBindingExt for AuthnRequest {
     fn post(&self, relay_state: &str) -> Result<String, Error> {
         let (dest, _) = require_destination(self)?;
         let xml = self.to_xml_document()?;
-        let encoded = encode_base64_compact(xml.as_bytes());
-        let relay = (!relay_state.is_empty()).then_some(relay_state);
-        Ok(render_post_form(dest, &encoded, relay))
+        Ok(render_post_form(dest, &xml, relay_state))
     }
 
     fn signed_post(&self, relay_state: &str, creds: &SigningCredentials) -> Result<String, Error> {
@@ -328,9 +332,7 @@ impl AuthnRequestBindingExt for AuthnRequest {
         let (dest, _) = require_destination(self)?;
         let mut rng = rng;
         let signed = crate::ext::sign_authn_request_xml(self, creds, policy, true, &mut rng)?;
-        let encoded = encode_base64_compact(signed.as_bytes());
-        let relay = (!relay_state.is_empty()).then_some(relay_state);
-        Ok(render_post_form(dest, &encoded, relay))
+        Ok(render_post_form(dest, &signed, relay_state))
     }
 
     fn redirect(&self, relay_state: &str) -> Result<String, Error> {
@@ -354,17 +356,17 @@ impl AuthnRequestBindingExt for AuthnRequest {
         let relay_len = if relay_state.is_empty() {
             0
         } else {
-            "&RelayState=".len() + relay_state.len()
+            "&RelayState=".len() + rfc3986_encoded_len(relay_state)
         };
-        let mut params = String::with_capacity("SAMLRequest=".len() + encoded.len() + relay_len);
-        params.push_str("SAMLRequest=");
-        rfc3986_percent_encode_into(&encoded, &mut params);
-        if !relay_state.is_empty() {
-            params.push_str("&RelayState=");
-            rfc3986_percent_encode_into(relay_state, &mut params);
-        }
-
-        Ok(append_query_params(dest, &params))
+        let params_cap = "SAMLRequest=".len() + rfc3986_encoded_len(&encoded) + relay_len;
+        Ok(append_query_params_with(dest, params_cap, |out| {
+            out.push_str("SAMLRequest=");
+            rfc3986_percent_encode_into(&encoded, out);
+            if !relay_state.is_empty() {
+                out.push_str("&RelayState=");
+                rfc3986_percent_encode_into(relay_state, out);
+            }
+        }))
     }
 
     fn signed_redirect(&self, relay_state: &str, key: &PrivateKey) -> Result<String, Error> {

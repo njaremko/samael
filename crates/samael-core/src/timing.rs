@@ -153,6 +153,9 @@ impl<'de> Deserialize<'de> for SamlTimestamp {
 ///
 /// Fractional seconds longer than 9 digits (all verified to be ASCII digits) are truncated to
 /// nanoseconds.
+///
+/// The upper bound is [`Timestamp::MAX`] (`9999-12-30T22:00:00.999999999Z`); timestamps in
+/// `9999-12-30T22:00:01Z..=9999-12-31T23:59:59Z` are rejected rather than silently clamped.
 #[doc(hidden)]
 pub fn parse_saml_timestamp(raw: &str) -> Result<Timestamp, &'static str> {
     const DIGIT_POSITIONS: [usize; 14] = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
@@ -171,7 +174,7 @@ pub fn parse_saml_timestamp(raw: &str) -> Result<Timestamp, &'static str> {
         return Err("expected SAML 2.0 UTC timestamp (YYYY-MM-DDThh:mm:ss[.fff...]Z)");
     }
     if &b[0..4] == b"0000" {
-        return Err("SAML 2.0 timestamp year must be between 0001 and 9999");
+        return Err("SAML 2.0 timestamp year must be at least 0001");
     }
     if b[17] >= b'6' {
         return Err("SAML 2.0 timestamp seconds must be between 00 and 59");
@@ -186,13 +189,14 @@ pub fn parse_saml_timestamp(raw: &str) -> Result<Timestamp, &'static str> {
             buf[..29].copy_from_slice(&b[..29]);
             buf[29] = b'Z';
             let truncated = std::str::from_utf8(&buf).map_err(|_| "invalid SAML 2.0 timestamp")?;
-            return truncated
-                .parse::<Timestamp>()
-                .map_err(|_| "invalid SAML 2.0 timestamp");
+            return truncated.parse::<Timestamp>().map_err(|_| {
+                "invalid or out-of-range SAML 2.0 timestamp (maximum 9999-12-30T22:00:00.999999999Z)"
+            });
         }
     }
-    s.parse::<Timestamp>()
-        .map_err(|_| "invalid SAML 2.0 timestamp")
+    s.parse::<Timestamp>().map_err(
+        |_| "invalid or out-of-range SAML 2.0 timestamp (maximum 9999-12-30T22:00:00.999999999Z)",
+    )
 }
 
 /// Deserializes a strict SAML 2.0 UTC timestamp via [`parse_saml_timestamp`].
@@ -391,6 +395,14 @@ mod tests {
             ),
             ("0001-01-01T00:00:00Z", "0001-01-01T00:00:00Z"),
             ("9999-12-30T22:00:00Z", "9999-12-30T22:00:00Z"),
+            (
+                "9999-12-30T22:00:00.999999999Z",
+                "9999-12-30T22:00:00.999999999Z",
+            ),
+            (
+                "9999-12-30T22:00:00.9999999999Z",
+                "9999-12-30T22:00:00.999999999Z",
+            ),
             ("2024-02-29T12:00:00Z", "2024-02-29T12:00:00Z"),
         ] {
             assert_eq!(
@@ -433,6 +445,10 @@ mod tests {
             "2025-01-01T00:00:00.-1Z",
             "\u{00A0}2025-01-01T00:00:00Z",
             "2025-01-01T00:00:00Z\u{00A0}",
+            "9999-12-30T22:00:01Z",
+            "9999-12-30T22:00:01.0000000001Z",
+            "9999-12-31T23:59:59Z",
+            "9999-12-31T23:59:59.999999999Z",
         ] {
             assert!(
                 parse_saml_timestamp(invalid).is_err(),
@@ -475,5 +491,217 @@ mod tests {
             )
             .is_err()
         );
+        assert_eq!(
+            parse_saml_timestamp("9999-12-30T22:00:00.999999999Z"),
+            Ok(Timestamp::MAX)
+        );
+    }
+
+    mod props {
+        use hegel::TestCase;
+        use hegel::generators as gs;
+
+        use super::*;
+
+        /// Unix epoch second corresponding to `0001-01-01T00:00:00Z`.
+        const MIN_YEAR1_SECS: i64 = -62_135_596_800;
+        const MIN_YEAR1_NS: i128 = MIN_YEAR1_SECS as i128 * 1_000_000_000;
+
+        fn draw_timestamp_like(tc: &TestCase) -> String {
+            const TOKENS: &[&str] = &[
+                "0", "1", "2", "5", "6", "9", "-", ":", "T", "t", "Z", "z", ".", ",", "+", " ",
+                "\t", "\r", "\n", "\u{00A0}", "a", "[", "]", "UTC", "2025", "0000", "9999",
+            ];
+            let parts = tc.draw(gs::vecs(gs::sampled_from(TOKENS)).max_size(48));
+            parts.concat()
+        }
+
+        #[hegel::test]
+        fn parse_saml_timestamp_valid_round_trip_and_ws(tc: TestCase) {
+            let ns = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(MIN_YEAR1_NS)
+                    .max_value(Timestamp::MAX.as_nanosecond()),
+            );
+            let ts = Timestamp::from_nanosecond(ns).unwrap();
+            let pre = tc.draw(gs::text().alphabet(" \t\r\n").max_size(12));
+            let post = tc.draw(gs::text().alphabet(" \t\r\n").max_size(12));
+            assert_eq!(parse_saml_timestamp(&format!("{pre}{ts}{post}")), Ok(ts));
+        }
+
+        #[hegel::test]
+        fn parse_saml_timestamp_truncates_extra_fractional_digits(tc: TestCase) {
+            let secs = tc.draw(
+                gs::integers::<i64>()
+                    .min_value(MIN_YEAR1_SECS)
+                    .max_value(Timestamp::MAX.as_second()),
+            );
+            let base = Timestamp::from_second(secs).unwrap();
+            let base_str = base.to_string();
+            let prefix = base_str.strip_suffix('Z').unwrap();
+            let frac = tc.draw(gs::text().alphabet("0123456789").min_size(1).max_size(24));
+            let mut padded = [b'0'; 9];
+            let keep = frac.len().min(9);
+            padded[..keep].copy_from_slice(&frac.as_bytes()[..keep]);
+            let nanos: i128 = std::str::from_utf8(&padded).unwrap().parse().unwrap();
+            let expected = Timestamp::from_nanosecond(base.as_nanosecond() + nanos).unwrap();
+            assert_eq!(
+                parse_saml_timestamp(&format!("{prefix}.{frac}Z")),
+                Ok(expected)
+            );
+        }
+
+        #[hegel::test]
+        fn parse_saml_timestamp_never_panics(tc: TestCase) {
+            let s = if tc.draw(gs::booleans()) {
+                tc.draw(gs::text())
+            } else {
+                draw_timestamp_like(&tc)
+            };
+            let _ = parse_saml_timestamp(&s);
+        }
+
+        #[hegel::test]
+        fn parse_saml_timestamp_rejects_non_canonical_mutations(tc: TestCase) {
+            let secs = tc.draw(
+                gs::integers::<i64>()
+                    .min_value(MIN_YEAR1_SECS)
+                    .max_value(Timestamp::MAX.as_second()),
+            );
+            let base = Timestamp::from_second(secs).unwrap().to_string();
+            let mutations = [
+                base.replacen('T', "t", 1),
+                base.replacen('Z', "z", 1),
+                base.replacen('T', " ", 1),
+                format!("{},5Z", &base[..19]),
+                format!("{}+00:00", &base[..19]),
+                format!("{}-05:00", &base[..19]),
+                format!("{}:60Z", &base[..16]),
+                format!("0000{}", &base[4..]),
+                format!("{base}[UTC]"),
+                format!("\u{00A0}{base}"),
+                format!("{base}\u{00A0}"),
+                format!("\u{2003}{base}"),
+                format!("{base}\u{2003}"),
+                format!("\x0c{base}"),
+                format!("{base}\x0c"),
+            ];
+            for mutated in mutations {
+                assert!(
+                    parse_saml_timestamp(&mutated).is_err(),
+                    "expected Err for {mutated:?}"
+                );
+            }
+        }
+
+        #[hegel::test]
+        fn check_issue_instant_matches_i128_oracle(tc: TestCase) {
+            let min_ns = Timestamp::MIN.as_nanosecond();
+            let max_ns = Timestamp::MAX.as_nanosecond();
+            let issue_ns = tc.draw(gs::integers::<i128>().min_value(min_ns).max_value(max_ns));
+            let now_ns = tc.draw(gs::integers::<i128>().min_value(min_ns).max_value(max_ns));
+            let delay_ns = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(0)
+                    .max_value(SignedDuration::MAX.as_nanos()),
+            );
+            let skew_ns = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(0)
+                    .max_value(SignedDuration::MAX.as_nanos()),
+            );
+            let policy = TimingPolicy::new(
+                SignedDuration::from_nanos_i128(delay_ns),
+                SignedDuration::from_nanos_i128(skew_ns),
+            )
+            .unwrap();
+            let issue_instant = Timestamp::from_nanosecond(issue_ns).unwrap();
+            let now = Timestamp::from_nanosecond(now_ns).unwrap();
+            let expected = if issue_ns > now_ns + skew_ns {
+                IssueInstantStatus::InFuture
+            } else if now_ns > issue_ns + delay_ns + skew_ns {
+                IssueInstantStatus::Expired {
+                    deadline: Timestamp::from_nanosecond(issue_ns + delay_ns + skew_ns).unwrap(),
+                }
+            } else {
+                IssueInstantStatus::Valid
+            };
+            assert_eq!(policy.check_issue_instant(issue_instant, now), expected);
+        }
+
+        #[hegel::test]
+        fn check_issue_instant_exact_boundaries_and_monotonicity(tc: TestCase) {
+            let min_ns = Timestamp::MIN.as_nanosecond();
+            let max_ns = Timestamp::MAX.as_nanosecond();
+            let now_ns = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(min_ns + 1)
+                    .max_value(max_ns - 1),
+            );
+            let max_delay = (now_ns - min_ns - 1).min(SignedDuration::MAX.as_nanos());
+            let delay_ns = tc.draw(gs::integers::<i128>().min_value(0).max_value(max_delay));
+            let max_skew = (now_ns - min_ns - 1 - delay_ns)
+                .min(max_ns - 1 - now_ns)
+                .min(SignedDuration::MAX.as_nanos());
+            let skew_ns = tc.draw(gs::integers::<i128>().min_value(0).max_value(max_skew));
+            let policy = TimingPolicy::new(
+                SignedDuration::from_nanos_i128(delay_ns),
+                SignedDuration::from_nanos_i128(skew_ns),
+            )
+            .unwrap();
+            let now = Timestamp::from_nanosecond(now_ns).unwrap();
+            let past_edge = now_ns - delay_ns - skew_ns;
+            let future_edge = now_ns + skew_ns;
+
+            assert_eq!(
+                policy.check_issue_instant(Timestamp::from_nanosecond(past_edge - 1).unwrap(), now),
+                IssueInstantStatus::Expired {
+                    deadline: Timestamp::from_nanosecond(now_ns - 1).unwrap(),
+                }
+            );
+            assert_eq!(
+                policy.check_issue_instant(Timestamp::from_nanosecond(past_edge).unwrap(), now),
+                IssueInstantStatus::Valid
+            );
+            assert_eq!(
+                policy.check_issue_instant(now, now),
+                IssueInstantStatus::Valid
+            );
+            assert_eq!(
+                policy.check_issue_instant(Timestamp::from_nanosecond(future_edge).unwrap(), now),
+                IssueInstantStatus::Valid
+            );
+            assert_eq!(
+                policy
+                    .check_issue_instant(Timestamp::from_nanosecond(future_edge + 1).unwrap(), now),
+                IssueInstantStatus::InFuture
+            );
+
+            let extra_delay = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(0)
+                    .max_value(SignedDuration::MAX.as_nanos() - delay_ns),
+            );
+            let extra_skew = tc.draw(
+                gs::integers::<i128>()
+                    .min_value(0)
+                    .max_value(SignedDuration::MAX.as_nanos() - skew_ns),
+            );
+            let wider = TimingPolicy::new(
+                SignedDuration::from_nanos_i128(delay_ns + extra_delay),
+                SignedDuration::from_nanos_i128(skew_ns + extra_skew),
+            )
+            .unwrap();
+            let sample = Timestamp::from_nanosecond(
+                tc.draw(gs::integers::<i128>().min_value(min_ns).max_value(max_ns)),
+            )
+            .unwrap();
+            if policy.check_issue_instant(sample, now) == IssueInstantStatus::Valid {
+                assert_eq!(
+                    wider.check_issue_instant(sample, now),
+                    IssueInstantStatus::Valid
+                );
+            }
+        }
     }
 }

@@ -52,8 +52,20 @@ pub enum ConfigError {
     /// The IdP metadata does not contain any signing-capable X.509 certificates.
     #[error("IdP metadata does not contain any signing certificates")]
     MissingIdpSigningCertificates,
+    /// The IdP metadata contains more signing-capable X.509 certificates than permitted
+    /// (see [`crate::MAX_METADATA_SIGNING_CERTS`]).
+    ///
+    /// Counting stops once the limit is exceeded, so `actual` may stop at `max + 1` rather than
+    /// the full number of certificates present in the metadata.
+    #[error("IdP metadata contains {actual} signing X.509 certificates, exceeding maximum {max}")]
+    TooManyIdpSigningCertificates {
+        /// Number of signing-capable certificates examined (may stop at `max + 1`).
+        actual: usize,
+        /// Maximum number of signing-capable certificates permitted.
+        max: usize,
+    },
     /// An X.509 certificate in the IdP metadata could not be decoded or parsed.
-    #[error("invalid X.509 certificate in IdP metadata: {0}")]
+    #[error("IdP metadata certificate: {0}")]
     InvalidIdpCertificate(#[source] CryptoError),
     /// A cryptographic error occurred while validating configuration.
     #[error("cryptographic configuration error: {0}")]

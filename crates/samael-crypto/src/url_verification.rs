@@ -7,9 +7,9 @@ use base64::{Engine as _, engine::general_purpose};
 use samael_core::algorithms::SignatureAlgorithm;
 use samael_core::cert_encoding::encode_base64_compact;
 use samael_core::url::{
-    QueryParamError, UrlError, append_query_params, for_each_decoded_query_param,
+    QueryParamError, UrlError, append_query_params_with, for_each_decoded_query_param,
     is_reserved_saml_param, is_reserved_saml_param_ignore_ascii_case, percent_decode_form_strict,
-    rfc3986_percent_encode_into, split_uri_query_fragment,
+    rfc3986_encoded_len, rfc3986_percent_encode_into, split_uri_query_fragment,
 };
 
 use crate::error::{CryptoError, UrlVerifierError};
@@ -29,53 +29,12 @@ const MAX_RAW_SIG_ALG_BYTES: usize = 512;
 /// surrounding URL/query framing (scheme, authority, path, parameter names, and separators).
 const MAX_URL_OVERHEAD_BYTES: usize = MAX_RAW_SIGNATURE_BYTES + MAX_RAW_SIG_ALG_BYTES + 4096;
 
-const ALL_SIGNATURE_ALGORITHMS: [SignatureAlgorithm; 8] = [
-    SignatureAlgorithm::RsaSha256,
-    SignatureAlgorithm::RsaSha384,
-    SignatureAlgorithm::RsaSha512,
-    SignatureAlgorithm::EcdsaSha256,
-    SignatureAlgorithm::EcdsaSha384,
-    SignatureAlgorithm::EcdsaSha512,
-    SignatureAlgorithm::RsaSha224,
-    SignatureAlgorithm::RsaSha1,
-];
-
-/// Returns the canonical uppercase RFC 3986 percent-encoding of `alg.uri()`.
-const fn encoded_sig_alg(alg: SignatureAlgorithm) -> Option<&'static str> {
-    match alg {
-        SignatureAlgorithm::RsaSha256 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha256")
-        }
-        SignatureAlgorithm::RsaSha384 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha384")
-        }
-        SignatureAlgorithm::RsaSha512 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha512")
-        }
-        SignatureAlgorithm::EcdsaSha256 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha256")
-        }
-        SignatureAlgorithm::EcdsaSha384 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha384")
-        }
-        SignatureAlgorithm::EcdsaSha512 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha512")
-        }
-        SignatureAlgorithm::RsaSha224 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha224")
-        }
-        SignatureAlgorithm::RsaSha1 => {
-            Some("http%3A%2F%2Fwww.w3.org%2F2000%2F09%2Fxmldsig%23rsa-sha1")
-        }
-        _ => None,
-    }
-}
-
 /// Zero-allocation fast-path lookup for canonical uppercase RFC 3986-encoded `SigAlg` values.
 fn sig_alg_from_encoded(raw_sig_alg: &str) -> Option<SignatureAlgorithm> {
-    ALL_SIGNATURE_ALGORITHMS
-        .into_iter()
-        .find(|&alg| encoded_sig_alg(alg) == Some(raw_sig_alg))
+    SignatureAlgorithm::ALL
+        .iter()
+        .copied()
+        .find(|&alg| alg.encoded_uri() == raw_sig_alg)
 }
 
 fn check_url_len(len: usize, max_bytes: usize) -> Result<(), UrlVerifierError> {
@@ -560,7 +519,12 @@ fn verify_params_with_keys(
 
     let sig_alg = match sig_alg_from_encoded(raw_sig_alg) {
         Some(alg) if policy.allows_signature(alg) => alg,
-        _ => {
+        Some(alg) => {
+            return Err(UrlVerifierError::InvalidSignatureAlgorithm(
+                alg.uri().to_owned(),
+            ));
+        }
+        None => {
             let decoded_sig_alg = percent_decode_form_strict(raw_sig_alg)?;
             let Some(alg) = SignatureAlgorithm::from_uri(&decoded_sig_alg)
                 .filter(|&alg| policy.allows_signature(alg))
@@ -651,6 +615,12 @@ fn verify_params_with_keys(
 
 /// Verifies already-extracted HTTP-Redirect `SAMLRequest` query parts against `certs` and
 /// `policy` without re-scanning the query string or re-applying the leading-`?` guard.
+///
+/// # Preconditions
+/// All slices (`raw_payload`, `raw_relay_state`, `raw_sig_alg`, and `raw_signature`) must come
+/// from [`extract_redirect_request_url`] or [`extract_redirect_request_query`]: they must contain
+/// no `&`, `;`, `#`, ASCII control characters, whitespace, or other forbidden query characters,
+/// because those checks are performed during extraction and are not repeated here.
 #[doc(hidden)]
 pub fn verify_redirect_request_parts(
     input_len: usize,
@@ -661,6 +631,25 @@ pub fn verify_redirect_request_parts(
     certs: &[Certificate],
     policy: &SignaturePolicy,
 ) -> Result<usize, UrlVerifierError> {
+    let has_no_disallowed = |s: &str| {
+        check_no_forbidden_chars(s).is_ok() && !s.bytes().any(|b| matches!(b, b'&' | b';' | b'#'))
+    };
+    debug_assert!(
+        has_no_disallowed(raw_payload),
+        "raw_payload must come from extract_redirect_request_{{url,query}}"
+    );
+    debug_assert!(
+        raw_relay_state.is_none_or(has_no_disallowed),
+        "raw_relay_state must come from extract_redirect_request_{{url,query}}"
+    );
+    debug_assert!(
+        has_no_disallowed(raw_sig_alg),
+        "raw_sig_alg must come from extract_redirect_request_{{url,query}}"
+    );
+    debug_assert!(
+        has_no_disallowed(raw_signature),
+        "raw_signature must come from extract_redirect_request_{{url,query}}"
+    );
     check_url_len(input_len, policy.max_xml_bytes)?;
     verify_params_with_keys(
         "SAMLRequest",
@@ -765,8 +754,7 @@ fn sign_url_inner(
         .check_rsa_bits(private_key.rsa_bits())
         .map_err(map_crypto_key_err)?;
 
-    let encoded_sig_alg = encoded_sig_alg(alg)
-        .ok_or_else(|| UrlVerifierError::InvalidSignatureAlgorithm(alg.uri().to_owned()))?;
+    let encoded_sig_alg = alg.encoded_uri();
     let sep_len = usize::from(!raw_query.ends_with('&'));
     let prefix_len = "SigAlg=".len() + "&Signature=".len() + encoded_sig_alg.len();
     let base_len = unsigned_url
@@ -788,25 +776,18 @@ fn sign_url_inner(
 
     let signature = signing::sign_prehash(private_key, alg, digest.as_slice(), rng)?;
     let signature_b64 = encode_base64_compact(&signature);
-    let extra_pct = signature_b64
-        .bytes()
-        .filter(|&b| matches!(b, b'+' | b'/' | b'='))
-        .count()
-        .saturating_mul(2);
-    let mut appended = String::with_capacity(
-        prefix_len
-            .saturating_add(signature_b64.len())
-            .saturating_add(extra_pct),
-    );
-    appended.push_str("SigAlg=");
-    appended.push_str(encoded_sig_alg);
-    appended.push_str("&Signature=");
-    rfc3986_percent_encode_into(&signature_b64, &mut appended);
+    let encoded_sig_len = rfc3986_encoded_len(&signature_b64);
     check_url_len(
-        base_len.saturating_add(appended.len() - prefix_len),
+        base_len.saturating_add(encoded_sig_len),
         policy.max_xml_bytes,
     )?;
-    Ok(append_query_params(unsigned_url, &appended))
+    let params_cap = prefix_len.saturating_add(encoded_sig_len);
+    Ok(append_query_params_with(unsigned_url, params_cap, |out| {
+        out.push_str("SigAlg=");
+        out.push_str(encoded_sig_alg);
+        out.push_str("&Signature=");
+        rfc3986_percent_encode_into(&signature_b64, out);
+    }))
 }
 
 #[derive(Default)]
@@ -2033,7 +2014,8 @@ mod tests {
     mod prop_tests {
         use std::sync::OnceLock;
 
-        use proptest::prelude::*;
+        use hegel::TestCase;
+        use hegel::generators as gs;
 
         use super::*;
 
@@ -2041,17 +2023,13 @@ mod tests {
             static PAIR: OnceLock<(PrivateKey, UrlVerifier)> = OnceLock::new();
             PAIR.get_or_init(|| {
                 let (key, verifier) = ec_pair();
-                let policy = SignaturePolicy::default().with_max_xml_bytes(512);
+                // 128 tokens of up to 3 bytes (`%3D`) each for `payload` + `relay_state` = 768 bytes.
+                let policy = SignaturePolicy::default().with_max_xml_bytes(1024);
                 (key, verifier.with_policy(policy))
             })
         }
 
-        fn utf8_strategy() -> impl Strategy<Value = String> {
-            prop::collection::vec(any::<char>(), 0..=256)
-                .prop_map(|cs| cs.into_iter().collect::<String>())
-        }
-
-        fn url_like_strategy() -> impl Strategy<Value = String> {
+        fn draw_url_like(tc: &TestCase) -> String {
             const TOKENS: &[&str] = &[
                 "https://idp.example.com/sso",
                 "/sso",
@@ -2080,97 +2058,130 @@ mod tests {
                 "\n",
                 "\0",
             ];
-            prop::collection::vec(prop::sample::select(TOKENS), 0..=32)
-                .prop_map(|parts| parts.concat())
+            tc.draw(gs::vecs(gs::sampled_from(TOKENS)).max_size(32))
+                .concat()
         }
 
-        fn rfc3986_value_strategy(min_len: usize, max_len: usize) -> impl Strategy<Value = String> {
+        fn draw_rfc3986_value(tc: &TestCase, min_len: usize, max_len: usize) -> String {
             const TOKENS: &[&str] = &[
                 "a", "z", "A", "Z", "0", "9", "-", ".", "_", "~", "%20", "%2B", "%2b", "%2F", "%3D",
             ];
-            prop::collection::vec(prop::sample::select(TOKENS), min_len..=max_len)
-                .prop_map(|parts| parts.concat())
+            tc.draw(
+                gs::vecs(gs::sampled_from(TOKENS))
+                    .min_size(min_len)
+                    .max_size(max_len),
+            )
+            .concat()
         }
 
-        fn extra_param_name_strategy() -> impl Strategy<Value = String> {
-            const CHARS: &[&str] = &[
-                "a", "e", "l", "m", "n", "o", "p", "q", "r", "s", "t", "x", "y", "0", "1", "-",
-                "_", ".",
-            ];
-            prop::collection::vec(prop::sample::select(CHARS), 1..=16)
-                .prop_map(|parts| parts.concat())
-                .prop_filter("avoid reserved SAML parameter names", |name| {
-                    !is_reserved_saml_param_ignore_ascii_case(name)
-                })
-        }
-
-        proptest! {
-            #![proptest_config(ProptestConfig {
-                failure_persistence: None,
-                cases: 256,
-                ..ProptestConfig::default()
-            })]
-
-            #[test]
-            fn verify_never_panics(input in prop_oneof![utf8_strategy(), url_like_strategy()]) {
-                let (_, verifier) = shared_ec_pair();
-                let _ = verifier.verify_request_url(&input);
-                let _ = verifier.verify_response_url(&input);
-                let _ = verifier.verify_request_query(&input);
-                let _ = verifier.verify_response_query(&input);
+        fn draw_extra_param_name(tc: &TestCase) -> String {
+            let mut name = tc.draw(
+                gs::text()
+                    .alphabet("aelmnopqrstxy01-_.")
+                    .min_size(1)
+                    .max_size(16),
+            );
+            if is_reserved_saml_param_ignore_ascii_case(&name) {
+                name.push('x');
             }
+            name
         }
 
-        proptest! {
-            #![proptest_config(ProptestConfig {
-                failure_persistence: None,
-                cases: 32,
-                ..ProptestConfig::default()
-            })]
+        #[hegel::test]
+        fn verify_never_panics(tc: TestCase) {
+            let input = if tc.draw(gs::booleans()) {
+                tc.draw(gs::text().max_size(256))
+            } else {
+                draw_url_like(&tc)
+            };
+            let (_, verifier) = shared_ec_pair();
+            let _ = verifier.verify_request_url(&input);
+            let _ = verifier.verify_response_url(&input);
+            let _ = verifier.verify_request_query(&input);
+            let _ = verifier.verify_response_query(&input);
+        }
 
-            #[test]
-            fn sign_and_verify_request_round_trip(
-                payload in rfc3986_value_strategy(1, 64),
-                relay_state in prop::option::of(rfc3986_value_strategy(0, 64)),
-                extra in prop::option::of((extra_param_name_strategy(), rfc3986_value_strategy(0, 32))),
-                extra_first in any::<bool>(),
-            ) {
-                let (key, verifier) = shared_ec_pair();
-                let mut parts = Vec::with_capacity(3);
-                if extra_first && let Some((ref k, ref v)) = extra {
-                    parts.push(format!("{k}={v}"));
-                }
-                parts.push(format!("SAMLRequest={payload}"));
-                if let Some(ref rs) = relay_state {
-                    parts.push(format!("RelayState={rs}"));
-                }
-                if !extra_first && let Some((ref k, ref v)) = extra {
-                    parts.push(format!("{k}={v}"));
-                }
-                let unsigned = format!("https://idp.example.com/sso?{}", parts.join("&"));
-                let signed = sign_url_with(
-                    &unsigned,
-                    key,
-                    SignatureAlgorithm::EcdsaSha256,
-                    &verifier.policy,
-                )
-                .expect("valid redirect URL must sign");
-                prop_assert!(signed.len() <= verifier.policy.max_xml_bytes + MAX_URL_OVERHEAD_BYTES);
-                let verified = verifier
-                    .verify_request_url(&signed)
-                    .expect("signed redirect URL must verify");
-                prop_assert_eq!(verified.raw_payload(), payload.as_str());
-                prop_assert_eq!(verified.raw_relay_state(), relay_state.as_deref());
-                prop_assert_eq!(verified.signature_algorithm(), SignatureAlgorithm::EcdsaSha256);
+        #[hegel::test(test_cases = 32)]
+        fn sign_and_verify_request_round_trip(tc: TestCase) {
+            let payload = draw_rfc3986_value(&tc, 1, 128);
+            let relay_state = tc
+                .draw(gs::booleans())
+                .then(|| draw_rfc3986_value(&tc, 0, 128));
+            let extra = tc
+                .draw(gs::booleans())
+                .then(|| (draw_extra_param_name(&tc), draw_rfc3986_value(&tc, 0, 32)));
+            let extra_first = tc.draw(gs::booleans());
+
+            let (key, verifier) = shared_ec_pair();
+            let mut parts = Vec::with_capacity(3);
+            if extra_first && let Some((ref k, ref v)) = extra {
+                parts.push(format!("{k}={v}"));
             }
+            parts.push(format!("SAMLRequest={payload}"));
+            if let Some(ref rs) = relay_state {
+                parts.push(format!("RelayState={rs}"));
+            }
+            if !extra_first && let Some((ref k, ref v)) = extra {
+                parts.push(format!("{k}={v}"));
+            }
+            let unsigned = format!("https://idp.example.com/sso?{}", parts.join("&"));
+            let signed = sign_url_with(
+                &unsigned,
+                key,
+                SignatureAlgorithm::EcdsaSha256,
+                &verifier.policy,
+            )
+            .expect("valid redirect URL must sign");
+            assert!(signed.len() <= verifier.policy.max_xml_bytes + MAX_URL_OVERHEAD_BYTES);
+            let verified = verifier
+                .verify_request_url(&signed)
+                .expect("signed redirect URL must verify");
+            assert_eq!(verified.raw_payload(), payload.as_str());
+            assert_eq!(verified.raw_relay_state(), relay_state.as_deref());
+            assert_eq!(
+                verified.signature_algorithm(),
+                SignatureAlgorithm::EcdsaSha256
+            );
+        }
+
+        #[hegel::test]
+        fn sig_alg_from_encoded_matches_exhaustive_search(tc: TestCase) {
+            let candidate = if tc.draw(gs::booleans()) {
+                tc.draw(gs::text().max_size(128))
+            } else {
+                let alg = tc.draw(gs::sampled_from(SignatureAlgorithm::ALL));
+                let mut s = alg.encoded_uri().to_owned();
+                match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(3)) {
+                    0 => {}
+                    1 => s.make_ascii_lowercase(),
+                    2 => {
+                        let idx =
+                            tc.draw(gs::integers::<usize>().min_value(0).max_value(s.len() - 1));
+                        let replacement =
+                            tc.draw(gs::sampled_from(&["a", "Z", "%", "%2f", " "][..]));
+                        s.replace_range(idx..=idx, replacement);
+                    }
+                    _ => {
+                        let suffix = tc.draw(gs::text().max_size(8));
+                        s.push_str(&suffix);
+                    }
+                }
+                s
+            };
+
+            let expected = SignatureAlgorithm::ALL
+                .iter()
+                .copied()
+                .find(|&alg| rfc3986_percent_encode(alg.uri()) == candidate);
+            assert_eq!(sig_alg_from_encoded(&candidate), expected);
         }
     }
 
     #[test]
     fn encoded_sig_alg_matches_rfc3986_and_fast_path_preserves_fallback() {
-        for alg in ALL_SIGNATURE_ALGORITHMS {
+        for &alg in SignatureAlgorithm::ALL {
             let expected = rfc3986_percent_encode(alg.uri());
-            let encoded = encoded_sig_alg(alg).expect("every SignatureAlgorithm has an encoding");
+            let encoded = alg.encoded_uri();
             assert_eq!(encoded, expected, "{alg:?}");
             assert_eq!(sig_alg_from_encoded(encoded), Some(alg), "{alg:?}");
             assert_eq!(sig_alg_from_encoded(&encoded.to_ascii_lowercase()), None);
@@ -2178,7 +2189,7 @@ mod tests {
 
         // Disallowed canonical SigAlg still returns InvalidSignatureAlgorithm with the decoded URI.
         let (_, verifier) = rsa_pair();
-        let disallowed_enc = encoded_sig_alg(SignatureAlgorithm::RsaSha224).unwrap();
+        let disallowed_enc = SignatureAlgorithm::RsaSha224.encoded_uri();
         assert!(matches!(
             verifier.verify_request_query(&format!(
                 "SAMLRequest=abc&SigAlg={disallowed_enc}&Signature=AAAA"
@@ -2189,8 +2200,8 @@ mod tests {
 
         // Lowercase percent-encoding still falls back to decoding and is accepted when allowed.
         let (rsa_key, rsa_verifier) = rsa_pair();
-        let lower_alg = encoded_sig_alg(SignatureAlgorithm::RsaSha256)
-            .unwrap()
+        let lower_alg = SignatureAlgorithm::RsaSha256
+            .encoded_uri()
             .to_ascii_lowercase();
         let to_sign = format!("SAMLRequest=abc&SigAlg={lower_alg}");
         let sig = rfc3986_percent_encode(&encode_base64_compact(

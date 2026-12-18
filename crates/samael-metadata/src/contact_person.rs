@@ -3,7 +3,7 @@ use std::io::Write;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::impl_xml_struct_deserialize;
 use samael_core::ns::REMD_NAMESPACE;
-use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, write_text_elements};
+use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, trim_xml_ws, write_text_elements};
 
 const NAME: &str = "md:ContactPerson";
 
@@ -56,14 +56,17 @@ impl ToXml for ContactPerson {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let writer = writer.inner_mut();
         let mut root = BytesStart::new(NAME);
-        let remd = self.remd_contact_type.as_deref().filter(|s| !s.is_empty());
+        let remd = self
+            .remd_contact_type
+            .as_deref()
+            .filter(|s| !trim_xml_ws(s).is_empty());
         match (self.contact_type.as_deref(), remd) {
             (_, Some(remd)) => {
                 root.push_attribute(("xmlns:remd", REMD_NAMESPACE));
                 root.push_attribute(("contactType", "other"));
                 root.push_attribute(("remd:contactType", remd));
             }
-            (Some(ct), None) if !ct.is_empty() && !is_standard_contact_type(ct) => {
+            (Some(ct), None) if !trim_xml_ws(ct).is_empty() && !is_standard_contact_type(ct) => {
                 root.push_attribute(("xmlns:remd", REMD_NAMESPACE));
                 root.push_attribute(("contactType", "other"));
                 root.push_attribute(("remd:contactType", ct));
@@ -335,5 +338,39 @@ mod tests {
         assert!(xml.contains(r#" contactType="other""#));
         assert!(!xml.contains(r#" contactType="technical""#));
         assert!(xml.contains(&format!(r#"remd:contactType="{SECURITY_URI}""#)));
+    }
+
+    #[test]
+    fn whitespace_only_contact_types_behave_like_empty() {
+        for ws in ["   ", " \t\r\n "] {
+            let contact = ContactPerson {
+                contact_type: Some("technical".to_owned()),
+                remd_contact_type: Some(ws.to_owned()),
+                ..ContactPerson::default()
+            };
+            let xml = contact.to_xml().expect("serialize ContactPerson");
+            assert!(xml.contains(r#"contactType="technical""#), "xml: {xml}");
+            assert!(!xml.contains("remd"), "xml: {xml}");
+
+            let lone_remd = ContactPerson {
+                contact_type: None,
+                remd_contact_type: Some(ws.to_owned()),
+                ..ContactPerson::default()
+            };
+            let lone_xml = lone_remd.to_xml().expect("serialize lone whitespace remd");
+            assert!(!lone_xml.contains("contactType"), "xml: {lone_xml}");
+            assert!(!lone_xml.contains("remd"), "xml: {lone_xml}");
+        }
+
+        let ws_ct = ContactPerson {
+            contact_type: Some("   ".to_owned()),
+            ..ContactPerson::default()
+        };
+        let ws_ct_xml = ws_ct.to_xml().expect("serialize whitespace contactType");
+        assert!(
+            ws_ct_xml.contains(r#"contactType="   ""#),
+            "xml: {ws_ct_xml}"
+        );
+        assert!(!ws_ct_xml.contains("remd"), "xml: {ws_ct_xml}");
     }
 }

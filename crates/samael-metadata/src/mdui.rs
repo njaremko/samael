@@ -75,3 +75,54 @@ pub struct RoleExtensions {
     #[serde(rename = "UIInfo")]
     pub ui_info: Option<UiInfo>,
 }
+
+#[cfg(test)]
+mod tests {
+    use samael_core::ns::{MDUI_NAMESPACE, XML_XSI_NS};
+    use samael_core::traits::{ParseError, deserialize_xml};
+
+    use super::{Keywords, Logo};
+
+    #[test]
+    fn keywords_and_logo_reject_child_elements_and_enforce_xsi_nil() {
+        let nil_kw: Keywords = deserialize_xml(&format!(
+            r#"<mdui:Keywords xmlns:mdui="{MDUI_NAMESPACE}" xmlns:xsi="{XML_XSI_NS}" xsi:nil="true"/>"#
+        ))
+        .expect("empty xsi:nil Keywords should deserialize");
+        assert_eq!(nil_kw.value, "");
+
+        for bad in [
+            format!(r#"<mdui:Keywords xmlns:mdui="{MDUI_NAMESPACE}"><child/></mdui:Keywords>"#),
+            format!(
+                r#"<mdui:Keywords xmlns:mdui="{MDUI_NAMESPACE}" xmlns:xsi="{XML_XSI_NS}" xsi:nil="true"> </mdui:Keywords>"#
+            ),
+        ] {
+            let res = deserialize_xml::<Keywords>(&bad);
+            assert!(
+                matches!(res, Err(ParseError::InvalidValue(_))),
+                "expected InvalidValue for {bad}, got {res:?}"
+            );
+        }
+
+        let nil_logo: Logo = deserialize_xml(&format!(
+            r#"<mdui:Logo xmlns:mdui="{MDUI_NAMESPACE}" xmlns:xsi="{XML_XSI_NS}" height="16" width="16" xsi:nil="true"/>"#
+        ))
+        .expect("empty xsi:nil Logo should deserialize");
+        assert_eq!(nil_logo.value, "");
+
+        for bad in [
+            format!(
+                r#"<mdui:Logo xmlns:mdui="{MDUI_NAMESPACE}" height="16" width="16"><child/></mdui:Logo>"#
+            ),
+            format!(
+                r#"<mdui:Logo xmlns:mdui="{MDUI_NAMESPACE}" xmlns:xsi="{XML_XSI_NS}" height="16" width="16" xsi:nil="true"> </mdui:Logo>"#
+            ),
+        ] {
+            let res = deserialize_xml::<Logo>(&bad);
+            assert!(
+                matches!(res, Err(ParseError::InvalidValue(_))),
+                "expected InvalidValue for {bad}, got {res:?}"
+            );
+        }
+    }
+}
