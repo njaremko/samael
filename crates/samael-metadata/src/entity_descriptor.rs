@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::ns::{SAML_ASSERTION_NS, SAML_METADATA_NS, XML_DSIG_NS};
 use samael_core::signature::Signature;
+use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
     IgnoredElement, ToXml, XmlWriteError, XmlWriter, enter_depth, push_opt_attr,
     push_opt_timestamp_attr, set_unique_field, supports_saml2_protocol, write_all, write_opt,
@@ -26,6 +27,9 @@ use crate::{
 /// maliciously nested metadata aggregates.
 pub const MAX_ENTITIES_DESCRIPTOR_DEPTH: usize = 64;
 
+/// Maximum number of role descriptors of each kind permitted per `<EntityDescriptor>`.
+pub const MAX_ROLE_DESCRIPTORS_PER_ENTITY: usize = 64;
+
 thread_local! {
     static ENTITIES_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
@@ -40,14 +44,13 @@ fn min_valid_until(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timesta
 
 /// Root SAML 2.0 metadata element: either `<md:EntitiesDescriptor>` or `<md:EntityDescriptor>`.
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
-#[allow(clippy::large_enum_variant)]
 pub enum EntityDescriptorType {
     /// Aggregate `<md:EntitiesDescriptor>` containing one or more nested descriptors.
     #[serde(rename = "EntitiesDescriptor")]
     EntitiesDescriptor(Box<EntitiesDescriptor>),
     /// Single `<md:EntityDescriptor>` describing one SAML entity.
     #[serde(rename = "EntityDescriptor")]
-    EntityDescriptor(EntityDescriptor),
+    EntityDescriptor(Box<EntityDescriptor>),
 }
 
 impl EntityDescriptorType {
@@ -267,7 +270,7 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
                         Field::Id => set_unique_field(&mut id, &mut map, "@ID")?,
                         Field::Name => set_unique_field(&mut name, &mut map, "@Name")?,
                         Field::ValidUntil => {
-                            set_unique_field(&mut valid_until, &mut map, "@validUntil")?;
+                            set_unique_saml_timestamp(&mut valid_until, &mut map, "@validUntil")?;
                         }
                         Field::CacheDuration => {
                             set_unique_field(&mut cache_duration, &mut map, "@cacheDuration")?;
@@ -284,8 +287,9 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
                             )));
                         }
                         Field::EntityDescriptor => {
-                            descriptors
-                                .push(EntityDescriptorType::EntityDescriptor(map.next_value()?));
+                            descriptors.push(EntityDescriptorType::EntityDescriptor(Box::new(
+                                map.next_value()?,
+                            )));
                         }
                         Field::Ignore => {
                             let _ = map.next_value::<de::IgnoredAny>()?;
@@ -402,18 +406,18 @@ impl_xml_struct_deserialize! {
             "@entityID" => entity_id,
             "@ID" => id,
             "Signature" => signature,
-            "@validUntil" => valid_until,
+            "@validUntil" => valid_until [timestamp],
             "@cacheDuration" => cache_duration,
             "AffiliationDescriptor" => affiliation_descriptor,
             "Organization" => organization,
         }
         vec {
-            "RoleDescriptor" => role_descriptors,
-            "IDPSSODescriptor" => idp_sso_descriptors,
-            "SPSSODescriptor" => sp_sso_descriptors,
-            "AuthnAuthorityDescriptor" => authn_authority_descriptors,
-            "AttributeAuthorityDescriptor" => attribute_authority_descriptors,
-            "PDPDescriptor" => pdp_descriptors,
+            "RoleDescriptor" => role_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
+            "IDPSSODescriptor" => idp_sso_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
+            "SPSSODescriptor" => sp_sso_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
+            "AuthnAuthorityDescriptor" => authn_authority_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
+            "AttributeAuthorityDescriptor" => attribute_authority_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
+            "PDPDescriptor" => pdp_descriptors [max = MAX_ROLE_DESCRIPTORS_PER_ENTITY],
             "ContactPerson" => contact_people,
         }
     }
@@ -455,7 +459,7 @@ impl EntityDescriptor {
     /// **Note:** Unlike [`Self::sso_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
     #[must_use]
-    pub fn sso_binding_location(&self, binding: &str) -> Option<&str> {
+    pub fn sso_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
         self.idp_binding_location(None, |d| d.sso_binding_location(binding))
     }
 
@@ -466,11 +470,11 @@ impl EntityDescriptor {
     /// **Note:** Unlike [`Self::slo_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
     #[must_use]
-    pub fn slo_binding_location(&self, binding: &str) -> Option<&str> {
+    pub fn slo_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
         self.idp_binding_location(None, |d| d.slo_binding_location(binding))
     }
 
-    /// Like [`Self::sso_binding_location`], returning `None` when this entity's
+    /// Like [`Self::sso_binding_location_ignoring_expiry`], returning `None` when this entity's
     /// `validUntil` is at or before `now` and skipping `IDPSSODescriptor`s whose
     /// `validUntil` is at or before `now`.
     #[must_use]
@@ -478,7 +482,7 @@ impl EntityDescriptor {
         self.idp_binding_location(Some(now), |d| d.sso_binding_location(binding))
     }
 
-    /// Like [`Self::slo_binding_location`], returning `None` when this entity's
+    /// Like [`Self::slo_binding_location_ignoring_expiry`], returning `None` when this entity's
     /// `validUntil` is at or before `now` and skipping `IDPSSODescriptor`s whose
     /// `validUntil` is at or before `now`.
     #[must_use]
@@ -620,7 +624,7 @@ impl<'a> Iterator for EntityDescriptorValidUntilIterator<'a> {
                 Some(EntityDescriptorType::EntityDescriptor(entity_descriptor)) => {
                     let effective =
                         min_valid_until(self.current_valid_until, entity_descriptor.valid_until);
-                    return Some((entity_descriptor, effective));
+                    return Some((entity_descriptor.as_ref(), effective));
                 }
                 None => {
                     let (parent, parent_valid_until) = self.stack.pop()?;
@@ -646,6 +650,7 @@ mod test {
 
     use super::{
         EntitiesDescriptor, EntityDescriptor, EntityDescriptorType, MAX_ENTITIES_DESCRIPTOR_DEPTH,
+        MAX_ROLE_DESCRIPTORS_PER_ENTITY,
     };
 
     fn ts(s: &str) -> Timestamp {
@@ -952,14 +957,17 @@ mod test {
 
         let ed: EntityDescriptor = xml.parse().unwrap();
         assert_eq!(
-            ed.sso_binding_location(HTTP_REDIRECT_BINDING),
+            ed.sso_binding_location_ignoring_expiry(HTTP_REDIRECT_BINDING),
             Some("https://idp.example.org/sso/redirect")
         );
         assert_eq!(
-            ed.slo_binding_location(HTTP_REDIRECT_BINDING),
+            ed.slo_binding_location_ignoring_expiry(HTTP_REDIRECT_BINDING),
             Some("https://idp.example.org/slo/redirect")
         );
-        assert_eq!(ed.slo_binding_location(HTTP_POST_BINDING), None);
+        assert_eq!(
+            ed.slo_binding_location_ignoring_expiry(HTTP_POST_BINDING),
+            None
+        );
     }
 
     #[test]
@@ -1024,7 +1032,7 @@ mod test {
 
         // Unbounded helpers ignore `validUntil`.
         assert_eq!(
-            ed.sso_binding_location(HTTP_POST_BINDING),
+            ed.sso_binding_location_ignoring_expiry(HTTP_POST_BINDING),
             Some("https://idp.example.org/old/sso")
         );
 
@@ -1318,11 +1326,11 @@ mod test {
         );
         let ed: EntityDescriptor = xml.parse().unwrap();
         assert_eq!(
-            ed.sso_binding_location(HTTP_POST_BINDING),
+            ed.sso_binding_location_ignoring_expiry(HTTP_POST_BINDING),
             Some("https://idp.example.org/saml2/sso")
         );
         assert_eq!(
-            ed.slo_binding_location(HTTP_REDIRECT_BINDING),
+            ed.slo_binding_location_ignoring_expiry(HTTP_REDIRECT_BINDING),
             Some("https://idp.example.org/saml2/slo")
         );
 
@@ -1335,8 +1343,14 @@ mod test {
             </md:EntityDescriptor>"#
         );
         let ed_saml1: EntityDescriptor = saml1_only.parse().unwrap();
-        assert_eq!(ed_saml1.sso_binding_location(HTTP_POST_BINDING), None);
-        assert_eq!(ed_saml1.slo_binding_location(HTTP_REDIRECT_BINDING), None);
+        assert_eq!(
+            ed_saml1.sso_binding_location_ignoring_expiry(HTTP_POST_BINDING),
+            None
+        );
+        assert_eq!(
+            ed_saml1.slo_binding_location_ignoring_expiry(HTTP_REDIRECT_BINDING),
+            None
+        );
 
         let omitted_proto = format!(
             r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://idp.example.org">
@@ -1347,7 +1361,7 @@ mod test {
         );
         let ed_omitted: EntityDescriptor = omitted_proto.parse().unwrap();
         assert_eq!(
-            ed_omitted.sso_binding_location(HTTP_POST_BINDING),
+            ed_omitted.sso_binding_location_ignoring_expiry(HTTP_POST_BINDING),
             Some("https://idp.example.org/default/sso")
         );
     }
@@ -1599,7 +1613,7 @@ mod test {
         let mut entities = EntitiesDescriptor::default();
         entities
             .descriptors
-            .push(EntityDescriptorType::EntityDescriptor(ed));
+            .push(EntityDescriptorType::EntityDescriptor(Box::new(ed)));
         let entities_xml = entities.to_xml().expect("serialize EntitiesDescriptor");
         let entities_open_tag = &entities_xml[..entities_xml.find('>').unwrap()];
         assert!(
@@ -1921,10 +1935,12 @@ mod test {
                 let mut current = EntitiesDescriptor::default();
                 current
                     .descriptors
-                    .push(EntityDescriptorType::EntityDescriptor(EntityDescriptor {
-                        entity_id: Some("https://deep.example.org".to_owned()),
-                        ..EntityDescriptor::default()
-                    }));
+                    .push(EntityDescriptorType::EntityDescriptor(Box::new(
+                        EntityDescriptor {
+                            entity_id: Some("https://deep.example.org".to_owned()),
+                            ..EntityDescriptor::default()
+                        },
+                    )));
                 for _ in 1..DEPTH {
                     let mut next = EntitiesDescriptor::default();
                     next.descriptors
@@ -1952,9 +1968,9 @@ mod test {
 
         let mut two = EntitiesDescriptor::default();
         two.descriptors
-            .push(EntityDescriptorType::EntityDescriptor(ed.clone()));
+            .push(EntityDescriptorType::EntityDescriptor(Box::new(ed.clone())));
         two.descriptors
-            .push(EntityDescriptorType::EntityDescriptor(ed));
+            .push(EntityDescriptorType::EntityDescriptor(Box::new(ed)));
         assert_eq!(two.xml_size_hint(), 4096);
 
         let mut flat_iter = two.iter_with_valid_until();
@@ -1969,7 +1985,7 @@ mod test {
         assert_eq!(wrapped_iter.next(), None);
         assert_eq!(wrapped_iter.stack.capacity(), 0);
 
-        let single = EntityDescriptorType::EntityDescriptor(EntityDescriptor::default());
+        let single = EntityDescriptorType::EntityDescriptor(Box::default());
         assert_eq!(single.xml_size_hint(), 4096);
         let mut single_iter = single.iter();
         assert!(single_iter.next().is_some());
@@ -2079,5 +2095,45 @@ mod test {
                 "expected InvalidValue parsing {xml} as EntityDescriptorType, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_role_descriptor_limit_and_strict_valid_until() {
+        let mut at_limit = String::from("<md:EntityDescriptor>");
+        for _ in 0..MAX_ROLE_DESCRIPTORS_PER_ENTITY {
+            at_limit.push_str("<md:IDPSSODescriptor/>");
+        }
+        at_limit.push_str("</md:EntityDescriptor>");
+        let parsed: EntityDescriptor = at_limit.parse().unwrap();
+        assert_eq!(
+            parsed.idp_sso_descriptors.len(),
+            MAX_ROLE_DESCRIPTORS_PER_ENTITY
+        );
+
+        let over_limit = at_limit.replacen(
+            "</md:EntityDescriptor>",
+            "<md:IDPSSODescriptor/></md:EntityDescriptor>",
+            1,
+        );
+        assert!(matches!(
+            over_limit.parse::<EntityDescriptor>(),
+            Err(ParseError::Xml(ref msg)) if msg.contains("IDPSSODescriptor")
+        ));
+
+        for bad in [
+            r#"<md:EntityDescriptor validUntil="2026-01-01T00:00:00+00:00"/>"#,
+            r#"<md:EntityDescriptor><md:IDPSSODescriptor validUntil="2026-01-01T23:59:60Z"/></md:EntityDescriptor>"#,
+            r#"<md:EntityDescriptor><md:AffiliationDescriptor validUntil="0000-01-01T00:00:00Z"/></md:EntityDescriptor>"#,
+        ] {
+            assert!(
+                matches!(bad.parse::<EntityDescriptor>(), Err(ParseError::Xml(_))),
+                "expected strict validUntil error for {bad}"
+            );
+        }
+        assert!(matches!(
+            r#"<md:EntitiesDescriptor validUntil="2026-01-01T00:00:00-05:00"/>"#
+                .parse::<EntitiesDescriptor>(),
+            Err(ParseError::Xml(_))
+        ));
     }
 }

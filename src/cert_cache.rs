@@ -8,6 +8,10 @@ use samael_core::traits::supports_saml2_protocol;
 use samael_crypto::{Certificate, CryptoError};
 use samael_metadata::{EntityDescriptor, KeyDescriptor};
 
+/// Maximum number of signing-capable `<ds:X509Certificate>` entries examined across all
+/// SAML 2.0 role descriptors in a single metadata `EntityDescriptor`.
+pub(crate) const MAX_METADATA_SIGNING_CERTS: usize = 128;
+
 /// Invokes `on_active` for every descriptor item whose `valid_until` is either `None` or
 /// strictly greater than `now`.
 ///
@@ -151,6 +155,7 @@ impl MetadataCertCache {
     ) -> Result<Self, CryptoError> {
         let mut descriptors = Vec::new();
         let mut all_certs = Vec::new();
+        let mut seen_certs = 0usize;
 
         for (protocol_enum, valid_until, key_descriptors) in iter {
             if !supports_saml2_protocol(protocol_enum) {
@@ -170,13 +175,22 @@ impl MetadataCertCache {
                     .iter()
                     .flat_map(|x509_data| x509_data.certificates.iter())
                 {
+                    seen_certs += 1;
+                    if seen_certs > MAX_METADATA_SIGNING_CERTS {
+                        return Err(CryptoError::TooManyCertificates {
+                            actual: seen_certs,
+                            max: MAX_METADATA_SIGNING_CERTS,
+                        });
+                    }
                     let cert = Certificate::from_base64(cert_b64)?;
                     if cert.is_ca() {
                         has_ca = true;
                     } else {
                         has_leaf = true;
                     }
-                    all_certs.push(cert);
+                    if !all_certs[start..].contains(&cert) {
+                        all_certs.push(cert);
+                    }
                 }
                 if has_leaf && has_ca {
                     let mut write = kd_start;

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use base64::{Engine as _, engine::general_purpose};
 use samael::crypto::{
-    Certificate, ContentEncryptionAlgorithm, CryptoError, DEFAULT_MAX_XML_BYTES,
+    Certificate, ContentEncryptionAlgorithm, CryptoError, DEFAULT_MAX_XML_BYTES, UrlVerifierError,
     decode_base64_xml_bounded, rfc3986_percent_encode,
 };
 use samael::idp::{
@@ -290,6 +290,7 @@ enum RequestOriginTag {
     EquivTrailingFragment,
     EquivBenignExtraParam,
     InvalidatingRedirect,
+    InvalidatingRedirectBody,
     InvalidatingQueryHash,
     InvalidatingAuthn,
     InvalidatingWrongRoot,
@@ -304,6 +305,18 @@ struct DeliveredRequest {
     origin: RequestOriginTag,
     use_self_signed_path: bool,
     expected_raw_relay_state: Option<String>,
+}
+
+impl DeliveredRequest {
+    fn new(idp_idx: usize, payload: RequestPayload, origin: RequestOriginTag) -> Self {
+        Self {
+            idp_idx,
+            payload,
+            origin,
+            use_self_signed_path: false,
+            expected_raw_relay_state: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1076,7 +1089,7 @@ impl SimWorld {
         let (payload, captured_redirect, captured_post_xml) = if use_redirect {
             let url_res = if signed {
                 let alg = sp_key.creds.default_signature_algorithm();
-                req.signed_redirect_with_rng(
+                req.signed_redirect_with_alg_policy_and_rng(
                     &relay,
                     &sp_key.private_key,
                     alg,
@@ -1308,16 +1321,10 @@ impl SimWorld {
         let drop_it =
             self.profile == FaultProfile::NetworkAndReplay && self.workload_rng.chance_bps(500);
         if !drop_it {
-            self.schedule(
-                delay,
-                EventKind::DeliverRequest(Box::new(DeliveredRequest {
-                    idp_idx,
-                    payload,
-                    origin,
-                    use_self_signed_path,
-                    expected_raw_relay_state,
-                })),
-            );
+            let mut delivery = DeliveredRequest::new(idp_idx, payload, origin);
+            delivery.use_self_signed_path = use_self_signed_path;
+            delivery.expected_raw_relay_state = expected_raw_relay_state;
+            self.schedule(delay, EventKind::DeliverRequest(Box::new(delivery)));
         }
     }
 
@@ -1559,16 +1566,11 @@ impl SimWorld {
                     not_on_or_after: now.checked_add(params.validity).expect("noa"),
                 }
             } else {
-                let opts = ResponseBuildOpts {
-                    mode,
-                    outer_creds: &signer_entry.creds,
-                    inner_creds: &signer_entry.creds,
-                    use_sha1_sig,
-                    use_sha1_digest,
-                    enc: enc_opts,
-                    add_extra_xml_comments: add_comments,
-                    inject_inner_xml_after_issuer: None,
-                };
+                let mut opts = ResponseBuildOpts::new(mode, &signer_entry.creds);
+                opts.use_sha1_sig = use_sha1_sig;
+                opts.use_sha1_digest = use_sha1_digest;
+                opts.enc = enc_opts;
+                opts.add_extra_xml_comments = add_comments;
                 let res = {
                     let idp = &mut self.idps[idp_idx];
                     build_response_at_with_rng(
@@ -2117,10 +2119,11 @@ impl SimWorld {
         let sp_idx = cap.sp_idx;
         let idp_idx = cap.idp_idx;
 
-        if let Some(ref url) = cap.signed_redirect_url
-            && self.attacker_rng.chance_bps(5_500)
-        {
-            let kind = *self.attacker_rng.choose(RedirectAttackKind::ALL);
+        if let Some(ref url) = cap.signed_redirect_url {
+            let kind_idx = self
+                .attacker_rng
+                .choose_weighted(RedirectAttackKind::WEIGHTS);
+            let kind = RedirectAttackKind::ALL[kind_idx];
             if let Some((mutated, is_raw_query)) = mutate_redirect_url(url, kind) {
                 let origin = match kind {
                     RedirectAttackKind::EquivTrailingFragment => {
@@ -2130,23 +2133,20 @@ impl SimWorld {
                         RequestOriginTag::EquivBenignExtraParam
                     }
                     RedirectAttackKind::QueryHash => RequestOriginTag::InvalidatingQueryHash,
+                    k if k.is_body_attack() => RequestOriginTag::InvalidatingRedirectBody,
                     _ => RequestOriginTag::InvalidatingRedirect,
                 };
-                let expected_raw_relay_state = cap.expected_raw_relay_state.clone();
-                self.schedule(
-                    0,
-                    EventKind::DeliverRequest(Box::new(DeliveredRequest {
-                        idp_idx,
-                        payload: RequestPayload::Redirect {
-                            url_or_query: mutated,
-                            is_raw_query,
-                            signed: true,
-                        },
-                        origin,
-                        use_self_signed_path: false,
-                        expected_raw_relay_state,
-                    })),
+                let mut delivery = DeliveredRequest::new(
+                    idp_idx,
+                    RequestPayload::Redirect {
+                        url_or_query: mutated,
+                        is_raw_query,
+                        signed: true,
+                    },
+                    origin,
                 );
+                delivery.expected_raw_relay_state = cap.expected_raw_relay_state.clone();
+                self.schedule(0, EventKind::DeliverRequest(Box::new(delivery)));
                 return;
             }
         }
@@ -2183,18 +2183,16 @@ impl SimWorld {
                 };
                 self.schedule(
                     0,
-                    EventKind::DeliverRequest(Box::new(DeliveredRequest {
+                    EventKind::DeliverRequest(Box::new(DeliveredRequest::new(
                         idp_idx,
-                        payload: RequestPayload::Post {
+                        RequestPayload::Post {
                             saml_request_b64: general_purpose::STANDARD
                                 .encode(mutated_xml.as_bytes()),
                             from_html_form: false,
                             signed: cap.signed || kind == AuthnRequestAttackKind::SignWithCaCert,
                         },
                         origin,
-                        use_self_signed_path: false,
-                        expected_raw_relay_state: None,
-                    })),
+                    ))),
                 );
             }
         }
@@ -2211,11 +2209,6 @@ impl SimWorld {
         let sp_now_ms = self.sps[sp_idx].clock.peek_ms(self.sim_ms);
         let now = ts_from_ms(sp_now_ms);
         let idp_entity = self.idps[idp_idx].entity_id.clone();
-        let sp_entity = self.sps[sp_idx].entity_id.clone();
-        let acs_url = self.sps[sp_idx].acs_url.clone();
-        let params =
-            AuthnResponseParams::new(&idp_entity, &sp_entity, &acs_url, "alice@example.com")
-                .validity(SignedDuration::from_secs(120));
         let policy = policy_for(true, true);
 
         match which {
@@ -2251,25 +2244,17 @@ impl SimWorld {
                 )
                 .validity(SignedDuration::from_secs(120));
                 let target_now = ts_from_ms(self.sps[target_sp].clock.peek_ms(self.sim_ms));
-                let opts = ResponseBuildOpts {
-                    mode: ResponseMode::Case1b,
-                    outer_creds: &creds,
-                    inner_creds: &creds,
-                    use_sha1_sig: false,
-                    use_sha1_digest: false,
-                    enc: Some(EncOpts {
-                        target_pub: sp_pub,
-                        decoy_pubs: Vec::new(),
-                        sibling_mode: false,
-                        key_wrap: KeyWrapSpec::OaepMgf1pDefaultSha1,
-                        content_alg: ContentEncryptionAlgorithm::Aes128Gcm,
-                        used_fallback_key: false,
-                    }),
-                    add_extra_xml_comments: false,
-                    inject_inner_xml_after_issuer: Some(
-                        r#"<evil:Signature xmlns:evil="urn:evil"/>"#,
-                    ),
-                };
+                let mut opts = ResponseBuildOpts::new(ResponseMode::Case1b, &creds);
+                opts.enc = Some(EncOpts {
+                    target_pub: sp_pub,
+                    decoy_pubs: Vec::new(),
+                    sibling_mode: false,
+                    key_wrap: KeyWrapSpec::OaepMgf1pDefaultSha1,
+                    content_alg: ContentEncryptionAlgorithm::Aes128Gcm,
+                    used_fallback_key: false,
+                });
+                opts.inject_inner_xml_after_issuer =
+                    Some(r#"<evil:Signature xmlns:evil="urn:evil"/>"#);
                 if let Ok(built) = build_response_at_with_rng(
                     &self.idps[idp_idx].idp,
                     &p,
@@ -2323,38 +2308,42 @@ impl SimWorld {
                     .published_key_ids
                     .contains(&self.keys.rsa1024_leaf)
                 {
+                    let target_sp = (0..self.sps.len())
+                        .map(|k| (sp_idx + k) % self.sps.len())
+                        .find(|&j| self.sps[j].allow_rsa1024 && self.sps[j].accept_idp_initiated)
+                        .or_else(|| self.sps.iter().position(|s| s.allow_rsa1024))
+                        .unwrap_or(sp_idx);
                     self.install_idp_metadata(
                         idp_idx,
-                        Some(sp_idx),
+                        Some(target_sp),
                         true,
                         false,
                         false,
                         600_000,
                         900_000,
                     );
+                    let p = AuthnResponseParams::new(
+                        &idp_entity,
+                        &self.sps[target_sp].entity_id,
+                        &self.sps[target_sp].acs_url,
+                        "alice@example.com",
+                    )
+                    .validity(SignedDuration::from_secs(120));
+                    let target_now = ts_from_ms(self.sps[target_sp].clock.peek_ms(self.sim_ms));
                     let ca = self.keys.get(self.keys.rsa1024_ca).clone();
                     let temp_idp = IdentityProvider::new(ca.creds.clone());
-                    let opts = ResponseBuildOpts {
-                        mode: ResponseMode::Case1a,
-                        outer_creds: &ca.creds,
-                        inner_creds: &ca.creds,
-                        use_sha1_sig: false,
-                        use_sha1_digest: false,
-                        enc: None,
-                        add_extra_xml_comments: false,
-                        inject_inner_xml_after_issuer: None,
-                    };
+                    let opts = ResponseBuildOpts::new(ResponseMode::Case1a, &ca.creds);
                     if let Ok(built) = build_response_at_with_rng(
                         &temp_idp,
-                        &params,
+                        &p,
                         &opts,
-                        now,
+                        target_now,
                         &policy,
                         &mut self.encrypt_rng,
                         &mut self.attacker_rng,
                     ) {
                         let mut delivery = DeliveredResponse::new(
-                            sp_idx,
+                            target_sp,
                             idp_idx,
                             built.xml,
                             DeliveryOrigin::Invalidating {
@@ -2399,16 +2388,7 @@ impl SimWorld {
                         &self.sps[enf_sp].acs_url,
                         "alice@example.com",
                     );
-                    let opts = ResponseBuildOpts {
-                        mode: ResponseMode::Case1aInnerSigned,
-                        outer_creds: &exp.creds,
-                        inner_creds: &exp.creds,
-                        use_sha1_sig: false,
-                        use_sha1_digest: false,
-                        enc: None,
-                        add_extra_xml_comments: false,
-                        inject_inner_xml_after_issuer: None,
-                    };
+                    let opts = ResponseBuildOpts::new(ResponseMode::Case1aInnerSigned, &exp.creds);
                     if let Ok(built) = build_response_at_with_rng(
                         &temp_idp,
                         &p,
@@ -2544,23 +2524,15 @@ impl SimWorld {
                         ContentEncryptionAlgorithm::Aes128Cbc,
                         ResponseAttackKind::XmlEncAesCbcDisallowedCase3,
                     );
-                    let opts = ResponseBuildOpts {
-                        mode: ResponseMode::Case3,
-                        outer_creds: &creds,
-                        inner_creds: &creds,
-                        use_sha1_sig: false,
-                        use_sha1_digest: false,
-                        enc: Some(EncOpts {
-                            target_pub: sp_pub,
-                            decoy_pubs: Vec::new(),
-                            sibling_mode: false,
-                            key_wrap: wrap,
-                            content_alg: alg,
-                            used_fallback_key: false,
-                        }),
-                        add_extra_xml_comments: false,
-                        inject_inner_xml_after_issuer: None,
-                    };
+                    let mut opts = ResponseBuildOpts::new(ResponseMode::Case3, &creds);
+                    opts.enc = Some(EncOpts {
+                        target_pub: sp_pub,
+                        decoy_pubs: Vec::new(),
+                        sibling_mode: false,
+                        key_wrap: wrap,
+                        content_alg: alg,
+                        used_fallback_key: false,
+                    });
                     if let Ok(built) = build_response_at_with_rng(
                         &self.idps[idp_idx].idp,
                         &p,
@@ -2615,18 +2587,16 @@ impl SimWorld {
                 // Direct `LogoutRequest` parsed as `AuthnRequest` (wrong root tag).
                 self.schedule(
                     0,
-                    EventKind::DeliverRequest(Box::new(DeliveredRequest {
+                    EventKind::DeliverRequest(Box::new(DeliveredRequest::new(
                         idp_idx,
-                        payload: RequestPayload::Post {
+                        RequestPayload::Post {
                             saml_request_b64: general_purpose::STANDARD
                                 .encode(crate::fixtures::LOGOUT_REQUEST_XML.as_bytes()),
                             from_html_form: false,
                             signed: false,
                         },
-                        origin: RequestOriginTag::InvalidatingWrongRoot,
-                        use_self_signed_path: false,
-                        expected_raw_relay_state: None,
-                    })),
+                        RequestOriginTag::InvalidatingWrongRoot,
+                    ))),
                 );
             }
             7 => {
@@ -2642,7 +2612,7 @@ impl SimWorld {
                     )
                 };
                 if let Ok(req) = req_res
-                    && let Ok(url) = req.signed_redirect_with_rng(
+                    && let Ok(url) = req.signed_redirect_with_alg_policy_and_rng(
                         "qhash",
                         &sp_key.private_key,
                         sp_key.creds.default_signature_algorithm(),
@@ -2654,17 +2624,15 @@ impl SimWorld {
                 {
                     self.schedule(
                         0,
-                        EventKind::DeliverRequest(Box::new(DeliveredRequest {
+                        EventKind::DeliverRequest(Box::new(DeliveredRequest::new(
                             idp_idx,
-                            payload: RequestPayload::Redirect {
+                            RequestPayload::Redirect {
                                 url_or_query: mutated_query,
                                 is_raw_query: true,
                                 signed: true,
                             },
-                            origin: RequestOriginTag::InvalidatingQueryHash,
-                            use_self_signed_path: false,
-                            expected_raw_relay_state: None,
-                        })),
+                            RequestOriginTag::InvalidatingQueryHash,
+                        ))),
                     );
                 }
             }
@@ -2687,16 +2655,7 @@ impl SimWorld {
                     .get(self.idps[idp_idx].active_key_id)
                     .creds
                     .clone();
-                let opts = ResponseBuildOpts {
-                    mode: ResponseMode::Case2,
-                    outer_creds: &creds,
-                    inner_creds: &creds,
-                    use_sha1_sig: false,
-                    use_sha1_digest: false,
-                    enc: None,
-                    add_extra_xml_comments: false,
-                    inject_inner_xml_after_issuer: None,
-                };
+                let opts = ResponseBuildOpts::new(ResponseMode::Case2, &creds);
                 if let Ok(built) = build_response_at_with_rng(
                     &self.idps[idp_idx].idp,
                     &p,
@@ -2834,7 +2793,6 @@ impl SimWorld {
                 has_acs_index_and_binding: bool,
                 verified_cert: Option<Certificate>,
                 signing_cert_index: Option<usize>,
-                expected_cert_at_index: Option<Certificate>,
             },
             Rejected(ReqRejectKind),
         }
@@ -2875,6 +2833,13 @@ impl SimWorld {
                     return Err(format!(
                         "IdP {idp_idx} UnverifiedAuthnRequest::is_redirect()={} != expected {is_redirect}",
                         unverified.is_redirect()
+                    ));
+                }
+                if is_redirect && !is_invalidating && unverified.has_signature() != signed {
+                    return Err(format!(
+                        "IdP {idp_idx} UnverifiedAuthnRequest::has_signature()={} != expected {signed} (origin={:?})",
+                        unverified.has_signature(),
+                        req.origin
                     ));
                 }
                 if !is_invalidating
@@ -2963,10 +2928,6 @@ impl SimWorld {
                                             }
                                             let r = val.request();
                                             let signing_cert_index = val.signing_cert_index();
-                                            let expected_cert_at_index = signing_cert_index
-                                                .and_then(|i| {
-                                                    view.metadata.signing_cert(i).cloned()
-                                                });
                                             VerifiedReqOutcome::Accepted {
                                                 sp_idx,
                                                 request_id: r.id.clone(),
@@ -2987,7 +2948,6 @@ impl SimWorld {
                                                     && r.protocol_binding.is_some(),
                                                 verified_cert: Some(val.signing_cert().clone()),
                                                 signing_cert_index,
-                                                expected_cert_at_index,
                                             }
                                         }
                                     }
@@ -3022,7 +2982,6 @@ impl SimWorld {
                                         && r.protocol_binding.is_some(),
                                     verified_cert: None,
                                     signing_cert_index: None,
-                                    expected_cert_at_index: None,
                                 },
                                 Err(tag) => {
                                     VerifiedReqOutcome::Rejected(ReqRejectKind::Unsigned(tag))
@@ -3049,9 +3008,10 @@ impl SimWorld {
                 has_acs_index_and_binding,
                 verified_cert,
                 signing_cert_index,
-                expected_cert_at_index,
             } => {
                 let view = &self.idps[idp_idx].sp_views[&sp_idx];
+                let expected_cert_at_index =
+                    signing_cert_index.and_then(|i| view.metadata.signing_cert(i));
                 let all_descs_expired = view.desc_valid_until.is_some_and(|v| v <= idp_now);
                 self.oracle.check_idp_accept(
                     &IdpAcceptContext {
@@ -3147,6 +3107,20 @@ impl SimWorld {
                                 .record(Probe::SometimesRejectedRedirectUrlAttack);
                         }
                     }
+                    RequestOriginTag::InvalidatingRedirectBody => {
+                        if matches!(
+                            kind,
+                            ReqRejectKind::ParseInputTooLarge
+                                | ReqRejectKind::ParseWhitespace
+                                | ReqRejectKind::ParseEmbeddedSignature
+                                | ReqRejectKind::ParseTrailingDeflate
+                        ) {
+                            self.probes
+                                .record(Probe::SometimesRejectedRedirectUrlAttack);
+                            self.probes
+                                .record(Probe::SometimesRejectedRedirectBodyAttack);
+                        }
+                    }
                     RequestOriginTag::InvalidatingQueryHash => {
                         if matches!(kind, ReqRejectKind::Redirect) {
                             self.probes
@@ -3178,7 +3152,9 @@ impl SimWorld {
                         }
                     }
                     RequestOriginTag::InvalidatingCaCert => {
-                        if matches!(kind, ReqRejectKind::Crypto | ReqRejectKind::NoCert) {
+                        if self.idps[idp_idx].allow_rsa1024
+                            && matches!(kind, ReqRejectKind::Crypto | ReqRejectKind::NoCert)
+                        {
                             self.probes
                                 .record(Probe::SometimesRejectedCaCertWhenLeafPresent);
                         }
@@ -3312,6 +3288,8 @@ impl SimWorld {
                         sp_idx,
                         idp_idx,
                         expected_idp_entity_id: &self.idps[idp_idx].entity_id,
+                        expected_acs_url: &self.sps[sp_idx].acs_url,
+                        max_clock_skew: self.sps[sp_idx].timing.max_clock_skew(),
                         sp_now,
                         origin: &resp.origin,
                         require_assertions_signed: self.sps[sp_idx].require_assertions_signed,
@@ -3468,6 +3446,12 @@ impl SimWorld {
                 .record(Probe::SometimesRejectedUnsignedWhenRequired);
         }
         if resp.signed_with_ca_cert
+            && self.sps[resp.sp_idx].allow_rsa1024
+            && !matches!(
+                err,
+                SpError::SignatureValidation(CryptoError::KeyTooSmall { .. })
+                    | SpError::Crypto(CryptoError::KeyTooSmall { .. })
+            )
             && matches!(
                 err,
                 SpError::SignatureValidation(_) | SpError::MissingIdpSigningCertificates
@@ -3501,14 +3485,9 @@ impl SimWorld {
                             | SpError::AssertionExpired { .. }
                             | SpError::AssertionSubjectConfirmationExpired { .. }
                             | SpError::AssertionConditionExpired { .. }
-                            | SpError::DecryptionFailed
                     )
                 {
                     self.probes.record(Probe::SometimesRejectedReplay);
-                    if self.sps[resp.sp_idx].last_jump_was_backward {
-                        self.probes
-                            .record(Probe::SometimesRejectedReplayAfterBackwardClockJump);
-                    }
                 }
             }
             DeliveryOrigin::CrossSp { .. } => {
@@ -3645,31 +3624,7 @@ impl SimWorld {
                             .record(Probe::SometimesRejectedCbcInCase3Disallowed);
                     }
                 }
-                ResponseAttackKind::XmlEncFlipCiphertextByte
-                | ResponseAttackKind::XmlEncFlipIvByte
-                | ResponseAttackKind::XmlEncFlipTagByte
-                | ResponseAttackKind::XmlEncFlipWrappedKeyByte
-                | ResponseAttackKind::XmlEncWrongKey
-                | ResponseAttackKind::XmlEncOaepParamsNonEmpty
-                | ResponseAttackKind::XmlEncTooManyEncryptedKeys => {
-                    if !is_entropy_err
-                        && matches!(
-                            err,
-                            SpError::DecryptionFailed
-                                | SpError::SignatureValidation(_)
-                                | SpError::EncryptedAssertionKeyMethodUnsupported { .. }
-                                | SpError::EncryptedAssertionValueMethodUnsupported { .. }
-                                | SpError::ParseSamlAssertion(_)
-                                | SpError::ParseSamlResponse(_)
-                                | SpError::Crypto(_)
-                        )
-                    {
-                        self.probes.record(Probe::SometimesRejectedXmlEncTamper);
-                    }
-                }
-                #[cfg(feature = "rsa-1-5")]
-                ResponseAttackKind::XmlEncRsa15DisallowedCase1b
-                | ResponseAttackKind::XmlEncOaepParamsEmptyOnRsa15 => {
+                kind if is_xmlenc_tamper(*kind) => {
                     if !is_entropy_err
                         && matches!(
                             err,
@@ -3786,7 +3741,7 @@ impl SimWorld {
                     .map_err(|e| format!("healed make_authn_request failed: {e:?}"))?;
                     let payload = if redirect {
                         let url = if signed {
-                            req.signed_redirect_with_rng(
+                            req.signed_redirect_with_alg_policy_and_rng(
                                 "healed",
                                 &sp_key.private_key,
                                 sp_key.creds.default_signature_algorithm(),
@@ -3838,14 +3793,10 @@ impl SimWorld {
                             signing_cert: signed.then(|| sp_key.cert.clone()),
                         },
                     );
-                    self.handle_deliver_request(DeliveredRequest {
-                        idp_idx: i,
-                        payload,
-                        origin: RequestOriginTag::Honest,
-                        use_self_signed_path: false,
-                        expected_raw_relay_state: redirect
-                            .then(|| rfc3986_percent_encode("healed")),
-                    })?;
+                    let mut delivery = DeliveredRequest::new(i, payload, RequestOriginTag::Honest);
+                    delivery.expected_raw_relay_state =
+                        redirect.then(|| rfc3986_percent_encode("healed"));
+                    self.handle_deliver_request(delivery)?;
                 }
 
                 // Verify Case 1a, 1b, 2, 3 responses (use SP-initiated on Case 1a, IdP-initiated on rest).
@@ -3926,11 +3877,16 @@ fn build_sp_config(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReqRejectKind {
     Parse,
+    ParseInputTooLarge,
+    ParseWhitespace,
+    ParseEmbeddedSignature,
+    ParseTrailingDeflate,
     Dtd,
     Redirect,
     NoSignature,
     NoCert,
     Crypto,
+    KeyTooSmall,
     MetadataExpired,
     Validation,
     UnknownSp,
@@ -3941,11 +3897,16 @@ impl ReqRejectKind {
     const fn tag(self) -> &'static str {
         match self {
             Self::Parse => "parse",
+            Self::ParseInputTooLarge => "parse_input_too_large",
+            Self::ParseWhitespace => "parse_whitespace",
+            Self::ParseEmbeddedSignature => "parse_embedded_signature",
+            Self::ParseTrailingDeflate => "parse_trailing_deflate",
             Self::Dtd => "dtd",
             Self::Redirect => "redirect",
             Self::NoSignature => "no_signature",
             Self::NoCert => "no_cert",
             Self::Crypto => "crypto",
+            Self::KeyTooSmall => "key_too_small",
             Self::MetadataExpired => "metadata_expired",
             Self::Validation => "validation",
             Self::UnknownSp => "unknown_sp",
@@ -3959,14 +3920,58 @@ fn classify_idp_req_err(err: &IdpError) -> ReqRejectKind {
         IdpError::ParseAuthnRequest(ParseError::DtdNotAllowed)
         | IdpError::ParseMetadata(ParseError::DtdNotAllowed)
         | IdpError::Crypto(CryptoError::DtdNotAllowed) => ReqRejectKind::Dtd,
+        IdpError::ParseAuthnRequest(ParseError::InputTooLarge { .. }) => {
+            ReqRejectKind::ParseInputTooLarge
+        }
+        IdpError::ParseAuthnRequest(ParseError::InvalidValue(msg))
+            if msg.contains("unexpected whitespace") =>
+        {
+            ReqRejectKind::ParseWhitespace
+        }
+        IdpError::ParseAuthnRequest(ParseError::InvalidValue(msg))
+            if msg.contains("embedded Signature") =>
+        {
+            ReqRejectKind::ParseEmbeddedSignature
+        }
+        IdpError::ParseAuthnRequest(ParseError::InvalidValue(msg))
+            if msg.contains("trailing data") =>
+        {
+            ReqRejectKind::ParseTrailingDeflate
+        }
         IdpError::ParseAuthnRequest(_) | IdpError::ParseMetadata(_) => ReqRejectKind::Parse,
+        IdpError::Crypto(CryptoError::KeyTooSmall { .. })
+        | IdpError::RedirectVerification(
+            UrlVerifierError::KeyTooSmall { .. }
+            | UrlVerifierError::Crypto(CryptoError::KeyTooSmall { .. }),
+        ) => ReqRejectKind::KeyTooSmall,
         IdpError::RedirectVerification(_) => ReqRejectKind::Redirect,
         IdpError::NoSignature => ReqRejectKind::NoSignature,
         IdpError::NoCertificate | IdpError::TooManyCertificates { .. } => ReqRejectKind::NoCert,
-        IdpError::Crypto(_) | IdpError::InvalidCertificateEncoding => ReqRejectKind::Crypto,
+        IdpError::Crypto(_) | IdpError::InvalidCertificateEncoding(_) => ReqRejectKind::Crypto,
         IdpError::MetadataExpired { .. } => ReqRejectKind::MetadataExpired,
         _ => ReqRejectKind::Validation,
     }
+}
+
+fn is_xmlenc_tamper(attack: ResponseAttackKind) -> bool {
+    #[cfg(feature = "rsa-1-5")]
+    if matches!(
+        attack,
+        ResponseAttackKind::XmlEncRsa15DisallowedCase1b
+            | ResponseAttackKind::XmlEncOaepParamsEmptyOnRsa15
+    ) {
+        return true;
+    }
+    matches!(
+        attack,
+        ResponseAttackKind::XmlEncFlipCiphertextByte
+            | ResponseAttackKind::XmlEncFlipIvByte
+            | ResponseAttackKind::XmlEncFlipTagByte
+            | ResponseAttackKind::XmlEncFlipWrappedKeyByte
+            | ResponseAttackKind::XmlEncWrongKey
+            | ResponseAttackKind::XmlEncOaepParamsNonEmpty
+            | ResponseAttackKind::XmlEncTooManyEncryptedKeys
+    )
 }
 
 fn validate_unsigned_authn_request(

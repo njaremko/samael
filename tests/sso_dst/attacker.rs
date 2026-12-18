@@ -149,8 +149,7 @@ impl ResponseAttackKind {
             | Self::XmlEncFlipTagByte
             | Self::XmlEncFlipWrappedKeyByte
             | Self::XmlEncWrongKey
-            | Self::XmlEncOaepParamsNonEmpty
-            | Self::XmlEncTooManyEncryptedKeys => true,
+            | Self::XmlEncOaepParamsNonEmpty => true,
             _ => false,
         }
     }
@@ -916,7 +915,44 @@ impl RedirectAttackKind {
         Self::EquivTrailingFragment,
         Self::EquivBenignExtraParam,
     ];
+
+    /// Selection weights parallel to [`Self::ALL`], boosting body-level attacks so
+    /// [`crate::sim::Probe::SometimesRejectedRedirectBodyAttack`] fires reliably in 24-seed campaigns.
+    pub const WEIGHTS: &'static [u32] = &[
+        1, // HppDuplicateParam
+        1, // PercentEncodedKey
+        1, // CaseVariantKey
+        1, // Semicolon
+        1, // QueryHash
+        1, // HashBeforeSignature
+        1, // SigAlgDowngrade
+        1, // FlipRelayState
+        1, // BothRequestAndResponse
+        2, // RawPlusInPayload
+        2, // Percent20InPayload
+        2, // EmbeddedSignature
+        2, // DeflateZipBomb
+        2, // TrailingDeflateBytes
+        1, // EquivTrailingFragment
+        1, // EquivBenignExtraParam
+    ];
+
+    /// Whether this attack targets the decoded/inflated `SAMLRequest` body rather than URL framing
+    /// or the detached query signature.
+    #[must_use]
+    pub const fn is_body_attack(self) -> bool {
+        matches!(
+            self,
+            Self::RawPlusInPayload
+                | Self::Percent20InPayload
+                | Self::EmbeddedSignature
+                | Self::DeflateZipBomb
+                | Self::TrailingDeflateBytes
+        )
+    }
 }
+
+const _: () = assert!(RedirectAttackKind::ALL.len() == RedirectAttackKind::WEIGHTS.len());
 
 fn get_query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').find_map(|part| {

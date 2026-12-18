@@ -11,7 +11,7 @@ pub struct Keywords {
     #[serde(alias = "@lang")]
     pub lang: Option<String>,
     /// Space-delimited list of search keywords (multi-word terms use `+`).
-    #[serde(rename = "$text", default)]
+    #[serde(rename = "$value", default)]
     pub value: String,
 }
 
@@ -29,7 +29,7 @@ pub struct Logo {
     #[serde(alias = "@lang")]
     pub lang: Option<String>,
     /// URI pointing to the logo image.
-    #[serde(rename = "$text", default)]
+    #[serde(rename = "$value", default)]
     pub value: String,
 }
 

@@ -172,9 +172,10 @@ pub fn mime_encode_x509_cert(cert_der: &[u8]) -> String {
         return String::new();
     }
 
-    let encoded_len = cert_der.len().div_ceil(3) * 4;
+    let encoded_len = cert_der.len().div_ceil(3).saturating_mul(4);
     let line_breaks = (cert_der.len() - 1) / MIME_CHUNK_BYTES;
-    let mut out = String::with_capacity(encoded_len + line_breaks * 2);
+    let capacity = encoded_len.saturating_add(line_breaks.saturating_mul(2));
+    let mut out = String::with_capacity(capacity);
     for (idx, chunk) in cert_der.chunks(MIME_CHUNK_BYTES).enumerate() {
         if idx > 0 {
             out.push_str("\r\n");

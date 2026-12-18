@@ -650,6 +650,32 @@ fn normalize_bare_cr_from(xml: &str, first: usize) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(out).expect("replacing ASCII CR with LF preserves valid UTF-8"))
 }
 
+/// Validated, BOM-stripped XML whose 1-for-1 byte normalization (bare `\r` -> `\n` and
+/// non-space whitespace right after `<?xml`) is deferred until [`Self::into_normalized`],
+/// avoiding an owned copy when callers short-circuit unsigned documents.
+pub(crate) struct PreparedXml<'a> {
+    input: &'a str,
+    first_bare_cr: Option<usize>,
+    decl_ws_fix: bool,
+}
+
+impl<'a> PreparedXml<'a> {
+    /// Materializes the normalized XML string for `roxmltree`, borrowing when no byte changed.
+    pub(crate) fn into_normalized(self) -> Cow<'a, str> {
+        let mut normalized = match self.first_bare_cr {
+            None => Cow::Borrowed(self.input),
+            Some(first) => normalize_bare_cr_from(self.input, first),
+        };
+        if self.decl_ws_fix {
+            // `roxmltree` 0.21.3 only recognizes `<?xml ` (ASCII space) as an XML declaration.
+            // `validate_xml_prolog` already validated the declaration, and swapping this single
+            // ASCII byte preserves exact 1:1 byte offsets for `sign_xml`.
+            normalized.to_mut().replace_range(5..6, " ");
+        }
+        normalized
+    }
+}
+
 /// Validates size, NUL bytes, single-BOM stripping, XML 1.0 prolog/UTF-8/DTD rules, and
 /// pre-scan limits before normalizing bare `\r` bytes (avoiding an owned copy on rejection).
 ///
@@ -660,17 +686,19 @@ pub(crate) fn prepare_xml(
     max_xml_nodes: u32,
     max_xml_depth: usize,
 ) -> Result<Cow<'_, str>, CryptoError> {
-    prepare_xml_with_summary(xml, max_xml_bytes, max_xml_nodes, max_xml_depth).map(|(xml, _)| xml)
+    prepare_xml_with_summary(xml, max_xml_bytes, max_xml_nodes, max_xml_depth)
+        .map(|(prepared, _)| prepared.into_normalized())
 }
 
-/// Like [`prepare_xml`], also returning the [`PrescanSummary`] so verification entry points can
-/// short-circuit cleanly closed unsigned documents before `roxmltree` allocates.
+/// Like [`prepare_xml`], also returning the [`PrescanSummary`] and deferring normalization via
+/// [`PreparedXml`] so callers can short-circuit cleanly closed unsigned documents without
+/// allocating a normalized copy or invoking `roxmltree`.
 pub(crate) fn prepare_xml_with_summary(
     xml: &str,
     max_xml_bytes: usize,
     max_xml_nodes: u32,
     max_xml_depth: usize,
-) -> Result<(Cow<'_, str>, PrescanSummary), CryptoError> {
+) -> Result<(PreparedXml<'_>, PrescanSummary), CryptoError> {
     check_xml_len(xml, max_xml_bytes)?;
     let input = strip_utf8_bom(xml);
     let raw = input.as_bytes();
@@ -691,20 +719,16 @@ pub(crate) fn prepare_xml_with_summary(
         PrologError::InvalidDeclaration(msg) => CryptoError::InvalidXml(msg),
     })?;
     let summary = prescan_xml(input, max_xml_nodes, max_xml_depth)?;
-
-    let mut normalized = match first_bare_cr {
-        None => Cow::Borrowed(input),
-        Some(first) => normalize_bare_cr_from(input, first),
-    };
-    if normalized.starts_with("<?xml")
-        && matches!(normalized.as_bytes().get(5), Some(b'\t' | b'\n' | b'\r'))
-    {
-        // `roxmltree` 0.21.3 only recognizes `<?xml ` (ASCII space) as an XML declaration.
-        // `validate_xml_prolog` already validated the declaration, and swapping this single
-        // ASCII byte preserves exact 1:1 byte offsets for `sign_xml`.
-        normalized.to_mut().replace_range(5..6, " ");
-    }
-    Ok((normalized, summary))
+    let decl_ws_fix =
+        input.starts_with("<?xml") && matches!(raw.get(5), Some(b'\t' | b'\n' | b'\r'));
+    Ok((
+        PreparedXml {
+            input,
+            first_bare_cr,
+            decl_ws_fix,
+        },
+        summary,
+    ))
 }
 
 /// Parses XML previously validated and normalized by [`prepare_xml`].
@@ -986,17 +1010,47 @@ pub(crate) fn decode_node_base64_bounded(
         general_purpose::STANDARD.decode(text).map_err(|_| ())?
     } else if encoded_len == 0 {
         Vec::new()
+    } else if !encoded_len.is_multiple_of(4) {
+        return Err(());
     } else {
-        let mut stripped = Vec::with_capacity(encoded_len);
+        const CHUNK_LEN: usize = 4096;
+        const CHUNK_OUT_LEN: usize = (CHUNK_LEN / 4) * 3;
+        let mut out = vec![0u8; (encoded_len / 4) * 3];
+        let mut out_len = 0usize;
+        let mut chunk = [0u8; CHUNK_LEN];
+        let mut chunk_len = 0usize;
         for child in node.children() {
-            if child.is_text() {
-                let text = child.text().unwrap_or("");
-                stripped.extend(text.bytes().filter(|&b| !is_xml_ws_byte(b)));
+            if !child.is_text() {
+                continue;
+            }
+            for &b in child.text().unwrap_or("").as_bytes() {
+                if is_xml_ws_byte(b) {
+                    continue;
+                }
+                if chunk_len == CHUNK_LEN {
+                    let written = general_purpose::STANDARD
+                        .decode_slice(chunk, &mut out[out_len..out_len + CHUNK_OUT_LEN])
+                        .map_err(|_| ())?;
+                    if written != CHUNK_OUT_LEN {
+                        // Padding `=` is only valid at the end of the final 4-byte quantum.
+                        return Err(());
+                    }
+                    out_len += written;
+                    chunk_len = 0;
+                }
+                chunk[chunk_len] = b;
+                chunk_len += 1;
             }
         }
-        general_purpose::STANDARD
-            .decode(&stripped)
-            .map_err(|_| ())?
+        if chunk_len > 0 {
+            let estimate = (chunk_len / 4) * 3;
+            let written = general_purpose::STANDARD
+                .decode_slice(&chunk[..chunk_len], &mut out[out_len..out_len + estimate])
+                .map_err(|_| ())?;
+            out_len += written;
+        }
+        out.truncate(out_len);
+        out
     };
     if decoded.len() > max_decoded_bytes {
         return Err(());
@@ -1023,7 +1077,8 @@ pub fn extract_root_signature_certs(
     if summary.root_closed && !summary.saw_signature {
         return Err(CryptoError::MissingSignature);
     }
-    let doc = parse_prepared_xml(&prepared, max_xml_nodes)?;
+    let normalized = prepared.into_normalized();
+    let doc = parse_prepared_xml(&normalized, max_xml_nodes)?;
     extract_root_signature_certs_from_doc(&doc, max_certs)
 }
 

@@ -194,6 +194,18 @@ impl C14nSink for BoundedTeeSink<'_> {
     #[inline]
     fn write(&mut self, s: &str) -> Result<(), CryptoError> {
         self.budget.consume(s.len())?;
+        if self.buf.capacity() - self.buf.len() < s.len() {
+            let needed = self.buf.len() + s.len();
+            let max_total = needed.saturating_add(self.budget.remaining);
+            let doubled = self
+                .buf
+                .capacity()
+                .max(256)
+                .saturating_mul(2)
+                .min(max_total);
+            let target = doubled.max(needed);
+            self.buf.reserve_exact(target - self.buf.len());
+        }
         self.buf.push_str(s);
         if self.buf.len() - self.hashed_len >= HASH_BUF_LEN {
             self.hasher.update(&self.buf.as_bytes()[self.hashed_len..]);

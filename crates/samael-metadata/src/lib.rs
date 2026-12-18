@@ -22,6 +22,7 @@ pub use endpoint::*;
 pub use entity_descriptor::{
     EntitiesDescriptor, EntityDescriptor, EntityDescriptorIterator, EntityDescriptorType,
     EntityDescriptorValidUntilIterator, MAX_ENTITIES_DESCRIPTOR_DEPTH,
+    MAX_ROLE_DESCRIPTORS_PER_ENTITY,
 };
 pub use key_descriptor::KeyDescriptor;
 pub use localized::*;
@@ -262,9 +263,9 @@ macro_rules! write_role_descriptor_xml {
                     .write_event(::quick_xml::events::Event::Start(root))?;
                 $crate::write_role_descriptor_children(
                     writer,
-                    self.signature.as_ref(),
+                    self.signature.as_deref(),
                     &self.key_descriptors,
-                    self.organization.as_ref(),
+                    self.organization.as_deref(),
                     &self.contact_people,
                 )?;
                 $(
@@ -297,7 +298,7 @@ macro_rules! deserialize_role_descriptor {
             for $ty ($expecting_field, $expecting_struct) {
                 opt {
                     "@ID" => id,
-                    "@validUntil" => valid_until,
+                    "@validUntil" => valid_until [timestamp],
                     "@cacheDuration" => cache_duration,
                     "@protocolSupportEnumeration" => protocol_support_enumeration,
                     "@errorURL" => error_url,
@@ -331,13 +332,13 @@ pub struct RoleDescriptor {
     /// Optional URI to direct users to when an error occurs (`errorURL`).
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
-    pub signature: Option<Signature>,
+    pub signature: Option<Box<Signature>>,
     /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
-    pub extensions: Option<RoleExtensions>,
+    pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
     /// Optional organization responsible for this role (`<md:Organization>`).
-    pub organization: Option<Organization>,
+    pub organization: Option<Box<Organization>>,
     /// Contacts associated with this role (`<md:ContactPerson>`).
     pub contact_people: Vec<ContactPerson>,
 }
@@ -364,13 +365,13 @@ pub struct IdpSsoDescriptor {
     /// Optional URI to direct users to when an error occurs (`errorURL`).
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
-    pub signature: Option<Signature>,
+    pub signature: Option<Box<Signature>>,
     /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
-    pub extensions: Option<RoleExtensions>,
+    pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
     /// Optional organization responsible for this role (`<md:Organization>`).
-    pub organization: Option<Organization>,
+    pub organization: Option<Box<Organization>>,
     /// Contacts associated with this role (`<md:ContactPerson>`).
     pub contact_people: Vec<ContactPerson>,
     /// Indexed endpoints supporting the Artifact Resolution profile (`<md:ArtifactResolutionService>`).
@@ -482,13 +483,13 @@ pub struct AuthnAuthorityDescriptor {
     /// Optional URI to direct users to when an error occurs (`errorURL`).
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
-    pub signature: Option<Signature>,
+    pub signature: Option<Box<Signature>>,
     /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
-    pub extensions: Option<RoleExtensions>,
+    pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
     /// Optional organization responsible for this role (`<md:Organization>`).
-    pub organization: Option<Organization>,
+    pub organization: Option<Box<Organization>>,
     /// Contacts associated with this role (`<md:ContactPerson>`).
     pub contact_people: Vec<ContactPerson>,
     // ^- RoleDescriptor
@@ -539,13 +540,13 @@ pub struct AttributeAuthorityDescriptor {
     /// Optional URI to direct users to when an error occurs (`errorURL`).
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
-    pub signature: Option<Signature>,
+    pub signature: Option<Box<Signature>>,
     /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
-    pub extensions: Option<RoleExtensions>,
+    pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
     /// Optional organization responsible for this role (`<md:Organization>`).
-    pub organization: Option<Organization>,
+    pub organization: Option<Box<Organization>>,
     /// Contacts associated with this role (`<md:ContactPerson>`).
     pub contact_people: Vec<ContactPerson>,
     // ^- RoleDescriptor
@@ -608,13 +609,13 @@ pub struct PdpDescriptor {
     /// Optional URI to direct users to when an error occurs (`errorURL`).
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
-    pub signature: Option<Signature>,
+    pub signature: Option<Box<Signature>>,
     /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
-    pub extensions: Option<RoleExtensions>,
+    pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
     /// Optional organization responsible for this role (`<md:Organization>`).
-    pub organization: Option<Organization>,
+    pub organization: Option<Box<Organization>>,
     /// Contacts associated with this role (`<md:ContactPerson>`).
     pub contact_people: Vec<ContactPerson>,
     // ^- RoleDescriptor
@@ -744,6 +745,7 @@ mod tests {
             NameIdFormat::PersistentNameIDFormat,
         ] {
             let uri = format.value();
+            assert_eq!(format.as_ref(), uri);
             assert_eq!(format.to_string(), uri);
             assert_eq!(uri.parse::<NameIdFormat>().unwrap(), format);
         }

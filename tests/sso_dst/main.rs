@@ -12,8 +12,8 @@ use samael::crypto::{
     Certificate, CertificateParams, ContentEncryptionAlgorithm, CryptoError, KeySpec,
     KeyTransportParams, PrivateKey, SignatureAlgorithm, SignaturePolicy, SigningCredentials,
     UrlVerifierError, XMLENC_RSA_OAEP_MGF1P, decrypt_assertion_key_info_with_rng,
-    decrypt_assertion_value_bytes_ct_with_rng, gen_saml_request_id_with_rng, sign_url_with_rng,
-    sign_xml_with_rng,
+    decrypt_assertion_value_bytes_ct_with_rng, gen_saml_request_id_with_rng,
+    sign_url_with_alg_policy_and_rng, sign_xml_with_rng,
 };
 use samael::idp::{AuthnResponseParams, Error as IdpError, IdentityProvider, ResponseAttribute};
 use samael::metadata::HTTP_POST_BINDING;
@@ -746,12 +746,12 @@ fn sso_dst_entropy_fault_sweep() {
         |e| matches!(e, CryptoError::RandomGenerationFailed(_)),
     );
 
-    // 5. sign_url_with_rng (RSA)
+    // 5. sign_url_with_alg_policy_and_rng (RSA)
     sweep_entropy(
-        "sign_url_with_rng(RSA)",
+        "sign_url_with_alg_policy_and_rng(RSA)",
         false,
         |rng| {
-            sign_url_with_rng(
+            sign_url_with_alg_policy_and_rng(
                 "https://idp.example/sso?SAMLRequest=abc&RelayState=st",
                 &rsa.private_key,
                 SignatureAlgorithm::RsaSha256,
@@ -854,33 +854,18 @@ fn sso_dst_entropy_fault_sweep() {
     // 10. parse_xml_response_at_with_rng (Case 1b RSA & Case 3 RSA)
     let mut sign_rng = SimRng::seed_from_u64(0xE222_0000);
     let build_mode = |mode: ResponseMode, erng: &mut SimRng, srng: &mut SimRng| {
-        build_response_at_with_rng(
-            &idp,
-            &resp_params,
-            &ResponseBuildOpts {
-                mode,
-                outer_creds: &rsa.creds,
-                inner_creds: &rsa.creds,
-                use_sha1_sig: false,
-                use_sha1_digest: false,
-                enc: Some(EncOpts {
-                    target_pub: rsa.rsa_pub.as_ref().expect("rsa pub"),
-                    decoy_pubs: Vec::new(),
-                    sibling_mode: false,
-                    key_wrap: KeyWrapSpec::OaepMgf1pDefaultSha1,
-                    content_alg: ContentEncryptionAlgorithm::Aes128Gcm,
-                    used_fallback_key: false,
-                }),
-                add_extra_xml_comments: false,
-                inject_inner_xml_after_issuer: None,
-            },
-            now,
-            &policy,
-            erng,
-            srng,
-        )
-        .expect("build encrypted response")
-        .xml
+        let mut opts = ResponseBuildOpts::new(mode, &rsa.creds);
+        opts.enc = Some(EncOpts {
+            target_pub: rsa.rsa_pub.as_ref().expect("rsa pub"),
+            decoy_pubs: Vec::new(),
+            sibling_mode: false,
+            key_wrap: KeyWrapSpec::OaepMgf1pDefaultSha1,
+            content_alg: ContentEncryptionAlgorithm::Aes128Gcm,
+            used_fallback_key: false,
+        });
+        build_response_at_with_rng(&idp, &resp_params, &opts, now, &policy, erng, srng)
+            .expect("build encrypted response")
+            .xml
     };
     let case1b_xml = build_mode(ResponseMode::Case1b, &mut enc_rng, &mut sign_rng);
     sweep_entropy(
@@ -956,16 +941,7 @@ fn sso_dst_oracle_mutation_check() {
     let built = build_response_at_with_rng(
         &idp,
         &params,
-        &ResponseBuildOpts {
-            mode: ResponseMode::Case1a,
-            outer_creds: &ec.creds,
-            inner_creds: &ec.creds,
-            use_sha1_sig: false,
-            use_sha1_digest: false,
-            enc: None,
-            add_extra_xml_comments: false,
-            inject_inner_xml_after_issuer: None,
-        },
+        &ResponseBuildOpts::new(ResponseMode::Case1a, &ec.creds),
         now,
         &SignaturePolicy::default(),
         &mut enc_rng,
@@ -1029,6 +1005,8 @@ fn sso_dst_oracle_mutation_check() {
             sp_idx: 0,
             idp_idx: 0,
             expected_idp_entity_id: "https://idp-0.example",
+            expected_acs_url: "https://sp-0.example/acs",
+            max_clock_skew: sp.timing_policy().max_clock_skew(),
             sp_now: now,
             origin: &origin,
             require_assertions_signed: false,
@@ -1217,6 +1195,8 @@ fn sso_dst_oracle_mutation_check() {
             sp_idx: 0,
             idp_idx: 0,
             expected_idp_entity_id: "https://idp-0.example",
+            expected_acs_url: "https://sp-0.example/acs",
+            max_clock_skew: sp.timing_policy().max_clock_skew(),
             sp_now: now,
             origin: &origin_ca,
             require_assertions_signed: false,
@@ -1266,7 +1246,7 @@ fn sso_dst_oracle_mutation_check() {
         enforce_certificate_validity: false,
         verified_signing_cert: Some(&ec.cert),
         signing_cert_index: Some(0),
-        expected_cert_at_index: Some(ec.cert.clone()),
+        expected_cert_at_index: Some(&ec.cert),
         self_signed: false,
         ca_certs_dropped_from_sp_metadata: &[],
     };
@@ -1357,7 +1337,7 @@ fn sso_dst_oracle_mutation_check() {
     let mut p_idp = Probes::default();
     let mut ctx = make_idp_ctx();
     ctx.verified_signing_cert = Some(&other_ec.cert);
-    ctx.expected_cert_at_index = Some(other_ec.cert.clone());
+    ctx.expected_cert_at_index = Some(&other_ec.cert);
     assert!(
         idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
             && p_idp.count(Probe::NeverIdpAcceptedUnknownOrWrongSp) == 1
@@ -1374,7 +1354,7 @@ fn sso_dst_oracle_mutation_check() {
 
     let mut p_idp = Probes::default();
     let mut ctx = make_idp_ctx();
-    ctx.expected_cert_at_index = Some(other_ec.cert.clone());
+    ctx.expected_cert_at_index = Some(&other_ec.cert);
     assert!(
         idp_oracle.check_idp_accept(&ctx, &mut p_idp).is_err()
             && p_idp.count(Probe::NeverWrongSigningCertIndex) == 1
@@ -1425,6 +1405,33 @@ fn sso_dst_oracle_mutation_check() {
         },
     );
     assert!(res.is_err() && p.count(Probe::NeverAcceptedWrongIdp) == 1);
+
+    // 16. SP accepted assertion at `replay_until` (or exceeding `replay_until` upper bound).
+    let (res, p) = run_accept(
+        base_issued(),
+        false,
+        DeliveryOrigin::Honest {
+            assertion_id: built.assertion_id.clone(),
+        },
+        Some(&ec.cert),
+        &|c| {
+            c.sp_now = va.replay_until();
+        },
+    );
+    assert!(res.is_err() && p.count(Probe::NeverWrongVerifiedFlags) == 1);
+
+    let (res, p) = run_accept(
+        base_issued(),
+        false,
+        DeliveryOrigin::Honest {
+            assertion_id: built.assertion_id.clone(),
+        },
+        Some(&ec.cert),
+        &|c| {
+            c.max_clock_skew = SignedDuration::from_secs(0);
+        },
+    );
+    assert!(res.is_err() && p.count(Probe::NeverWrongVerifiedFlags) == 1);
 }
 
 #[ignore = "long 1000-seed DST campaign"]

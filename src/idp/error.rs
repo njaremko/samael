@@ -28,8 +28,8 @@ pub enum Error {
     #[error("SP metadata does not contain a SAML 2.0 SPSSODescriptor")]
     NoSpSsoDescriptors,
     /// An X.509 certificate in SP metadata or an XML signature is invalidly encoded.
-    #[error("invalid X.509 certificate encoding")]
-    InvalidCertificateEncoding,
+    #[error("invalid X.509 certificate encoding: {0}")]
+    InvalidCertificateEncoding(#[source] CryptoError),
 
     /// The SP metadata `entityID` is missing, empty, or whitespace-only.
     #[error("SP metadata is missing an entityID")]

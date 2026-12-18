@@ -745,6 +745,8 @@ define_probes! {
         SometimesRejectedNonXmldsigSigInCase1b,
         /// Rejected an HTTP-Redirect URL attack (HPP, encoding, casing, semicolon, downgrade, etc.).
         SometimesRejectedRedirectUrlAttack,
+        /// Rejected an HTTP-Redirect `SAMLRequest` body attack (whitespace/`+`, embedded signature, zip bomb, trailing DEFLATE data).
+        SometimesRejectedRedirectBodyAttack,
         /// Rejected a raw HTTP-Redirect query containing `#` via `UnverifiedAuthnRequest::from_redirect_query`.
         SometimesRejectedRedirectQueryHash,
         /// Rejected a mutated `AuthnRequest`.

@@ -379,7 +379,7 @@ const fn is_foreign_element(
         matches!(ns, ElemNs::KnownOther | ElemNs::Foreign | ElemNs::Empty)
             || (parent_has_bound_ns && matches!(ns, ElemNs::None | ElemNs::UnboundPrefix))
     } else {
-        matches!(ns, ElemNs::Foreign)
+        matches!(ns, ElemNs::Foreign | ElemNs::Empty)
     }
 }
 
@@ -1717,5 +1717,33 @@ mod tests {
             deserialize_xml::<Empty>(xml),
             Err(ParseError::InvalidValue(_))
         ));
+    }
+
+    #[test]
+    fn empty_xmlns_child_is_foreign_while_empty_root_succeeds() {
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        struct Req {
+            #[serde(rename = "Issuer")]
+            issuer: Option<String>,
+        }
+
+        let spoofed =
+            format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}"><Issuer xmlns="">spoof</Issuer></Req>"#);
+        assert_eq!(deserialize_xml::<Req>(&spoofed).unwrap(), Req::default());
+
+        let valid = format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}"><Issuer>real</Issuer></Req>"#);
+        assert_eq!(
+            deserialize_xml::<Req>(&valid).unwrap().issuer.as_deref(),
+            Some("real")
+        );
+
+        let (root, _, _) = crate::traits::deserialize_xml_bounded_strict_root::<Req>(
+            r#"<Req xmlns=""/>"#,
+            64,
+            &["Req"],
+            "",
+        )
+        .unwrap();
+        assert_eq!(root, Req::default());
     }
 }

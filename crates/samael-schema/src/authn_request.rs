@@ -26,7 +26,10 @@ pub struct AuthnRequest {
     #[serde(rename = "@Version")]
     pub version: String,
     /// UTC timestamp when the request was issued (`IssueInstant`).
-    #[serde(rename = "@IssueInstant")]
+    #[serde(
+        rename = "@IssueInstant",
+        deserialize_with = "samael_core::timing::deserialize_saml_timestamp"
+    )]
     pub issue_instant: Timestamp,
     /// URI indicating the intended recipient address of this request (`Destination`).
     #[serde(rename = "@Destination")]
@@ -383,5 +386,24 @@ mod unit_tests {
                 .signature
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_authn_request_xml_size_hint_and_strict_timestamp() {
+        let mut req = AuthnRequest::default();
+        assert_eq!(req.xml_size_hint(), 512);
+        req.signature = Some(Signature::template(
+            "_1",
+            b"cert",
+            SignatureAlgorithm::RsaSha256,
+            DigestAlgorithm::Sha256,
+        ));
+        assert_eq!(req.xml_size_hint(), 4096);
+
+        assert!(matches!(
+            r#"<saml2p:AuthnRequest ID="_1" Version="2.0" IssueInstant="2025-01-01T00:00:00+00:00"/>"#
+                .parse::<AuthnRequest>(),
+            Err(ParseError::Xml(_))
+        ));
     }
 }

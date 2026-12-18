@@ -21,8 +21,8 @@ use super::c14n::{
 };
 use super::parse::{
     MAX_ATTRS_PER_ELEMENT, MAX_DISTINCT_XMLNS, MAX_EXPANDED_NS_REFS, MAX_TOTAL_XML_ATTRS,
-    MAX_XMLNS_IN_SCOPE, MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, extract_root_signature_certs,
-    parse_prepared_xml, prepare_xml,
+    MAX_XMLNS_IN_SCOPE, MAX_XMLNS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, decode_node_base64_bounded,
+    extract_root_signature_certs, parse_prepared_xml, prepare_xml,
 };
 use super::{
     VerifyResponseOutcome, sign_xml, verify_and_extract_self_signed, verify_and_extract_signed,
@@ -744,6 +744,25 @@ fn enforces_bounds_and_enveloped_structure_and_rejects_attack_vectors() {
             &policy.clone().with_max_xml_nodes(0)
         ),
         Err(CryptoError::TooManyXmlNodes { max: 0 })
+    ));
+    // `PrescanSummary` fast-path skips `roxmltree` for cleanly closed unsigned docs without
+    // `ID`/`xml:id`, so non-element nodes (text, comments, PIs, CDATA) do not trigger
+    // `TooManyXmlNodes`; adding `ID` bypasses the fast-path and hits `roxmltree`'s limit.
+    assert!(matches!(
+        verify_and_extract_signed(
+            "<r>text<!--comment--><?pi x?><![CDATA[data]]></r>",
+            &certs,
+            &policy.clone().with_max_xml_nodes(2)
+        ),
+        Err(CryptoError::MissingSignature)
+    ));
+    assert!(matches!(
+        verify_and_extract_signed(
+            "<r ID=\"r1\">text<!--comment--><?pi x?><![CDATA[data]]></r>",
+            &certs,
+            &policy.clone().with_max_xml_nodes(2)
+        ),
+        Err(CryptoError::TooManyXmlNodes { max: 2 })
     ));
 
     let non_enveloped_sig = standard_sig_template("#a1");
@@ -1735,6 +1754,45 @@ fn ignores_prefixed_xmldsig_attrs_and_preserves_key_too_small_error() {
 }
 
 #[test]
+fn decode_node_base64_bounded_streams_chunks_and_rejects_midstream_padding() {
+    let decode = |xml: &str, max_decoded: usize| {
+        let prepared = prepare_xml(xml, 64 * 1024, 64, 8).unwrap();
+        let doc = parse_prepared_xml(&prepared, 64).unwrap();
+        decode_node_base64_bounded(doc.root_element(), 64 * 1024, max_decoded)
+    };
+
+    let payload: Vec<u8> = (0..4000usize).map(|i| (i * 31 + 7) as u8).collect();
+    let b64 = general_purpose::STANDARD.encode(&payload);
+    assert!(b64.len() > 4096 && b64.ends_with("=="));
+    let mut wrapped = String::new();
+    for (idx, chunk) in b64.as_bytes().chunks(73).enumerate() {
+        if idx == 10 {
+            wrapped.push_str("<!--split-->");
+        }
+        wrapped.push_str(std::str::from_utf8(chunk).unwrap());
+        wrapped.push_str([" ", "\t", "&#xD;", "\n"][idx % 4]);
+    }
+    let xml = format!("<v>{wrapped}</v>");
+    assert_eq!(decode(&xml, 4000).unwrap(), payload);
+    assert!(decode(&xml, 3999).is_err());
+
+    // Exact 4096-byte base64 payload ending in `==` (3070 raw bytes) with surrounding whitespace.
+    let exact_payload = vec![0x5au8; 3070];
+    let exact_b64 = general_purpose::STANDARD.encode(&exact_payload);
+    assert_eq!(exact_b64.len(), 4096);
+    assert!(exact_b64.ends_with("=="));
+    assert_eq!(
+        decode(&format!("<v> {exact_b64}\n</v>"), 4096).unwrap(),
+        exact_payload
+    );
+
+    // Padding at the end of a full 4096-byte chunk followed by another quantum is rejected.
+    assert!(decode(&format!("<v>{exact_b64}\nAAAA</v>"), 4096).is_err());
+    assert!(decode("<v>AAA </v>", 64).is_err());
+    assert!(decode("<v> \r\n\t </v>", 64).unwrap().is_empty());
+}
+
+#[test]
 fn verify_and_extract_self_signed_and_sign_xml_edge_cases() {
     let policy = SignaturePolicy::default();
     let key = rsa_key();
@@ -1756,6 +1814,14 @@ fn verify_and_extract_self_signed_and_sign_xml_edge_cases() {
     let signed = sign_xml(&tpl, &key, &policy).unwrap();
     let (verified, extracted) = verify_and_extract_self_signed(&signed, 4, &policy).unwrap();
     assert!(verified.root_was_signed());
+    assert!(matches!(
+        verified.root_local_name,
+        Cow::Borrowed("Response")
+    ));
+    assert!(matches!(
+        verified.root_namespace,
+        Some(Cow::Borrowed(SAML_PROTOCOL_NS))
+    ));
     assert!(!verified.has_signed_direct_assertion());
     assert!(verified.xml().contains("resp1"));
     assert_eq!(extracted, cert);
@@ -1798,6 +1864,15 @@ fn verify_and_extract_self_signed_and_sign_xml_edge_cases() {
     assert!(matches!(
         verify_and_extract_self_signed(&bad_cert_xml, 4, &policy),
         Err(CryptoError::InvalidCertificate { .. })
+    ));
+    let dup_id_bad_cert = bad_cert_xml.replacen(
+        "</samlp:Response>",
+        "<Child ID=\"resp1\"/></samlp:Response>",
+        1,
+    );
+    assert!(matches!(
+        verify_and_extract_self_signed(&dup_id_bad_cert, 4, &policy),
+        Err(CryptoError::DuplicateIdAttribute { ref id }) if id == "resp1"
     ));
 
     // `sign_xml` rejects an existing sibling SHA-1 signature under default policy.

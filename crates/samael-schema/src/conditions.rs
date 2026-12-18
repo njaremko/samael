@@ -4,6 +4,7 @@ use std::io::Write;
 use jiff::Timestamp;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::ns::SAML_ASSERTION_NS;
+use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
     IgnoredElement, ToXml, XmlWriteError, XmlWriter, push_opt_timestamp_attr, set_unique_field,
     write_all, write_opt, write_text_elements,
@@ -111,10 +112,14 @@ impl<'de> Deserialize<'de> for Conditions {
                 while let Some(field) = map.next_key::<ConditionField>()? {
                     match field {
                         ConditionField::NotBefore => {
-                            set_unique_field(&mut not_before, &mut map, "@NotBefore")?;
+                            set_unique_saml_timestamp(&mut not_before, &mut map, "@NotBefore")?;
                         }
                         ConditionField::NotOnOrAfter => {
-                            set_unique_field(&mut not_on_or_after, &mut map, "@NotOnOrAfter")?;
+                            set_unique_saml_timestamp(
+                                &mut not_on_or_after,
+                                &mut map,
+                                "@NotOnOrAfter",
+                            )?;
                         }
                         ConditionField::AudienceRestriction => {
                             audience_restrictions.push(map.next_value()?);

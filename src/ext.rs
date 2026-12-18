@@ -161,6 +161,9 @@ mod xmlenc_ext {
     /// Candidate `<xenc:EncryptedKey>` elements are collected from both
     /// `<xenc:EncryptedData>/<ds:KeyInfo>` and direct `<saml2:EncryptedAssertion>`
     /// children. `<ds:RetrievalMethod>` references are not resolved.
+    ///
+    /// Whitespace-only `<xenc:OAEPparams>` values are normalized to absent on OAEP transports
+    /// and rejected on `rsa-1_5`.
     #[cfg_attr(docsrs, doc(cfg(all(feature = "schema", feature = "xmlenc"))))]
     pub trait EncryptedAssertionExt: super::sealed::Sealed {
         /// Decrypts this encrypted assertion into its UTF-8 `<saml2:Assertion>` XML string
@@ -241,19 +244,73 @@ mod xmlenc_ext {
         decoded_value: Vec<u8>,
     }
 
-    /// Stores `candidate` into `slot` if `slot` is empty, or if `prefer_signed` is `true` and
-    /// `candidate` is signed while the currently recorded candidate is unsigned.
-    pub(crate) fn record_decrypted_candidate(
-        slot: &mut Option<(SecretString, bool)>,
-        candidate: (SecretString, bool),
+    /// Tracks decrypted assertion candidates and error precedence across `<xenc:EncryptedKey>`
+    /// entries or configured decryption keys.
+    pub(crate) struct DecryptionCandidateTracker {
+        best_valid: Option<(SecretString, bool)>,
+        saw_supported_key: bool,
+        unsupported_key_method: Option<String>,
+        last_rng_err: Option<String>,
+        constant_candidate_count: bool,
         prefer_signed: bool,
-    ) {
-        let should_store = match slot {
-            None => true,
-            Some((_, prev_signed)) => prefer_signed && candidate.1 && !*prev_signed,
-        };
-        if should_store {
-            *slot = Some(candidate);
+    }
+
+    impl DecryptionCandidateTracker {
+        pub(crate) const fn new(constant_candidate_count: bool, prefer_signed: bool) -> Self {
+            Self {
+                best_valid: None,
+                saw_supported_key: false,
+                unsupported_key_method: None,
+                last_rng_err: None,
+                constant_candidate_count,
+                prefer_signed,
+            }
+        }
+
+        /// Records a valid decrypted assertion candidate and returns `true` when the caller
+        /// may stop evaluating remaining candidates.
+        pub(crate) fn record_valid(&mut self, xml: SecretString, is_signed: bool) -> bool {
+            self.saw_supported_key = true;
+            let should_store = match &self.best_valid {
+                None => true,
+                Some((_, prev_signed)) => self.prefer_signed && is_signed && !*prev_signed,
+            };
+            if should_store {
+                self.best_valid = Some((xml, is_signed));
+            }
+            !self.constant_candidate_count && (!self.prefer_signed || is_signed)
+        }
+
+        pub(crate) fn record_unsupported_key_method(&mut self, method: String) {
+            self.unsupported_key_method.get_or_insert(method);
+        }
+
+        pub(crate) fn record_other_error(&mut self, err: CryptoError) {
+            self.saw_supported_key = true;
+            if let CryptoError::RandomGenerationFailed(msg) = err {
+                self.last_rng_err = Some(msg);
+            }
+        }
+
+        pub(crate) fn finish(self) -> Result<(SecretString, bool), CryptoError> {
+            if let Some(valid) = self.best_valid {
+                if self.prefer_signed
+                    && !valid.1
+                    && let Some(msg) = self.last_rng_err
+                {
+                    return Err(CryptoError::RandomGenerationFailed(msg));
+                }
+                return Ok(valid);
+            }
+            if let Some(msg) = self.last_rng_err {
+                return Err(CryptoError::RandomGenerationFailed(msg));
+            }
+            if !self.saw_supported_key
+                && let Some(method) = self.unsupported_key_method
+            {
+                return Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method });
+            }
+            Err(CryptoError::DecryptionFailed)
         }
     }
 
@@ -282,7 +339,7 @@ mod xmlenc_ext {
             .as_ref()
             .map_or(&[][..], |ki| ki.encrypted_key.as_slice());
         let sibling = ea.encrypted_key.as_slice();
-        let total = nested.len() + sibling.len();
+        let total = nested.len().saturating_add(sibling.len());
         if total == 0 || total > MAX_ENCRYPTED_KEYS {
             return Err(CryptoError::DecryptionFailed);
         }
@@ -315,10 +372,7 @@ mod xmlenc_ext {
         max_nodes: u32,
         rng: &mut dyn EntropySource,
     ) -> Result<(SecretString, bool), CryptoError> {
-        let mut saw_supported_key = false;
-        let mut unsupported_key_method: Option<String> = None;
-        let mut last_rng_err: Option<String> = None;
-        let mut best_valid: Option<(SecretString, bool)> = None;
+        let mut tracker = DecryptionCandidateTracker::new(constant_candidate_count, prefer_signed);
 
         for candidate in prepared.nested.iter().chain(prepared.sibling.iter()) {
             let Some((cipher_value, em)) = candidate
@@ -350,7 +404,6 @@ mod xmlenc_ext {
 
             match decrypt_assertion_key_info_with_rng(&cipher_value.value, &params, key, rng) {
                 Ok(cek) => {
-                    saw_supported_key = true;
                     let plaintext_res = if is_rsa_1_5 || constant_candidate_count {
                         decrypt_assertion_value_bytes_ct_with_rng(
                             &prepared.decoded_value,
@@ -370,20 +423,18 @@ mod xmlenc_ext {
                         && let Ok(has_sig) =
                             inspect_single_assertion_root_with_limits(&xml, max_depth, max_nodes)
                     {
-                        record_decrypted_candidate(&mut best_valid, (xml, has_sig), prefer_signed);
-                        if !constant_candidate_count && (!prefer_signed || has_sig) {
+                        if tracker.record_valid(xml, has_sig) {
                             break;
                         }
+                    } else {
+                        tracker.record_other_error(CryptoError::DecryptionFailed);
                     }
                 }
                 Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
-                    unsupported_key_method.get_or_insert(method);
+                    tracker.record_unsupported_key_method(method);
                 }
                 Err(err) => {
-                    saw_supported_key = true;
-                    if let CryptoError::RandomGenerationFailed(msg) = err {
-                        last_rng_err = Some(msg);
-                    }
+                    tracker.record_other_error(err);
                     // When evaluating all candidates without early exit, run constant-time
                     // content decryption even on key-unwrap failure so GHASH/AES work does not
                     // distinguish OAEP failure from a mismatched or malformed CEK.
@@ -399,22 +450,7 @@ mod xmlenc_ext {
             }
         }
 
-        if let Some(valid) = best_valid {
-            if prefer_signed
-                && !valid.1
-                && let Some(msg) = last_rng_err
-            {
-                return Err(CryptoError::RandomGenerationFailed(msg));
-            }
-            return Ok(valid);
-        }
-        if let Some(msg) = last_rng_err {
-            return Err(CryptoError::RandomGenerationFailed(msg));
-        }
-        if !saw_supported_key && let Some(method) = unsupported_key_method {
-            return Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method });
-        }
-        Err(CryptoError::DecryptionFailed)
+        tracker.finish()
     }
 }
 
@@ -422,5 +458,5 @@ mod xmlenc_ext {
 pub use xmlenc_ext::EncryptedAssertionExt;
 #[cfg(feature = "sp")]
 pub(crate) use xmlenc_ext::{
-    decrypt_prepared_assertion_xml, prepare_encrypted_assertion, record_decrypted_candidate,
+    DecryptionCandidateTracker, decrypt_prepared_assertion_xml, prepare_encrypted_assertion,
 };

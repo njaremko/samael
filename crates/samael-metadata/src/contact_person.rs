@@ -58,12 +58,9 @@ impl ToXml for ContactPerson {
         let mut root = BytesStart::new(NAME);
         let remd = self.remd_contact_type.as_deref().filter(|s| !s.is_empty());
         match (self.contact_type.as_deref(), remd) {
-            (ct, Some(remd)) => {
+            (_, Some(remd)) => {
                 root.push_attribute(("xmlns:remd", REMD_NAMESPACE));
-                let standard_ct = ct
-                    .filter(|value| is_standard_contact_type(value))
-                    .unwrap_or("other");
-                root.push_attribute(("contactType", standard_ct));
+                root.push_attribute(("contactType", "other"));
                 root.push_attribute(("remd:contactType", remd));
             }
             (Some(ct), None) if !ct.is_empty() && !is_standard_contact_type(ct) => {
@@ -325,5 +322,18 @@ mod tests {
         assert_eq!(parsed, ContactPerson::default());
         assert!(parsed.email_addresses.is_empty());
         assert!(parsed.telephone_numbers.is_empty());
+    }
+
+    #[test]
+    fn remd_contact_type_forces_contact_type_other() {
+        let contact = ContactPerson {
+            contact_type: Some("technical".to_owned()),
+            remd_contact_type: Some(SECURITY_URI.to_owned()),
+            ..ContactPerson::default()
+        };
+        let xml = contact.to_xml().expect("serialize ContactPerson");
+        assert!(xml.contains(r#" contactType="other""#));
+        assert!(!xml.contains(r#" contactType="technical""#));
+        assert!(xml.contains(&format!(r#"remd:contactType="{SECURITY_URI}""#)));
     }
 }

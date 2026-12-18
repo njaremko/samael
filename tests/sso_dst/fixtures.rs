@@ -724,6 +724,23 @@ pub struct ResponseBuildOpts<'a> {
     pub inject_inner_xml_after_issuer: Option<&'a str>,
 }
 
+impl<'a> ResponseBuildOpts<'a> {
+    /// Creates options using `creds` for both outer and inner signatures with optional flags disabled.
+    #[must_use]
+    pub fn new(mode: ResponseMode, creds: &'a SigningCredentials) -> Self {
+        Self {
+            mode,
+            outer_creds: creds,
+            inner_creds: creds,
+            use_sha1_sig: false,
+            use_sha1_digest: false,
+            enc: None,
+            add_extra_xml_comments: false,
+            inject_inner_xml_after_issuer: None,
+        }
+    }
+}
+
 /// Result of constructing a deterministic SAML `Response`.
 #[derive(Clone)]
 pub struct BuiltResponse {
@@ -1010,7 +1027,7 @@ pub fn wrap_in_entities_descriptor(
         extensions: None,
         descriptors: entities
             .into_iter()
-            .map(EntityDescriptorType::EntityDescriptor)
+            .map(|ed| EntityDescriptorType::EntityDescriptor(Box::new(ed)))
             .collect(),
     }
 }

@@ -109,6 +109,10 @@ impl<W> XmlWriter<W> {
 
 /// Streams a SAML2 or metadata value directly into a single [`XmlWriter`].
 ///
+/// [`XmlWriter`] is intentionally opaque (it exposes no public element-writing methods), so
+/// external crates can consume `ToXml` or implement delegating wrappers rather than emit custom
+/// XML elements from scratch.
+///
 /// Implementations must NOT emit an XML declaration (`<?xml ...?>`); callers
 /// that need a standalone document declaration should call [`ToXml::to_xml_document`],
 /// [`ToXml::to_writer_document`], or [`ToXml::write_xml_document`]. All leaf text values
@@ -361,9 +365,9 @@ macro_rules! define_field_enum {
 macro_rules! impl_xml_struct_deserialize {
     (
         for $ty:ident ($expecting_field:literal, $expecting_struct:literal) {
-            $(req { $($req_xml:literal => $req_field:ident),* $(,)? })?
-            $(opt { $($opt_xml:literal => $opt_field:ident),* $(,)? })?
-            $(vec { $($vec_xml:literal => $vec_field:ident),* $(,)? })?
+            $(req { $($req_xml:literal => $req_field:ident $([$req_kind:ident])?),* $(,)? })?
+            $(opt { $($opt_xml:literal => $opt_field:ident $([$opt_kind:ident])?),* $(,)? })?
+            $(vec { $($vec_xml:literal => $vec_field:ident $([max = $vec_max:expr])?),* $(,)? })?
             $(non_empty_vec { $($nev_xml:literal => $nev_field:ident),* $(,)? })?
         }
     ) => {
@@ -410,24 +414,39 @@ macro_rules! impl_xml_struct_deserialize {
                             match field {
                                 $($(
                                     Field::$req_field => {
-                                        $crate::traits::set_unique_field(
-                                            &mut $req_field,
-                                            &mut map,
-                                            $req_xml,
+                                        $crate::impl_xml_struct_deserialize!(
+                                            @set_unique $req_field,
+                                            map,
+                                            $req_xml
+                                            $(, $req_kind)?
                                         )?;
                                     }
                                 )*)?
                                 $($(
                                     Field::$opt_field => {
-                                        $crate::traits::set_unique_field(
-                                            &mut $opt_field,
-                                            &mut map,
-                                            $opt_xml,
+                                        $crate::impl_xml_struct_deserialize!(
+                                            @set_unique $opt_field,
+                                            map,
+                                            $opt_xml
+                                            $(, $opt_kind)?
                                         )?;
                                     }
                                 )*)?
                                 $($(
                                     Field::$vec_field => {
+                                        $(
+                                            if $vec_field.len() >= $vec_max {
+                                                return ::core::result::Result::Err(
+                                                    ::serde::de::Error::custom(
+                                                        ::core::format_args!(
+                                                            "too many `{}` elements (maximum {})",
+                                                            $vec_xml,
+                                                            $vec_max
+                                                        ),
+                                                    ),
+                                                );
+                                            }
+                                        )?
                                         $vec_field.push(map.next_value()?);
                                     }
                                 )*)?
@@ -466,6 +485,12 @@ macro_rules! impl_xml_struct_deserialize {
                 deserializer.deserialize_struct(::core::stringify!($ty), FIELDS, StructVisitor)
             }
         }
+    };
+    (@set_unique $slot:ident, $map:ident, $xml:literal) => {
+        $crate::traits::set_unique_field(&mut $slot, &mut $map, $xml)
+    };
+    (@set_unique $slot:ident, $map:ident, $xml:literal, timestamp) => {
+        $crate::timing::set_unique_saml_timestamp(&mut $slot, &mut $map, $xml)
     };
 }
 
@@ -1336,10 +1361,17 @@ pub fn is_xml_whitespace(bytes: &[u8]) -> bool {
     bytes.iter().copied().all(is_xml_ws_byte)
 }
 
-/// Returns the trimmed string slice when `value` is `Some` and non-empty after trimming.
+/// Trims leading and trailing XML 1.0 whitespace (`#x20`, `#x9`, `#xD`, `#xA`) from `s`.
+#[must_use]
+pub fn trim_xml_ws(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+/// Returns the trimmed string slice when `value` is `Some` and non-empty after trimming XML 1.0
+/// whitespace.
 #[doc(hidden)]
 pub fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty())
+    value.map(trim_xml_ws).filter(|s| !s.is_empty())
 }
 
 /// Returns `true` if a metadata `protocolSupportEnumeration` attribute is omitted
@@ -1900,6 +1932,11 @@ mod tests {
         assert!(!is_xml_whitespace(b"\x0c"));
         assert_eq!(non_empty_trimmed(Some("  hi \n")), Some("hi"));
         assert_eq!(non_empty_trimmed(Some("  ")), None);
+        assert_eq!(
+            non_empty_trimmed(Some("\u{00A0}hi\u{00A0}")),
+            Some("\u{00A0}hi\u{00A0}")
+        );
+        assert_eq!(non_empty_trimmed(Some("\u{00A0}")), Some("\u{00A0}"));
         assert!(supports_saml2_protocol(None));
         assert!(supports_saml2_protocol(Some(SAML_PROTOCOL_NS)));
         assert!(!supports_saml2_protocol(Some("")));
@@ -2829,6 +2866,10 @@ mod tests {
         let val_ref = &val;
         ToXml::write_xml_document(&val_ref, &mut xw).unwrap();
         assert_eq!(String::from_utf8(xw.into_inner()).unwrap(), doc);
+
+        struct NotDebug;
+        let writer = XmlWriter::new(NotDebug);
+        assert_eq!(format!("{writer:?}"), "XmlWriter { .. }");
     }
 
     #[test]
@@ -3051,6 +3092,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!((node_count, max_depth), (4, 2));
+
+        // Text, comments, processing instructions, and CDATA do not count toward `node_count`.
+        let with_misc = format!(
+            r#"<Req xmlns="{SAML_PROTOCOL_NS}">text<!--comment--><?pi x?><A><![CDATA[...]]></A></Req>"#
+        );
+        let (_, node_count, max_depth) =
+            deserialize_xml_bounded_strict_root::<Req>(&with_misc, limit, locals, SAML_PROTOCOL_NS)
+                .unwrap();
+        assert_eq!((node_count, max_depth), (3, 2));
 
         // Reject missing/wrong root namespace (including `xmlns=""` and `xml:`).
         for bad_ns in [

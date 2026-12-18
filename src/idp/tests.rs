@@ -493,7 +493,7 @@ fn test_too_many_embedded_certificates_and_bounds_rejected() {
         UnverifiedAuthnRequest::from_xml(&bad_cert)
             .unwrap()
             .verify_self_signed(&SignaturePolicy::default()),
-        Err(Error::InvalidCertificateEncoding)
+        Err(Error::InvalidCertificateEncoding(_))
     ));
 }
 
@@ -1666,7 +1666,7 @@ fn test_sp_metadata_from_descriptor_maps_invalid_certificate_encoding() {
         assert!(
             matches!(
                 SpMetadata::from_descriptor(descriptor),
-                Err(Error::InvalidCertificateEncoding)
+                Err(Error::InvalidCertificateEncoding(_))
             ),
             "expected InvalidCertificateEncoding for {bad_cert:?}"
         );
@@ -2591,17 +2591,18 @@ fn test_redirect_security_rejections() {
             if actual == xml.len() && max == xml.len() - 1
     ));
 
-    // Raw `+` and `%20` in SAMLRequest are rejected.
-    let with_plus = format!("{dest}?SAMLRequest=abc+def=");
-    assert!(matches!(
-        UnverifiedAuthnRequest::from_redirect_url(&with_plus),
-        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(_)))
-    ));
-    let with_space = format!("{dest}?SAMLRequest=abc%20def=");
-    assert!(matches!(
-        UnverifiedAuthnRequest::from_redirect_url(&with_space),
-        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(_)))
-    ));
+    // Raw `+` and `%20` in an otherwise valid SAMLRequest are rejected.
+    for sep in ["+", "%20"] {
+        let with_ws = format!("{dest}?SAMLRequest={sep}{encoded_req}");
+        assert!(
+            matches!(
+                UnverifiedAuthnRequest::from_redirect_url(&with_ws),
+                Err(Error::ParseAuthnRequest(ParseError::InvalidValue(ref msg)))
+                    if msg.contains("unexpected whitespace")
+            ),
+            "expected unexpected whitespace error for {sep}"
+        );
+    }
 
     // Embedded <ds:Signature> rejected per SAML Bindings §3.4.4.1 (use a real signed
     // AuthnRequest so deserialization reaches the `request.signature.is_some()` check).
@@ -2882,7 +2883,8 @@ fn test_redirect_edge_cases_and_bounds() {
     );
     assert!(matches!(
         UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest={trailing_param}")),
-        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(_)))
+        Err(Error::ParseAuthnRequest(ParseError::InvalidValue(ref msg)))
+            if msg.contains("trailing data")
     ));
 
     // Unbound descendant prefix and unbound attribute prefix rejected.
@@ -2989,10 +2991,13 @@ fn test_redirect_edge_cases_and_bounds() {
     for pct in ["%09", "%0A", "%0D", "%0C"] {
         assert!(
             matches!(
-                UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest=abc{pct}def=")),
-                Err(Error::ParseAuthnRequest(_))
+                UnverifiedAuthnRequest::from_redirect_query(&format!(
+                    "SAMLRequest={pct}{encoded_req}"
+                )),
+                Err(Error::ParseAuthnRequest(ParseError::InvalidValue(ref msg)))
+                    if msg.contains("unexpected whitespace")
             ),
-            "expected ParseAuthnRequest for {pct}"
+            "expected unexpected whitespace error for {pct}"
         );
     }
     for lit in ['\x0c', '\t', '\n', '\r'] {
@@ -3181,4 +3186,153 @@ fn test_sp_signed_redirect_into_idp_typestate() {
     assert_eq!(validated_dq.id, "_sp_req_1");
     assert_eq!(validated_dq.raw_relay_state(), Some("r"));
     assert!(validated_dq.is_redirect());
+}
+
+#[test]
+fn test_r13_redirect_limits_ed25519_has_signature_cert_cap_and_hash() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use samael_crypto::UrlVerifierError;
+
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let ec_key = PrivateKey::from_pem(EC_KEY_PEM).unwrap();
+    let ec_cert = Certificate::from_der(EC_CERT_DER).unwrap();
+    let policy = SignaturePolicy::default();
+    let dest = "https://idp.example.com/sso";
+    let xml = sample_redirect_authn_request_xml(now);
+    let encoded_req = encode_redirect_param(xml.as_bytes());
+    let unsigned_url = format!("{dest}?SAMLRequest={encoded_req}");
+    let signed_url = samael_crypto::sign_url(&unsigned_url, &ec_key).unwrap();
+
+    // Verify-time raw_payload + raw_relay_state > policy.max_xml_bytes while xml_len <= max_xml_bytes.
+    let relay = "r".repeat(xml.len().saturating_sub(encoded_req.len()) + 1);
+    assert!(encoded_req.len() + relay.len() > xml.len());
+    let signed_with_relay = samael_crypto::sign_url(
+        &format!("{dest}?SAMLRequest={encoded_req}&RelayState={relay}"),
+        &ec_key,
+    )
+    .unwrap();
+    let policy_exact_xml = SignaturePolicy::default().with_max_xml_bytes(xml.len());
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&signed_with_relay)
+            .unwrap()
+            .verify_with_cert(&ec_cert, &policy_exact_xml),
+        Err(Error::RedirectVerification(
+            UrlVerifierError::InvalidRedirectUrl(_)
+        ))
+    ));
+
+    // Ed25519-only SpMetadata: unsigned -> NoSignature, signed -> UnsupportedKeyAlgorithm.
+    const ED25519_CERT_B64: &str = "MIHaMIGNoAMCAQICAQEwBQYDK2VwMBcxFTATBgNVBAMMDGVkMjU1MTktdGVzdDAeFw0yNTAxMDEwMDAwMDBaFw00OTEyMzEyMzU5NTlaMBcxFTATBgNVBAMMDGVkMjU1MTktdGVzdDAqMAUGAytlcAMhAEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCMAUGAytlcANBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let ed_cert = Certificate::from_base64(ED25519_CERT_B64).unwrap();
+    let ed_sp = sp_metadata_with_certs(&[&ed_cert]);
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&unsigned_url)
+            .unwrap()
+            .verify_with_sp_at(&ed_sp, &policy, now),
+        Err(Error::NoSignature)
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&signed_url)
+            .unwrap()
+            .verify_with_sp_at(&ed_sp, &policy, now),
+        Err(Error::RedirectVerification(UrlVerifierError::Crypto(
+            CryptoError::UnsupportedKeyAlgorithm { ref oid }
+        ))) if oid == "1.3.101.112"
+    ));
+
+    // has_signature() and into_unverified_request().
+    let unsigned_xml_req = UnverifiedAuthnRequest::from_xml(&xml).unwrap();
+    assert!(!unsigned_xml_req.has_signature());
+    assert_eq!(
+        unsigned_xml_req.into_unverified_request().id,
+        "_req_redirect_1"
+    );
+
+    let signed_xml = crate::AuthnRequestSignExt::to_signed_xml(
+        &AuthnRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES).unwrap(),
+        &SigningCredentials::new(ec_key, ec_cert.clone()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        UnverifiedAuthnRequest::from_xml(&signed_xml)
+            .unwrap()
+            .has_signature()
+    );
+
+    assert!(
+        !UnverifiedAuthnRequest::from_redirect_url(&unsigned_url)
+            .unwrap()
+            .has_signature()
+    );
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_url(&format!(
+            "{unsigned_url}&SigAlg=http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha256"
+        ))
+        .unwrap()
+        .has_signature()
+    );
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_url(&format!("{unsigned_url}&Signature=AAAA"))
+            .unwrap()
+            .has_signature()
+    );
+    assert!(
+        UnverifiedAuthnRequest::from_redirect_url(&signed_url)
+            .unwrap()
+            .has_signature()
+    );
+
+    // SpMetadata::from_descriptor rejects > 128 signing certs and deduplicates within a descriptor.
+    let ec_b64 = ec_cert.to_base64();
+    let too_many_certs: String = (0..129)
+        .map(|_| format!("<ds:X509Certificate>{ec_b64}</ds:X509Certificate>"))
+        .collect();
+    let too_many_xml = format!(
+        r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.com"><md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}"><md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data>{too_many_certs}</ds:X509Data></ds:KeyInfo></md:KeyDescriptor></md:SPSSODescriptor></md:EntityDescriptor>"#
+    );
+    let too_many_desc: EntityDescriptor = too_many_xml.parse().unwrap();
+    assert!(matches!(
+        SpMetadata::from_descriptor(too_many_desc),
+        Err(Error::TooManyCertificates {
+            actual: 129,
+            max: 128
+        })
+    ));
+
+    let dedup_128 = sp_metadata_with_certs(&vec![&ec_cert; 128]);
+    assert_eq!(dedup_128.signing_certs().unwrap(), vec![ec_cert.clone()]);
+
+    let other_cert = Certificate::from_der(SP_CERT_DER).unwrap();
+    let dedup_sp = sp_metadata_with_certs(&[&ec_cert, &other_cert, &ec_cert]);
+    assert_eq!(
+        dedup_sp.signing_certs().unwrap(),
+        vec![ec_cert.clone(), other_cert]
+    );
+
+    // Hash on SelfSignedAuthnRequest, VerifiedAuthnRequest, and ValidatedAuthnRequest.
+    let sp = sp_metadata_with_certs(&[&ec_cert]);
+    let self_signed = UnverifiedAuthnRequest::from_xml(&signed_xml)
+        .unwrap()
+        .verify_self_signed(&policy)
+        .unwrap();
+    assert_eq!(hash_of(&self_signed), hash_of(&self_signed.clone()));
+
+    let verified = UnverifiedAuthnRequest::from_xml(&signed_xml)
+        .unwrap()
+        .verify_with_sp_at(&sp, &policy, now)
+        .unwrap();
+    assert_eq!(hash_of(&verified), hash_of(&verified.clone()));
+
+    let validated = verified
+        .validate_at(&sp, dest, samael_core::timing::TimingPolicy::default(), now)
+        .unwrap();
+    assert_eq!(hash_of(&validated), hash_of(&validated.clone()));
 }

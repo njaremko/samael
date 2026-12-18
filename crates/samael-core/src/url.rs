@@ -137,6 +137,7 @@ pub fn validate_http_url(input: &str) -> Result<ParsedHttpUrl<'_>, UrlError> {
     if tail
         .bytes()
         .any(|b| b >= 0x80 || matches!(b, b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'^'))
+        || fragment.is_some_and(|frag| frag.contains('#'))
     {
         return Err(UrlError::InvalidCharacter);
     }
@@ -223,11 +224,10 @@ pub fn append_query_params(url: &str, params: &str) -> String {
     out
 }
 
-/// Percent-encodes `input` per RFC 3986 with uppercase hex, leaving unreserved characters
-/// (`A-Za-z0-9-._~`) unchanged.
-#[must_use]
-pub fn rfc3986_percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Appends `input` percent-encoded per RFC 3986 with uppercase hex to `out`, leaving unreserved
+/// characters (`A-Za-z0-9-._~`) unchanged.
+#[doc(hidden)]
+pub fn rfc3986_percent_encode_into(input: &str, out: &mut String) {
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(byte as char);
@@ -237,6 +237,14 @@ pub fn rfc3986_percent_encode(input: &str) -> String {
             out.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
         }
     }
+}
+
+/// Percent-encodes `input` per RFC 3986 with uppercase hex, leaving unreserved characters
+/// (`A-Za-z0-9-._~`) unchanged.
+#[must_use]
+pub fn rfc3986_percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    rfc3986_percent_encode_into(input, &mut out);
     out
 }
 
@@ -486,6 +494,8 @@ mod tests {
             "https://example.com/a|b",
             "https://example.com?a=^",
             "https://example.com#a>b",
+            "https://example.com/a#b#c",
+            "https://example.com/a##",
         ] {
             assert_eq!(validate_http_url(bad_char), Err(UrlError::InvalidCharacter));
         }
@@ -545,6 +555,9 @@ mod tests {
             rfc3986_percent_encode("Az09-._~ /'é"),
             "Az09-._~%20%2F%27%C3%A9"
         );
+        let mut buf = String::from("k=");
+        rfc3986_percent_encode_into("a b/c", &mut buf);
+        assert_eq!(buf, "k=a%20b%2Fc");
         assert_eq!(percent_decode_form_strict("plain").unwrap(), "plain");
         assert_eq!(
             percent_decode_form_strict("hello+world%21%2f%c3%A9").unwrap(),

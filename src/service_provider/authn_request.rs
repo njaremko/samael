@@ -8,11 +8,11 @@ use samael_core::cert_encoding::encode_base64_compact;
 use samael_core::traits::{ToXml, XmlWriter};
 use samael_core::url::{
     ParsedHttpUrl, QueryParamError, append_query_params, for_each_decoded_query_param,
-    is_reserved_saml_param_ignore_ascii_case, rfc3986_percent_encode, validate_http_url,
+    is_reserved_saml_param_ignore_ascii_case, rfc3986_percent_encode_into, validate_http_url,
 };
 use samael_crypto::{
     EntropySource, PrivateKey, SignaturePolicy, SigningCredentials, SystemRng, default_policy,
-    sign_url, sign_url_with_rng,
+    sign_url, sign_url_with_alg_policy_and_rng,
 };
 use samael_schema::AuthnRequest;
 
@@ -46,10 +46,8 @@ fn require_destination(req: &AuthnRequest) -> Result<(&str, ParsedHttpUrl<'_>), 
 }
 
 fn reject_existing_saml_params(query: &str) -> Result<(), Error> {
-    for_each_decoded_query_param(query, |raw_name, decoded_name, _| {
-        if is_reserved_saml_param_ignore_ascii_case(raw_name)
-            || is_reserved_saml_param_ignore_ascii_case(decoded_name)
-        {
+    for_each_decoded_query_param(query, |_raw_name, decoded_name, _| {
+        if is_reserved_saml_param_ignore_ascii_case(decoded_name) {
             return Err(decoded_name.to_owned());
         }
         Ok(())
@@ -61,8 +59,7 @@ fn reject_existing_saml_params(query: &str) -> Result<(), Error> {
     })
 }
 
-pub(super) fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn push_html_escaped(input: &str, out: &mut String) {
     for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -75,6 +72,12 @@ pub(super) fn html_escape(input: &str) -> String {
             _ => out.push(ch),
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_html_escaped(input, &mut out);
     out
 }
 
@@ -86,29 +89,27 @@ fn build_post_payload(dest: &str, xml: &str, relay_state: &str) -> PostBinding {
     }
 }
 
-fn render_post_form(binding: &PostBinding) -> String {
-    let escaped_dest = html_escape(&binding.action);
-    let encoded = &binding.saml_request;
-    let relay_state_input = match binding.relay_state.as_deref() {
-        None => String::new(),
-        Some(relay_state) => format!(
-            "\n                <input type=\"hidden\" name=\"RelayState\" value=\"{}\" />",
-            html_escape(relay_state)
-        ),
-    };
+fn render_post_form(action: &str, saml_request: &str, relay_state: Option<&str>) -> String {
+    const PREFIX: &str = "\n            <form method=\"post\" action=\"";
+    const MID: &str = "\" id=\"SAMLRequestForm\">\n                <input type=\"hidden\" name=\"SAMLRequest\" value=\"";
+    const RELAY_PREFIX: &str =
+        "\" />\n                <input type=\"hidden\" name=\"RelayState\" value=\"";
+    const SUFFIX: &str = "\" />\n                <input id=\"SAMLSubmitButton\" type=\"submit\" value=\"Submit\" />\n            </form>\n            <script>\n                document.getElementById('SAMLSubmitButton').style.visibility=\"hidden\";\n                document.getElementById('SAMLRequestForm').submit();\n            </script>\n        ";
 
-    format!(
-        r#"
-            <form method="post" action="{escaped_dest}" id="SAMLRequestForm">
-                <input type="hidden" name="SAMLRequest" value="{encoded}" />{relay_state_input}
-                <input id="SAMLSubmitButton" type="submit" value="Submit" />
-            </form>
-            <script>
-                document.getElementById('SAMLSubmitButton').style.visibility="hidden";
-                document.getElementById('SAMLRequestForm').submit();
-            </script>
-        "#
-    )
+    let relay_len = relay_state.map_or(0, |rs| RELAY_PREFIX.len() + rs.len());
+    let mut out = String::with_capacity(
+        PREFIX.len() + action.len() + MID.len() + saml_request.len() + relay_len + SUFFIX.len(),
+    );
+    out.push_str(PREFIX);
+    push_html_escaped(action, &mut out);
+    out.push_str(MID);
+    out.push_str(saml_request);
+    if let Some(relay_state) = relay_state {
+        out.push_str(RELAY_PREFIX);
+        push_html_escaped(relay_state, &mut out);
+    }
+    out.push_str(SUFFIX);
+    out
 }
 
 /// Extension methods for encoding an [`AuthnRequest`] using SAML 2.0 HTTP-POST or
@@ -238,12 +239,11 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
         policy: &SignaturePolicy,
     ) -> Result<String, Error>;
 
-    /// Like the 5-argument [`Self::signed_redirect_with`] (taking explicit `alg` and `policy`,
-    /// rather than [`Self::signed_redirect`]), drawing any required signing randomness from `rng`
-    /// instead of [`SystemRng`].
+    /// Like [`Self::signed_redirect_with`], signing with explicit `alg` and `policy` while
+    /// drawing any required signing randomness from `rng` instead of [`SystemRng`].
     ///
     /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
-    fn signed_redirect_with_rng<R: EntropySource + ?Sized>(
+    fn signed_redirect_with_alg_policy_and_rng<R: EntropySource + ?Sized>(
         &self,
         relay_state: &str,
         private_key: &PrivateKey,
@@ -298,7 +298,11 @@ impl AuthnRequestBindingExt for AuthnRequest {
     }
 
     fn post(&self, relay_state: &str) -> Result<String, Error> {
-        Ok(render_post_form(&self.post_payload(relay_state)?))
+        let (dest, _) = require_destination(self)?;
+        let xml = self.to_xml_document()?;
+        let encoded = encode_base64_compact(xml.as_bytes());
+        let relay = (!relay_state.is_empty()).then_some(relay_state);
+        Ok(render_post_form(dest, &encoded, relay))
     }
 
     fn signed_post(&self, relay_state: &str, creds: &SigningCredentials) -> Result<String, Error> {
@@ -321,9 +325,12 @@ impl AuthnRequestBindingExt for AuthnRequest {
         policy: &SignaturePolicy,
         rng: &mut R,
     ) -> Result<String, Error> {
-        Ok(render_post_form(
-            &self.signed_post_payload_with_policy_and_rng(relay_state, creds, policy, rng)?,
-        ))
+        let (dest, _) = require_destination(self)?;
+        let mut rng = rng;
+        let signed = crate::ext::sign_authn_request_xml(self, creds, policy, true, &mut rng)?;
+        let encoded = encode_base64_compact(signed.as_bytes());
+        let relay = (!relay_state.is_empty()).then_some(relay_state);
+        Ok(render_post_form(dest, &encoded, relay))
     }
 
     fn redirect(&self, relay_state: &str) -> Result<String, Error> {
@@ -344,11 +351,17 @@ impl AuthnRequestBindingExt for AuthnRequest {
         let compressed = encoder.finish()?;
         let encoded = encode_base64_compact(&compressed);
 
-        let mut params = String::from("SAMLRequest=");
-        params.push_str(&rfc3986_percent_encode(&encoded));
+        let relay_len = if relay_state.is_empty() {
+            0
+        } else {
+            "&RelayState=".len() + relay_state.len()
+        };
+        let mut params = String::with_capacity("SAMLRequest=".len() + encoded.len() + relay_len);
+        params.push_str("SAMLRequest=");
+        rfc3986_percent_encode_into(&encoded, &mut params);
         if !relay_state.is_empty() {
             params.push_str("&RelayState=");
-            params.push_str(&rfc3986_percent_encode(relay_state));
+            rfc3986_percent_encode_into(relay_state, &mut params);
         }
 
         Ok(append_query_params(dest, &params))
@@ -366,10 +379,16 @@ impl AuthnRequestBindingExt for AuthnRequest {
         alg: SignatureAlgorithm,
         policy: &SignaturePolicy,
     ) -> Result<String, Error> {
-        self.signed_redirect_with_rng(relay_state, private_key, alg, policy, &mut SystemRng)
+        self.signed_redirect_with_alg_policy_and_rng(
+            relay_state,
+            private_key,
+            alg,
+            policy,
+            &mut SystemRng,
+        )
     }
 
-    fn signed_redirect_with_rng<R: EntropySource + ?Sized>(
+    fn signed_redirect_with_alg_policy_and_rng<R: EntropySource + ?Sized>(
         &self,
         relay_state: &str,
         private_key: &PrivateKey,
@@ -378,6 +397,12 @@ impl AuthnRequestBindingExt for AuthnRequest {
         rng: &mut R,
     ) -> Result<String, Error> {
         let unsigned = self.redirect(relay_state)?;
-        Ok(sign_url_with_rng(&unsigned, private_key, alg, policy, rng)?)
+        Ok(sign_url_with_alg_policy_and_rng(
+            &unsigned,
+            private_key,
+            alg,
+            policy,
+            rng,
+        )?)
     }
 }

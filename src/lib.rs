@@ -6,7 +6,7 @@
     doc = "A pure-Rust SAML 2.0 library."
 )]
 
-pub use samael_core::{algorithms, attribute, ns, signature, timing, traits};
+pub use samael_core::{algorithms, attribute, ns, signature, timing, traits, url};
 
 /// XMLDSig and XML-Enc `KeyInfo` AST types.
 pub mod key_info {
@@ -51,7 +51,7 @@ pub use samael_crypto::{
     Certificate, CryptoError, EntropyError, EntropySource, KeyAlgorithm, KeySpec, PrivateKey,
     PublicKey, SecretBytes, SecretString, SignaturePolicy, SigningCredentials, SystemRng,
     UrlVerifier, UrlVerifierError, VerifiedRedirectQuery, VerifiedXml, sign_url, sign_url_with,
-    sign_url_with_rng, sign_xml, sign_xml_with_rng, verify_and_extract_self_signed,
+    sign_url_with_alg_policy_and_rng, sign_xml, sign_xml_with_rng, verify_and_extract_self_signed,
     verify_and_extract_signed,
 };
 

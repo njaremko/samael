@@ -15,7 +15,9 @@ use crate::{Assertion, EncryptedAssertion, Issuer, Status};
 const NAME: &str = "saml2p:Response";
 const SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 
-/// SAML 2.0 `<saml2p:Response>` protocol message carrying a status and optional assertions.
+/// SAML 2.0 `<saml2p:Response>` protocol message carrying a status and an optional assertion.
+///
+/// Only a single `<saml2:Assertion>` or `<saml2:EncryptedAssertion>` is supported per `Response`.
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Response {
     /// Unique XML identifier for this response (`ID`).
@@ -28,7 +30,10 @@ pub struct Response {
     #[serde(rename = "@Version")]
     pub version: String,
     /// UTC timestamp when the response was issued (`IssueInstant`).
-    #[serde(rename = "@IssueInstant")]
+    #[serde(
+        rename = "@IssueInstant",
+        deserialize_with = "samael_core::timing::deserialize_saml_timestamp"
+    )]
     pub issue_instant: Timestamp,
     /// URI indicating the intended recipient address of this response (`Destination`).
     #[serde(rename = "@Destination")]

@@ -266,7 +266,7 @@ impl_xml_struct_deserialize! {
             "EncryptedData" => data,
         }
         vec {
-            "EncryptedKey" => encrypted_key,
+            "EncryptedKey" => encrypted_key [max = MAX_ENCRYPTED_KEYS],
         }
     }
 }
@@ -309,6 +309,16 @@ impl ToXml for EncryptedAssertion {
             .inner_mut()
             .write_event(Event::End(BytesEnd::new(NAME)))?;
         Ok(())
+    }
+
+    fn xml_size_hint(&self) -> usize {
+        self.data
+            .as_ref()
+            .and_then(|d| d.cipher_data.as_ref())
+            .and_then(|c| c.cipher_value.as_ref())
+            .map_or(0, |v| v.value.len())
+            .saturating_add(1024)
+            .clamp(512, 1024 * 1024)
     }
 }
 
@@ -636,6 +646,39 @@ mod test {
         )
         .expect("failed to parse empty CipherValue");
         assert_eq!(cv.value, "");
+    }
+
+    #[test]
+    fn test_encrypted_assertion_key_limit_and_size_hint() {
+        let keys_ok = "<xenc:EncryptedKey/>".repeat(MAX_ENCRYPTED_KEYS);
+        let ok_xml = format!(
+            r#"<saml2:EncryptedAssertion xmlns:saml2="{SAML_ASSERTION_NS}" xmlns:xenc="{XML_ENC_NS}">{keys_ok}</saml2:EncryptedAssertion>"#
+        );
+        let parsed: EncryptedAssertion = deserialize_xml(&ok_xml).unwrap();
+        assert_eq!(parsed.encrypted_key.len(), MAX_ENCRYPTED_KEYS);
+        assert_eq!(parsed.xml_size_hint(), 1024);
+
+        let keys_over = "<xenc:EncryptedKey/>".repeat(MAX_ENCRYPTED_KEYS + 1);
+        let over_xml = format!(
+            r#"<saml2:EncryptedAssertion xmlns:saml2="{SAML_ASSERTION_NS}" xmlns:xenc="{XML_ENC_NS}">{keys_over}</saml2:EncryptedAssertion>"#
+        );
+        assert!(matches!(
+            deserialize_xml::<EncryptedAssertion>(&over_xml),
+            Err(ParseError::Xml(ref msg)) if msg.contains("EncryptedKey")
+        ));
+
+        let large = EncryptedAssertion {
+            data: Some(EncryptedData {
+                cipher_data: Some(CipherData {
+                    cipher_value: Some(CipherValue {
+                        value: "A".repeat(1024 * 1024),
+                    }),
+                }),
+                ..EncryptedData::default()
+            }),
+            encrypted_key: Vec::new(),
+        };
+        assert_eq!(large.xml_size_hint(), 1024 * 1024);
     }
 
     #[test]

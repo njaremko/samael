@@ -103,9 +103,10 @@ impl SigningCredentials {
         now: Timestamp,
         rng: &mut dyn EntropySource,
     ) -> Result<Self, CryptoError> {
-        validate_self_signed_params(params, now)?;
+        let validated = validate_self_signed_params(params, now)?;
         let private_key = PrivateKey::generate_with_rng(spec, rng)?;
-        let certificate = Certificate::self_signed_at_with_rng(&private_key, params, now, rng)?;
+        let certificate =
+            Certificate::self_signed_validated_with_rng(&private_key, validated, rng)?;
         Ok(Self::from_validated(private_key, certificate))
     }
 
@@ -223,5 +224,46 @@ mod tests {
         );
         let via_slice = base.with_intermediates(std::slice::from_ref(&inter_1));
         assert_eq!(via_slice.intermediates(), &[inter_1]);
+    }
+
+    #[cfg(feature = "cert-builder")]
+    #[test]
+    fn generate_self_signed_rejects_invalid_params_before_consuming_entropy() {
+        use crate::rng::EntropyError;
+
+        struct CountingRng {
+            calls: usize,
+        }
+
+        impl EntropySource for CountingRng {
+            fn fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), EntropyError> {
+                self.calls += 1;
+                Err(EntropyError::new("unexpected entropy request"))
+            }
+        }
+
+        let now: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+        let pre_epoch: Timestamp = "1969-12-31T23:59:59Z".parse().unwrap();
+        let cases = [
+            (CertificateParams::new("", "issuer.example.com", 30), now),
+            (CertificateParams::new("subject.example.com", "", 30), now),
+            (
+                CertificateParams::new("subject.example.com", "issuer.example.com", 30),
+                pre_epoch,
+            ),
+        ];
+
+        for (params, ts) in cases {
+            let mut rng = CountingRng { calls: 0 };
+            let err = SigningCredentials::generate_self_signed_at_with_rng(
+                KeySpec::EcP256,
+                &params,
+                ts,
+                &mut rng,
+            )
+            .unwrap_err();
+            assert!(matches!(err, CryptoError::CertificateBuildFailed { .. }));
+            assert_eq!(rng.calls, 0);
+        }
     }
 }

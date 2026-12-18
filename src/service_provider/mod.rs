@@ -438,7 +438,7 @@ impl ServiceProvider {
     ///
     /// Returns `None` if the IdP's `EntityDescriptor` is expired at `now`, and skips expired
     /// `IDPSSODescriptor`s. Returns the raw, unvalidated `Location` attribute string from
-    /// metadata; callers should validate it (for example with `samael_core::url::validate_http_url`)
+    /// metadata; callers should validate it (for example with `crate::url::validate_http_url`)
     /// before treating it as a safe navigation target.
     #[must_use]
     pub fn idp_slo_url_at(&self, binding: Binding, now: Timestamp) -> Option<&str> {
@@ -539,7 +539,6 @@ impl ServiceProvider {
             protocol_binding: Some(HTTP_POST_BINDING.to_owned()),
             id,
             issue_instant: now,
-            version: "2.0".to_owned(),
             issuer: Some(Issuer {
                 format: Some(NAMEID_FORMAT_ENTITY.to_owned()),
                 value: Some(cfg.entity_id.clone()),

@@ -4,6 +4,7 @@
 //! Pure-Rust cryptography, X.509 handling, C14N 1.0, XMLDSig, HTTP-Redirect signing,
 //! and optional XML-Enc support for `samael`.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 mod credentials;
@@ -35,7 +36,7 @@ pub use samael_core::ns::{
     XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_ELEMENT_TYPE, XMLENC_RSA_1_5,
     XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
 };
-pub use samael_core::url::{percent_decode_form_strict, rfc3986_percent_encode};
+pub use samael_core::url::{UrlError, percent_decode_form_strict, rfc3986_percent_encode};
 
 pub use crate::credentials::SigningCredentials;
 pub use crate::error::{CryptoError, UrlVerifierError};
@@ -52,7 +53,7 @@ pub use crate::url_verification::{
     verify_redirect_request_parts,
 };
 pub use crate::url_verification::{
-    UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with, sign_url_with_rng,
+    UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with, sign_url_with_alg_policy_and_rng,
 };
 pub use crate::x509::Certificate;
 #[cfg(feature = "cert-builder")]
@@ -308,8 +309,8 @@ pub struct VerifiedXml {
     pub(crate) xml: String,
     pub(crate) root_was_signed: bool,
     pub(crate) matched_cert_index: usize,
-    pub(crate) root_local_name: String,
-    pub(crate) root_namespace: Option<String>,
+    pub(crate) root_local_name: Cow<'static, str>,
+    pub(crate) root_namespace: Option<Cow<'static, str>>,
     pub(crate) has_encrypted_assertion: bool,
     pub(crate) has_signed_direct_assertion: bool,
 }
@@ -389,6 +390,10 @@ pub struct KeyTransportParams<'a> {
     /// Optional OAEP digest algorithm URI (from `<ds:DigestMethod Algorithm="..."/>`).
     pub digest_method: Option<&'a str>,
     /// Optional `<xenc:OAEPparams>` value (currently rejected when `Some`, including empty).
+    ///
+    /// Note that `EncryptedAssertionExt` (in the root `samael` crate) normalizes whitespace-only
+    /// `<xenc:OAEPparams>` to `None` on RSA-OAEP while still passing it through (and rejecting it)
+    /// on `xmlenc#rsa-1_5`.
     pub oaep_params: Option<&'a str>,
     /// Optional XML-Enc 1.1 MGF algorithm URI (from `<xenc11:MGF Algorithm="..."/>`).
     pub mgf: Option<&'a str>,

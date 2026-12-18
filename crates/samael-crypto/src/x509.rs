@@ -126,14 +126,18 @@ impl Certificate {
     /// `BasicConstraints` (`2.5.29.19`) extension is present and malformed, duplicated, or sets
     /// `pathLenConstraint` with `cA = FALSE` (RFC 5280 §4.2.1.9), parsing returns
     /// [`CryptoError::InvalidCertificate`]. Upstream `x509-cert` limits `BasicConstraints`
-    /// `pathLenConstraint` to `u8` (`<= 255`).
+    /// `pathLenConstraint` to `u8` (`<= 255`). Certificates whose `notBefore` is later than
+    /// `notAfter` are also rejected with [`CryptoError::InvalidCertificate`].
     pub fn from_der(der: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<Self, CryptoError> {
         if der.as_ref().len() > MAX_CERT_DER_BYTES {
             return Err(CryptoError::InvalidCertificate {
                 reason: "certificate DER exceeds maximum size",
             });
         }
-        let bytes: Vec<u8> = der.into();
+        Self::from_der_inner(der.into())
+    }
+
+    fn from_der_inner(bytes: Vec<u8>) -> Result<Self, CryptoError> {
         if bytes.len() > MAX_CERT_DER_BYTES {
             return Err(CryptoError::InvalidCertificate {
                 reason: "certificate DER exceeds maximum size",
@@ -146,6 +150,11 @@ impl Certificate {
         })?;
         let tbs = cert.tbs_certificate();
         let validity = tbs.validity();
+        if validity.not_before.to_date_time() > validity.not_after.to_date_time() {
+            return Err(CryptoError::InvalidCertificate {
+                reason: "certificate notBefore is after notAfter",
+            });
+        }
         let not_before = x509_time_to_timestamp(validity.not_before);
         let not_after = x509_time_to_timestamp(validity.not_after);
         let is_ca = parse_is_ca(tbs)?;
@@ -219,7 +228,7 @@ impl Certificate {
         params: &CertificateParams<'_>,
         now: Timestamp,
     ) -> Result<Self, CryptoError> {
-        build_self_signed(key, params, now, &mut SystemRng)
+        Self::self_signed_at_with_rng(key, params, now, &mut SystemRng)
     }
 
     /// Generates a self-signed X.509 v3 certificate valid starting at `now` (floored to whole
@@ -235,7 +244,17 @@ impl Certificate {
         now: Timestamp,
         mut rng: &mut R,
     ) -> Result<Self, CryptoError> {
-        build_self_signed(key, params, now, &mut rng)
+        let validated = validate_self_signed_params(params, now)?;
+        Self::self_signed_validated_with_rng(key, validated, &mut rng)
+    }
+
+    #[cfg(feature = "cert-builder")]
+    pub(crate) fn self_signed_validated_with_rng(
+        key: &PrivateKey,
+        validated: ValidatedSelfSignedParams,
+        rng: &mut dyn EntropySource,
+    ) -> Result<Self, CryptoError> {
+        build_self_signed(key, validated, rng)
     }
 
     /// Returns the raw DER bytes of this certificate.
@@ -519,8 +538,7 @@ pub(crate) fn validate_self_signed_params(
 #[cfg(feature = "cert-builder")]
 fn build_self_signed(
     key: &PrivateKey,
-    params: &CertificateParams<'_>,
-    now: Timestamp,
+    validated: ValidatedSelfSignedParams,
     rng: &mut dyn EntropySource,
 ) -> Result<Certificate, CryptoError> {
     use der::asn1::{BitStringRef, ContextSpecific, ContextSpecificRef, OctetString};
@@ -642,7 +660,7 @@ fn build_self_signed(
         validity,
         subject,
         issuer,
-    } = validate_self_signed_params(params, now)?;
+    } = validated;
 
     // RFC 5280 §4.1.2.2: strictly positive integer in at most 20 octets, no leading zero octet.
     let mut serial_bytes = [0u8; 20];
@@ -1262,6 +1280,35 @@ pub(crate) mod tests {
             Certificate::from_der(Divergent(vec![0u8; MAX_CERT_DER_BYTES + 1])),
             Err(CryptoError::InvalidCertificate {
                 reason: "certificate DER exceeds maximum size",
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_inverted_validity_period() {
+        use x509_cert::time::{Time, Validity};
+
+        let parsed = x509_cert::Certificate::from_der(IDP_CERT_DER).unwrap();
+        let orig = parsed.tbs_certificate().validity();
+        let inverted = Validity::new(orig.not_after, orig.not_before);
+        let cert_der = build_test_cert(IDP_CERT_DER, Some(&inverted), None, None);
+        assert!(matches!(
+            Certificate::from_der(cert_der),
+            Err(CryptoError::InvalidCertificate {
+                reason: "certificate notBefore is after notAfter",
+            })
+        ));
+
+        // Also rejects inverted timestamps above `Timestamp::MAX` that both clamp to MAX.
+        let after_max = Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(
+            der::DateTime::new(9999, 12, 31, 12, 0, 0).unwrap(),
+        ));
+        let clamped_inverted = Validity::new(Time::INFINITY, after_max);
+        let clamped_der = build_test_cert(IDP_CERT_DER, Some(&clamped_inverted), None, None);
+        assert!(matches!(
+            Certificate::from_der(clamped_der),
+            Err(CryptoError::InvalidCertificate {
+                reason: "certificate notBefore is after notAfter",
             })
         ));
     }

@@ -151,14 +151,21 @@ impl SpMetadata {
     /// Validates `descriptor`, extracts its trimmed `entityID`, and pre-decodes its
     /// signing-capable X.509 certificates.
     ///
-    /// SP metadata containing zero signing certificates is accepted.
+    /// SP metadata containing zero signing certificates is accepted. At most
+    /// `MAX_METADATA_SIGNING_CERTS` (128) signing-capable `<ds:X509Certificate>` entries are
+    /// examined across all SAML 2.0 `SPSSODescriptor`s (returning
+    /// [`Error::TooManyCertificates`] if exceeded); identical certificates within the same
+    /// descriptor are deduplicated.
     pub fn from_descriptor(descriptor: EntityDescriptor) -> Result<Self, Error> {
         let entity_id = non_empty_trimmed(descriptor.entity_id.as_deref())
             .ok_or(Error::MissingEntityId)?
             .to_owned();
         let cert_cache =
             MetadataCertCache::from_sp_metadata(&descriptor).map_err(|err| match err {
-                CryptoError::InvalidCertificate { .. } => Error::InvalidCertificateEncoding,
+                CryptoError::InvalidCertificate { .. } => Error::InvalidCertificateEncoding(err),
+                CryptoError::TooManyCertificates { actual, max } => {
+                    Error::TooManyCertificates { actual, max }
+                }
                 other => Error::Crypto(other),
             })?;
         Ok(Self {

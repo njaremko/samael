@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use samael::Timestamp;
 use samael::crypto::Certificate;
 use samael::metadata::HTTP_POST_BINDING;
+use samael::ns::SUBJECT_CONFIRMATION_METHOD_BEARER;
 use samael::service_provider::{Error as SpError, VerifiedAssertion};
+use samael::{SignedDuration, Timestamp};
 
 use crate::attacker::ResponseAttackKind;
 use crate::fixtures::ResponseMode;
@@ -105,6 +106,10 @@ pub struct SpAcceptContext<'a> {
     pub idp_idx: usize,
     /// Expected bound IdP entity ID.
     pub expected_idp_entity_id: &'a str,
+    /// Receiving SP's configured ACS URL (for matching bearer `SubjectConfirmationData/@Recipient`).
+    pub expected_acs_url: &'a str,
+    /// Receiving SP's configured maximum clock skew tolerance.
+    pub max_clock_skew: SignedDuration,
     /// Receiving SP's evaluation timestamp.
     pub sp_now: Timestamp,
     /// Delivery provenance.
@@ -169,7 +174,7 @@ pub struct IdpAcceptContext<'a> {
     /// Certificate index reported by `ValidatedAuthnRequest::signing_cert_index()`.
     pub signing_cert_index: Option<usize>,
     /// Certificate at `signing_cert_index` in the SP metadata view, if any.
-    pub expected_cert_at_index: Option<Certificate>,
+    pub expected_cert_at_index: Option<&'a Certificate>,
     /// Whether the request was verified via `verify_self_signed` + `trust_with`.
     pub self_signed: bool,
     /// CA certificates mixed alongside a leaf cert in SP metadata (must be dropped).
@@ -487,16 +492,44 @@ impl Oracle {
             ));
         }
 
-        let min_not_on_or_after = va
+        let conditions_not_on_or_after = va
             .assertion()
             .conditions
             .as_ref()
-            .and_then(|c| c.not_on_or_after)
+            .and_then(|c| c.not_on_or_after);
+        let min_not_on_or_after = conditions_not_on_or_after
             .map_or(va.not_on_or_after(), |c| va.not_on_or_after().min(c));
-        if va.replay_until() < min_not_on_or_after || va.replay_until() <= ctx.sp_now {
+        let max_bearer_noa = va
+            .assertion()
+            .subject
+            .as_ref()
+            .into_iter()
+            .flat_map(|s| &s.subject_confirmations)
+            .filter(|sc| {
+                sc.method.as_deref().map(samael::traits::trim_xml_ws)
+                    == Some(SUBJECT_CONFIRMATION_METHOD_BEARER)
+            })
+            .filter_map(|sc| sc.subject_confirmation_data.as_ref())
+            .filter(|d| {
+                d.not_before.is_none()
+                    && d.recipient.as_deref().map(samael::traits::trim_xml_ws)
+                        == Some(ctx.expected_acs_url)
+            })
+            .filter_map(|d| d.not_on_or_after)
+            .max()
+            .unwrap_or(va.not_on_or_after());
+        let clamped_max =
+            conditions_not_on_or_after.map_or(max_bearer_noa, |c| max_bearer_noa.min(c));
+        let upper_bound = clamped_max
+            .checked_add(ctx.max_clock_skew)
+            .unwrap_or(Timestamp::MAX);
+        if va.replay_until() < min_not_on_or_after
+            || va.replay_until() <= ctx.sp_now
+            || va.replay_until() > upper_bound
+        {
             probes.record(Probe::NeverWrongVerifiedFlags);
             return Err(format!(
-                "SP {} accepted assertion {expected_id} with inconsistent replay_until={} (not_on_or_after={}, sp_now={})",
+                "SP {} accepted assertion {expected_id} with inconsistent replay_until={} (not_on_or_after={}, sp_now={}, upper_bound={upper_bound})",
                 ctx.sp_idx,
                 va.replay_until(),
                 va.not_on_or_after(),
@@ -644,9 +677,7 @@ impl Oracle {
                         ctx.idp_idx, ctx.request_id, ctx.signing_cert_index
                     ));
                 }
-            } else if ctx.signing_cert_index.is_none()
-                || ctx.expected_cert_at_index.as_ref() != Some(cert)
-            {
+            } else if ctx.signing_cert_index.is_none() || ctx.expected_cert_at_index != Some(cert) {
                 probes.record(Probe::NeverWrongSigningCertIndex);
                 return Err(format!(
                     "IdP {} AuthnRequest {} signing_cert_index={:?} does not match verifying cert",

@@ -93,6 +93,43 @@ fn parse_rsa_pkcs1_der(der: &[u8], reason: &'static str) -> Result<RsaPrivateKey
     RsaPrivateKey::try_from(pkcs1_key).map_err(|_| CryptoError::InvalidPrivateKey { reason })
 }
 
+fn is_standard_sec1_point_tag(raw: &[u8]) -> bool {
+    matches!(raw.first(), Some(0x02..=0x04))
+}
+
+fn ec_field_bytes(curve: ObjectIdentifier) -> Option<usize> {
+    match curve {
+        OID_SECP256R1 => Some(32),
+        OID_SECP384R1 => Some(48),
+        OID_SECP521R1 => Some(66),
+        _ => None,
+    }
+}
+
+fn validate_ec_private_key(
+    curve: ObjectIdentifier,
+    ec_key: &EcPrivateKey<'_>,
+) -> Result<(), CryptoError> {
+    let Some(expected_len) = ec_field_bytes(curve) else {
+        return Err(CryptoError::UnsupportedKeyAlgorithm {
+            oid: curve.to_string(),
+        });
+    };
+    if ec_key.private_key.len() != expected_len {
+        return Err(CryptoError::InvalidPrivateKey {
+            reason: "EC private key scalar has invalid length",
+        });
+    }
+    if let Some(pk) = ec_key.public_key
+        && !is_standard_sec1_point_tag(pk)
+    {
+        return Err(CryptoError::InvalidPrivateKey {
+            reason: "EC private key contains unsupported SEC1 point encoding",
+        });
+    }
+    Ok(())
+}
+
 macro_rules! parse_ec_key {
     ($curve:expr, $input:expr, $inner:ident, $p256:ty, $p384:ty, $p521:ty, $err:ident, $fmt:literal) => {
         match $curve {
@@ -171,10 +208,13 @@ pub(crate) enum PrivateKeyInner {
 /// final clone is dropped. [`fmt::Debug`] is redacted, and equality is intentionally
 /// omitted (compare [`Self::public_key`] instead).
 ///
-/// # Upstream RSA zeroization caveat
-/// In `rsa` 0.10.0, `PrecomputedValues::zeroize` omits `qinv` (and the secret prime `p`
-/// retained inside `BoxedMontyParams`), so those CRT precomputation values may remain in
-/// memory after an RSA `PrivateKey` is dropped.
+/// # Upstream zeroization caveats
+/// - In `rsa` 0.10.0, `PrecomputedValues::zeroize` omits `qinv` (and the secret prime `p`
+///   retained inside `BoxedMontyParams`), so those CRT precomputation values may remain in
+///   memory after an RSA `PrivateKey` is dropped, and RSA operations leave transient
+///   `BoxedUint` / Montgomery intermediates unzeroized on the heap.
+/// - In `rfc6979` 0.6.0 / `ecdsa` 0.17.1, ECDSA signing leaves the deterministic nonce `k` and
+///   `HmacDrbg` state unzeroized on the stack.
 #[derive(Clone)]
 pub struct PrivateKey(Arc<PrivateKeyInner>);
 
@@ -290,9 +330,20 @@ impl PrivateKey {
                         reason: "missing or invalid EC curve OID in PKCS#8 key",
                     }
                 })?;
+                if ec_field_bytes(curve).is_none() {
+                    return Err(CryptoError::UnsupportedKeyAlgorithm {
+                        oid: curve.to_string(),
+                    });
+                }
+                let ec_key = EcPrivateKey::try_from(info.private_key.as_bytes()).map_err(|_| {
+                    CryptoError::InvalidPrivateKey {
+                        reason: "invalid EC PKCS#8 private key",
+                    }
+                })?;
+                validate_ec_private_key(curve, &ec_key)?;
                 parse_ec_key!(
                     curve,
-                    info,
+                    ec_key,
                     PrivateKeyInner,
                     p256::SecretKey,
                     p384::SecretKey,
@@ -316,12 +367,24 @@ impl PrivateKey {
             let matches = match &inner {
                 PrivateKeyInner::Rsa(key) => RsaPublicKey::from_pkcs1_der(raw)
                     .is_ok_and(|parsed| parsed == key.to_public_key()),
-                PrivateKeyInner::P256(key) => p256::PublicKey::from_sec1_bytes(raw)
-                    .is_ok_and(|parsed| parsed == p256::PublicKey::from(key.verifying_key())),
-                PrivateKeyInner::P384(key) => p384::PublicKey::from_sec1_bytes(raw)
-                    .is_ok_and(|parsed| parsed == p384::PublicKey::from(key.verifying_key())),
-                PrivateKeyInner::P521(key) => p521::PublicKey::from_sec1_bytes(raw)
-                    .is_ok_and(|parsed| parsed == p521::PublicKey::from(key.verifying_key())),
+                PrivateKeyInner::P256(key) => {
+                    is_standard_sec1_point_tag(raw)
+                        && p256::PublicKey::from_sec1_bytes(raw).is_ok_and(|parsed| {
+                            parsed == p256::PublicKey::from(key.verifying_key())
+                        })
+                }
+                PrivateKeyInner::P384(key) => {
+                    is_standard_sec1_point_tag(raw)
+                        && p384::PublicKey::from_sec1_bytes(raw).is_ok_and(|parsed| {
+                            parsed == p384::PublicKey::from(key.verifying_key())
+                        })
+                }
+                PrivateKeyInner::P521(key) => {
+                    is_standard_sec1_point_tag(raw)
+                        && p521::PublicKey::from_sec1_bytes(raw).is_ok_and(|parsed| {
+                            parsed == p521::PublicKey::from(key.verifying_key())
+                        })
+                }
             };
             if !matches {
                 return Err(MISMATCH);
@@ -370,6 +433,7 @@ impl PrivateKey {
                 });
             }
         };
+        validate_ec_private_key(curve, &parsed)?;
         let inner = parse_ec_key!(
             curve,
             parsed,
@@ -581,6 +645,22 @@ impl PublicKey {
                         .map_err(|_| CryptoError::InvalidPublicKey {
                             reason: "missing or invalid EC curve OID in SPKI key",
                         })?;
+                if ec_field_bytes(curve).is_none() {
+                    return Err(CryptoError::UnsupportedKeyAlgorithm {
+                        oid: curve.to_string(),
+                    });
+                }
+                let raw =
+                    spki.subject_public_key
+                        .as_bytes()
+                        .ok_or(CryptoError::InvalidPublicKey {
+                            reason: "EC SPKI public key has non-zero unused bits",
+                        })?;
+                if !is_standard_sec1_point_tag(raw) {
+                    return Err(CryptoError::InvalidPublicKey {
+                        reason: "unsupported EC SEC1 point encoding",
+                    });
+                }
                 parse_ec_key!(
                     curve,
                     spki,
@@ -1477,5 +1557,68 @@ mod tests {
             let sig = sign(&reloaded, sig_alg, msg).unwrap();
             assert!(verify(&reloaded.public_key(), sig_alg, msg, &sig).unwrap());
         }
+    }
+
+    #[test]
+    fn rejects_compact_ec_point_and_short_ec_scalar() {
+        use der::Encode as _;
+        use der::asn1::{BitStringRef, OctetStringRef};
+
+        let ec = PrivateKey::generate(KeySpec::EcP256).unwrap();
+        let spki_der = ec.public_key().to_spki_der().unwrap();
+        let mut spki = SubjectPublicKeyInfoRef::from_der(&spki_der).unwrap();
+        let mut compact = [0u8; 33];
+        compact[0] = 0x05;
+        compact[1..].copy_from_slice(&spki.subject_public_key.as_bytes().unwrap()[1..33]);
+        spki.subject_public_key = BitStringRef::from_bytes(&compact).unwrap();
+        let compact_spki_der = spki.to_der().unwrap();
+        assert!(matches!(
+            PublicKey::from_spki_der(&compact_spki_der),
+            Err(CryptoError::InvalidPublicKey { .. })
+        ));
+
+        let pkcs8_der = ec.to_pkcs8_der().unwrap();
+        let mut info = PrivateKeyInfoRef::try_from(pkcs8_der.as_slice()).unwrap();
+        info.public_key = Some(BitStringRef::from_bytes(&compact).unwrap());
+        let compact_pkcs8_der = info.to_der().unwrap();
+        assert!(matches!(
+            PrivateKey::from_pkcs8_der(&compact_pkcs8_der),
+            Err(CryptoError::InvalidPrivateKey { .. })
+        ));
+
+        let short_scalar = [0x01u8; 31];
+        let short_sec1_der = EcPrivateKey {
+            private_key: &short_scalar,
+            parameters: Some(EcParameters::NamedCurve(OID_SECP256R1)),
+            public_key: None,
+        }
+        .to_der()
+        .unwrap();
+        assert!(matches!(
+            PrivateKey::from_ec_sec1_der(&short_sec1_der),
+            Err(CryptoError::InvalidPrivateKey { .. })
+        ));
+
+        let short_pkcs8_inner = EcPrivateKey {
+            private_key: &short_scalar,
+            parameters: None,
+            public_key: None,
+        }
+        .to_der()
+        .unwrap();
+        let curve_param_der = OID_SECP256R1.to_der().unwrap();
+        let short_pkcs8_der = PrivateKeyInfoRef::new(
+            spki::AlgorithmIdentifierRef {
+                oid: OID_EC_PUBLIC_KEY,
+                parameters: Some(der::AnyRef::from_der(&curve_param_der).unwrap()),
+            },
+            OctetStringRef::new(&short_pkcs8_inner).unwrap(),
+        )
+        .to_der()
+        .unwrap();
+        assert!(matches!(
+            PrivateKey::from_pkcs8_der(&short_pkcs8_der),
+            Err(CryptoError::InvalidPrivateKey { .. })
+        ));
     }
 }

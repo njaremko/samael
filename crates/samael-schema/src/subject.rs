@@ -4,6 +4,7 @@ use std::io::Write;
 use jiff::Timestamp;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use samael_core::ns::SAML_ASSERTION_NS;
+use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
     ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_timestamp_attr, set_unique_field,
     write_all, write_opt,
@@ -164,10 +165,14 @@ impl<'de> Deserialize<'de> for SubjectConfirmationData {
                 while let Some(field) = map.next_key::<Field>()? {
                     match field {
                         Field::NotBefore => {
-                            set_unique_field(&mut not_before, &mut map, "@NotBefore")?;
+                            set_unique_saml_timestamp(&mut not_before, &mut map, "@NotBefore")?;
                         }
                         Field::NotOnOrAfter => {
-                            set_unique_field(&mut not_on_or_after, &mut map, "@NotOnOrAfter")?;
+                            set_unique_saml_timestamp(
+                                &mut not_on_or_after,
+                                &mut map,
+                                "@NotOnOrAfter",
+                            )?;
                         }
                         Field::Recipient => {
                             set_unique_field(&mut recipient, &mut map, "@Recipient")?;

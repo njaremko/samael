@@ -171,6 +171,12 @@ pub struct LogoutRequest {
     pub issue_instant: Option<Timestamp>,
     /// URI indicating the intended recipient address of this request (`Destination`).
     pub destination: Option<String>,
+    /// URI indicating whether or how user consent was obtained (`Consent`).
+    pub consent: Option<String>,
+    /// URI indicating the reason for the logout (`Reason`).
+    pub reason: Option<String>,
+    /// UTC instant at or after which the logout request is no longer valid (`NotOnOrAfter`).
+    pub not_on_or_after: Option<Timestamp>,
     /// Entity that generated this request (`<saml2:Issuer>`).
     pub issuer: Option<Issuer>,
     /// Optional enveloped XML signature authenticating the request (`<ds:Signature>`).
@@ -189,8 +195,11 @@ impl_xml_struct_deserialize! {
         opt {
             "@ID" => id,
             "@Version" => version,
-            "@IssueInstant" => issue_instant,
+            "@IssueInstant" => issue_instant [timestamp],
             "@Destination" => destination,
+            "@Consent" => consent,
+            "@Reason" => reason,
+            "@NotOnOrAfter" => not_on_or_after [timestamp],
             "Issuer" => issuer,
             "Signature" => signature,
             "NameID" => name_id,
@@ -220,6 +229,9 @@ impl ToXml for LogoutRequest {
         push_opt_attr(&mut root, "Version", self.version.as_deref());
         push_opt_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
+        push_opt_attr(&mut root, "Consent", self.consent.as_deref());
+        push_opt_attr(&mut root, "Reason", self.reason.as_deref());
+        push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after);
 
         writer.inner_mut().write_event(Event::Start(root))?;
 
@@ -236,6 +248,10 @@ impl ToXml for LogoutRequest {
             .inner_mut()
             .write_event(Event::End(BytesEnd::new(LOGOUT_REQUEST_NAME)))?;
         Ok(())
+    }
+
+    fn xml_size_hint(&self) -> usize {
+        if self.signature.is_some() { 4096 } else { 512 }
     }
 }
 
@@ -266,7 +282,7 @@ impl_xml_struct_deserialize! {
     for Assertion ("an Assertion attribute or child element", "a SAML2 Assertion element") {
         req {
             "@ID" => id,
-            "@IssueInstant" => issue_instant,
+            "@IssueInstant" => issue_instant [timestamp],
             "@Version" => version,
             "Issuer" => issuer,
         }
@@ -347,7 +363,7 @@ impl ToXml for Assertion {
     }
 
     fn xml_size_hint(&self) -> usize {
-        2048
+        if self.signature.is_some() { 4096 } else { 1536 }
     }
 }
 
@@ -391,13 +407,21 @@ impl ToXml for AttributeStatement {
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnStatement {
     /// UTC timestamp at which the authentication took place (`AuthnInstant`).
-    #[serde(rename = "@AuthnInstant")]
+    #[serde(
+        rename = "@AuthnInstant",
+        default,
+        deserialize_with = "samael_core::timing::deserialize_opt_saml_timestamp"
+    )]
     pub authn_instant: Option<Timestamp>,
     /// Identifier of the session established at the identity provider (`SessionIndex`).
     #[serde(rename = "@SessionIndex")]
     pub session_index: Option<String>,
     /// UTC timestamp at which the session should end at the relying party (`SessionNotOnOrAfter`).
-    #[serde(rename = "@SessionNotOnOrAfter")]
+    #[serde(
+        rename = "@SessionNotOnOrAfter",
+        default,
+        deserialize_with = "samael_core::timing::deserialize_opt_saml_timestamp"
+    )]
     pub session_not_on_or_after: Option<Timestamp>,
     /// Network locality from which the subject authenticated (`<saml2:SubjectLocality>`).
     #[serde(rename = "SubjectLocality")]
@@ -612,7 +636,7 @@ impl ToXml for StatusCode {
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct StatusMessage {
     /// Message text from the `<saml2p:StatusMessage>` element.
-    #[serde(rename = "$text")]
+    #[serde(rename = "$value")]
     pub value: Option<String>,
 }
 
@@ -720,7 +744,11 @@ pub struct LogoutResponse {
     #[serde(rename = "@Version")]
     pub version: Option<String>,
     /// UTC timestamp when the response was issued (`IssueInstant`).
-    #[serde(rename = "@IssueInstant")]
+    #[serde(
+        rename = "@IssueInstant",
+        default,
+        deserialize_with = "samael_core::timing::deserialize_opt_saml_timestamp"
+    )]
     pub issue_instant: Option<Timestamp>,
     /// URI indicating the intended recipient address of this response (`Destination`).
     #[serde(rename = "@Destination")]
@@ -767,6 +795,10 @@ impl ToXml for LogoutResponse {
             .inner_mut()
             .write_event(Event::End(BytesEnd::new(LOGOUT_RESPONSE_NAME)))?;
         Ok(())
+    }
+
+    fn xml_size_hint(&self) -> usize {
+        if self.signature.is_some() { 4096 } else { 512 }
     }
 }
 
@@ -832,6 +864,31 @@ mod test {
 
         let empty: LogoutRequest = "<saml2p:LogoutRequest/>".parse().unwrap();
         assert!(empty.session_indexes.is_empty());
+
+        let with_attrs_xml = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="lr-3" Version="2.0" IssueInstant="2025-01-01T00:00:00Z" Destination="https://idp.example.com/slo" Consent="urn:oasis:names:tc:SAML:2.0:consent:user" Reason="urn:oasis:names:tc:SAML:2.0:logout:user" NotOnOrAfter="2025-01-01T00:05:00Z"/>"#;
+        let with_attrs: LogoutRequest = with_attrs_xml.parse().unwrap();
+        assert_eq!(
+            with_attrs.consent.as_deref(),
+            Some("urn:oasis:names:tc:SAML:2.0:consent:user")
+        );
+        assert_eq!(
+            with_attrs.reason.as_deref(),
+            Some("urn:oasis:names:tc:SAML:2.0:logout:user")
+        );
+        assert_eq!(
+            with_attrs.not_on_or_after,
+            Some("2025-01-01T00:05:00Z".parse().unwrap())
+        );
+        let with_attrs_serialized = with_attrs.to_xml().unwrap();
+        let dest_pos = with_attrs_serialized.find("Destination=").unwrap();
+        let consent_pos = with_attrs_serialized.find("Consent=").unwrap();
+        let reason_pos = with_attrs_serialized.find("Reason=").unwrap();
+        let nooa_pos = with_attrs_serialized.find("NotOnOrAfter=").unwrap();
+        assert!(dest_pos < consent_pos && consent_pos < reason_pos && reason_pos < nooa_pos);
+        assert_eq!(
+            with_attrs_serialized.parse::<LogoutRequest>().unwrap(),
+            with_attrs
+        );
 
         let interleaved: LogoutRequest = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2p:SessionIndex>s1</saml2p:SessionIndex><saml2:NameID>bob</saml2:NameID><saml2p:SessionIndex>s2</saml2p:SessionIndex></saml2p:LogoutRequest>"#
             .parse()
@@ -1351,6 +1408,77 @@ mod test {
         );
     }
 
+    #[test]
+    fn test_xml_size_hints_and_strict_timestamps() {
+        use samael_core::algorithms::{DigestAlgorithm, SignatureAlgorithm};
+
+        let sig = Signature::template(
+            "_1",
+            b"cert",
+            SignatureAlgorithm::RsaSha256,
+            DigestAlgorithm::Sha256,
+        );
+
+        let mut assertion = Assertion {
+            id: "_1".to_owned(),
+            issue_instant: Timestamp::UNIX_EPOCH,
+            version: "2.0".to_owned(),
+            issuer: Issuer::default(),
+            signature: None,
+            subject: None,
+            conditions: None,
+            authn_statements: Vec::new(),
+            attribute_statements: Vec::new(),
+        };
+        assert_eq!(assertion.xml_size_hint(), 1536);
+        assertion.signature = Some(sig.clone());
+        assert_eq!(assertion.xml_size_hint(), 4096);
+
+        let mut lr = LogoutRequest::default();
+        assert_eq!(lr.xml_size_hint(), 512);
+        lr.signature = Some(sig.clone());
+        assert_eq!(lr.xml_size_hint(), 4096);
+
+        let mut lresp = LogoutResponse::default();
+        assert_eq!(lresp.xml_size_hint(), 512);
+        lresp.signature = Some(sig);
+        assert_eq!(lresp.xml_size_hint(), 4096);
+
+        assert!(matches!(
+            r#"<saml2:Assertion ID="_1" Version="2.0" IssueInstant="2025-01-01T00:00:00+00:00"><saml2:Issuer>x</saml2:Issuer></saml2:Assertion>"#
+                .parse::<Assertion>(),
+            Err(ParseError::Xml(_))
+        ));
+        assert!(matches!(
+            r#"<saml2p:LogoutRequest IssueInstant="2025-01-01T23:59:60Z"/>"#
+                .parse::<LogoutRequest>(),
+            Err(ParseError::Xml(_))
+        ));
+        assert!(matches!(
+            r#"<saml2p:LogoutRequest NotOnOrAfter="0000-01-01T00:00:00Z"/>"#
+                .parse::<LogoutRequest>(),
+            Err(ParseError::Xml(_))
+        ));
+        assert!(matches!(
+            r#"<saml2p:LogoutResponse IssueInstant="2025-01-01 00:00:00Z"/>"#
+                .parse::<LogoutResponse>(),
+            Err(ParseError::Xml(_))
+        ));
+        assert!(matches!(
+            deserialize_xml::<AuthnStatement>(
+                r#"<saml2:AuthnStatement AuthnInstant="2025-01-01T00:00:00z"/>"#
+            ),
+            Err(ParseError::Xml(_))
+        ));
+        assert!(matches!(
+            deserialize_xml::<AuthnStatement>(
+                r#"<saml2:AuthnStatement SessionNotOnOrAfter="2025-01-01T00:00:00+02:00"/>"#
+            ),
+            Err(ParseError::Xml(_))
+        ));
+        assert!(deserialize_xml::<AuthnStatement>("<saml2:AuthnStatement/>").is_ok());
+    }
+
     pub(crate) mod proptests {
         use jiff::Timestamp;
         use proptest::prelude::*;
@@ -1684,28 +1812,33 @@ mod test {
 
         fn logout_request_strategy() -> impl Strategy<Value = LogoutRequest> {
             (
-                prop::option::of(id_string()),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 12)),
-                prop::option::of(timestamp_strategy()),
-                prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
-                prop::option::of(issuer_strategy()),
-                prop::collection::vec(xml_string(XML_TEXT_SPECIAL_CHARS, 20), 0..=3),
-                prop::option::of(name_id_strategy()),
+                (
+                    prop::option::of(id_string()),
+                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 12)),
+                    prop::option::of(timestamp_strategy()),
+                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
+                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
+                ),
+                (
+                    prop::option::of(xml_string(XML_ATTR_SPECIAL_CHARS, 20)),
+                    prop::option::of(timestamp_strategy()),
+                    prop::option::of(issuer_strategy()),
+                    prop::collection::vec(xml_string(XML_TEXT_SPECIAL_CHARS, 20), 0..=3),
+                    prop::option::of(name_id_strategy()),
+                ),
             )
                 .prop_map(
                     |(
-                        id,
-                        version,
-                        issue_instant,
-                        destination,
-                        issuer,
-                        session_indexes,
-                        name_id,
+                        (id, version, issue_instant, destination, consent),
+                        (reason, not_on_or_after, issuer, session_indexes, name_id),
                     )| LogoutRequest {
                         id,
                         version,
                         issue_instant,
                         destination,
+                        consent,
+                        reason,
+                        not_on_or_after,
                         issuer,
                         signature: None,
                         session_indexes,

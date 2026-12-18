@@ -3318,7 +3318,7 @@ fn test_verified_assertion_convenience_accessors() {
         Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
     );
     assert_eq!(verified.session_index(), Some("sess-1"));
-    assert_eq!(verified.authn_instant(), Some(now));
+    assert_eq!(verified.authn_instant(), now);
     assert_eq!(
         verified.authn_context_class_ref(),
         Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")
@@ -3976,7 +3976,7 @@ fn test_signed_redirect_default_policy_and_signed_redirect_with() {
         verified_q.signature_algorithm(),
         SignatureAlgorithm::RsaSha384
     );
-    assert_eq!(verified_q.relay_state(), Some("rs"));
+    assert_eq!(verified_q.raw_relay_state(), Some("rs"));
 
     // 3072-bit RSA key with RsaSha384 under default policy.
     let signed_384 = req
@@ -4533,39 +4533,19 @@ fn test_case3_multi_key_all_fail_and_prefer_signed_selection() {
 
     // Direct check of candidate selection: unsigned-then-signed upgrades only when prefer_signed=true,
     // and signed-then-unsigned keeps the first signed candidate.
-    let mut slot = None;
-    crate::ext::record_decrypted_candidate(
-        &mut slot,
-        (SecretString::from("unsigned"), false),
-        true,
-    );
-    crate::ext::record_decrypted_candidate(&mut slot, (SecretString::from("signed-1"), true), true);
-    crate::ext::record_decrypted_candidate(&mut slot, (SecretString::from("signed-2"), true), true);
-    crate::ext::record_decrypted_candidate(
-        &mut slot,
-        (SecretString::from("unsigned-2"), false),
-        true,
-    );
-    assert_eq!(
-        slot.as_ref().map(|(s, sig)| (s.as_str(), *sig)),
-        Some(("signed-1", true))
-    );
+    let mut tracker = crate::ext::DecryptionCandidateTracker::new(true, true);
+    assert!(!tracker.record_valid(SecretString::from("unsigned"), false));
+    assert!(!tracker.record_valid(SecretString::from("signed-1"), true));
+    assert!(!tracker.record_valid(SecretString::from("signed-2"), true));
+    assert!(!tracker.record_valid(SecretString::from("unsigned-2"), false));
+    let (best_xml, best_sig) = tracker.finish().unwrap();
+    assert_eq!((best_xml.as_str(), best_sig), ("signed-1", true));
 
-    let mut slot_no_pref = None;
-    crate::ext::record_decrypted_candidate(
-        &mut slot_no_pref,
-        (SecretString::from("unsigned"), false),
-        false,
-    );
-    crate::ext::record_decrypted_candidate(
-        &mut slot_no_pref,
-        (SecretString::from("signed"), true),
-        false,
-    );
-    assert_eq!(
-        slot_no_pref.as_ref().map(|(s, sig)| (s.as_str(), *sig)),
-        Some(("unsigned", false))
-    );
+    let mut tracker_no_pref = crate::ext::DecryptionCandidateTracker::new(false, false);
+    assert!(tracker_no_pref.record_valid(SecretString::from("unsigned"), false));
+    assert!(tracker_no_pref.record_valid(SecretString::from("signed"), true));
+    let (best_xml, best_sig) = tracker_no_pref.finish().unwrap();
+    assert_eq!((best_xml.as_str(), best_sig), ("unsigned", false));
 }
 
 #[test]
@@ -4657,4 +4637,151 @@ fn test_on_or_after_expired_at_saturates_at_timestamp_max() {
         None
     );
     assert_eq!(on_or_after_expired_at(before_max, skew, before_max), None);
+}
+
+#[test]
+fn test_r13_hash_case1b_unbound_prefix_xml_ws_and_post_errors() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    let now = ts("2025-03-04T21:05:00Z");
+    let dec_key = idp_private_key();
+    let sp = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .decryption(DecryptionConfig::new(dec_key.clone()).unwrap())
+        .build_with_idp(idp_metadata_with_cert(IDP_ENTITY_ID, &idp_cert_b64()))
+        .unwrap();
+
+    // Hash on ExpectedRequest and VerifiedAssertion.
+    assert_eq!(
+        hash_of(&ExpectedRequest::One("req-1")),
+        hash_of(&ExpectedRequest::One("req-1"))
+    );
+    assert_eq!(
+        hash_of(&ExpectedRequest::AnyOf(&["a", "b"])),
+        hash_of(&ExpectedRequest::AnyOf(&["a", "b"]))
+    );
+    assert_eq!(
+        hash_of(&ExpectedRequest::IdpInitiated),
+        hash_of(&ExpectedRequest::IdpInitiated)
+    );
+    assert_eq!(
+        hash_of(&ExpectedRequest::SpOrIdpInitiated {
+            allowed_ids: &["a"],
+        }),
+        hash_of(&ExpectedRequest::SpOrIdpInitiated {
+            allowed_ids: &["a"],
+        })
+    );
+
+    let plain_assertion = sample_assertion_xml(
+        "a-r13",
+        "2025-03-04T21:05:00Z",
+        Some("req-r13"),
+        &default_conditions_xml(),
+        default_authn_statement_xml(),
+    );
+    let signed_resp = sign_after_first_issuer(
+        &sample_response_xml(
+            "r-r13",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            Some("req-r13"),
+            &plain_assertion,
+        ),
+        "r-r13",
+    );
+    let verified = sp
+        .parse_xml_response_at(&signed_resp, ExpectedRequest::One("req-r13"), now)
+        .unwrap();
+    assert_eq!(hash_of(&verified), hash_of(&verified.clone()));
+
+    // Case 1b unsigned inner EncryptedAssertion with an unbound namespace prefix is rejected.
+    let unbound_assertion =
+        plain_assertion.replace("<saml:Issuer>", r#"<saml:Issuer unbound:attr="1">"#);
+    let (cek, ct) = encrypt_gcm::<Aes256Gcm>(32, &unbound_assertion);
+    let enc_unbound = wrap_encrypted_assertion_oaep256(
+        &rsa_wrap_oaep_sha256(&dec_key, &cek),
+        XMLENC_AES256_GCM,
+        &ct,
+    );
+    let resp_unbound = sign_after_first_issuer(
+        &sample_response_xml(
+            "r-r13-unbound",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            Some("req-r13"),
+            &enc_unbound,
+        ),
+        "r-r13-unbound",
+    );
+    assert!(matches!(
+        sp.parse_xml_response_at(&resp_unbound, ExpectedRequest::One("req-r13"), now),
+        Err(Error::ParseSamlAssertion(_))
+    ));
+
+    // U+00A0 (non-XML whitespace) on Destination and Issuer is NOT trimmed.
+    let nbsp_dest = format!("{SP_ACS_URL}\u{00a0}");
+    let resp_nbsp_dest = sign_after_first_issuer(
+        &sample_response_xml(
+            "r-r13-dest",
+            "2025-03-04T21:05:00Z",
+            Some(&nbsp_dest),
+            Some("req-r13"),
+            &plain_assertion,
+        ),
+        "r-r13-dest",
+    );
+    assert!(matches!(
+        sp.parse_xml_response_at(&resp_nbsp_dest, ExpectedRequest::One("req-r13"), now),
+        Err(Error::DestinationValidationError { .. })
+    ));
+
+    let resp_nbsp_issuer = sign_after_first_issuer(
+        &sample_response_xml(
+            "r-r13-iss",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            Some("req-r13"),
+            &plain_assertion,
+        )
+        .replacen(
+            &format!("<saml:Issuer>{IDP_ENTITY_ID}</saml:Issuer>"),
+            &format!("<saml:Issuer>\u{00a0}{IDP_ENTITY_ID}</saml:Issuer>"),
+            1,
+        ),
+        "r-r13-iss",
+    );
+    assert!(matches!(
+        sp.parse_xml_response_at(&resp_nbsp_issuer, ExpectedRequest::One("req-r13"), now),
+        Err(Error::ResponseIssuerMismatch { .. })
+    ));
+
+    let mut assertion_nbsp_issuer: Assertion = plain_assertion.parse().unwrap();
+    assertion_nbsp_issuer.issuer.value = Some(format!("{IDP_ENTITY_ID}\u{00a0}"));
+    assert!(matches!(
+        sp.validate_assertion_at(
+            &assertion_nbsp_issuer,
+            ExpectedRequest::One("req-r13"),
+            None,
+            now
+        ),
+        Err(Error::AssertionIssuerMismatch { .. })
+    ));
+
+    // parse_post_response normalizes invalid Base64 and invalid UTF-8 to ParseSamlResponse.
+    assert!(matches!(
+        sp.parse_post_response_at("not!valid!base64", ExpectedRequest::IdpInitiated, now),
+        Err(Error::ParseSamlResponse(ParseError::InvalidValue(_)))
+    ));
+    let bad_utf8_b64 = general_purpose::STANDARD.encode([0xff, 0xfe, 0xfd]);
+    assert!(matches!(
+        sp.parse_post_response_at(&bad_utf8_b64, ExpectedRequest::IdpInitiated, now),
+        Err(Error::ParseSamlResponse(ParseError::InvalidValue(_)))
+    ));
 }

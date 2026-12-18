@@ -22,13 +22,13 @@ pub struct SpSsoDescriptor {
     /// Optional URI to direct users to when an error occurs (`errorURL`).
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
-    pub signature: Option<Signature>,
+    pub signature: Option<Box<Signature>>,
     /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`](samael_core::traits::ToXml)).
-    pub extensions: Option<RoleExtensions>,
+    pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
     /// Optional organization responsible for this role (`<md:Organization>`).
-    pub organization: Option<Organization>,
+    pub organization: Option<Box<Organization>>,
     /// Contacts associated with this role (`<md:ContactPerson>`).
     pub contact_people: Vec<ContactPerson>,
     /// Indexed endpoints supporting the Artifact Resolution profile (`<md:ArtifactResolutionService>`).

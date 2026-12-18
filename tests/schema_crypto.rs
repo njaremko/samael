@@ -473,7 +473,9 @@ fn redirect_and_signed_redirect_bindings() -> Result<(), Box<dyn std::error::Err
         .find_map(|pair| pair.strip_prefix("SAMLRequest="))
         .expect("missing SAMLRequest query parameter");
     assert!(query.contains("RelayState=state%2Fwith%20spaces"));
-    let compressed = general_purpose::STANDARD.decode(percent_decode_form_strict(raw_saml_req)?)?;
+    let compressed = general_purpose::STANDARD
+        .decode(percent_decode_form_strict(raw_saml_req)?)
+        .map_err(|e| e.to_string())?;
     let mut inflated = String::new();
     DeflateDecoder::new(&compressed[..])
         .take(DEFAULT_MAX_XML_BYTES as u64 + 1)
@@ -512,7 +514,7 @@ fn redirect_and_signed_redirect_bindings() -> Result<(), Box<dyn std::error::Err
     let verified_no_relay = pem_verifier
         .with_policy(policy_1024.clone())
         .verify_request_url(&signed_no_relay)?;
-    assert_eq!(verified_no_relay.relay_state(), None);
+    assert_eq!(verified_no_relay.raw_relay_state(), None);
 
     let signed_with_relay = sign_url_with(
         &req.redirect("some_relay_state_here")?,
@@ -524,7 +526,7 @@ fn redirect_and_signed_redirect_bindings() -> Result<(), Box<dyn std::error::Err
         .with_policy(policy_1024.clone())
         .verify_request_url(&signed_with_relay)?;
     assert_eq!(
-        verified_with_relay.relay_state(),
+        verified_with_relay.raw_relay_state(),
         Some("some_relay_state_here")
     );
 
@@ -542,7 +544,7 @@ fn redirect_and_signed_redirect_bindings() -> Result<(), Box<dyn std::error::Err
     let signed_strong = req.signed_redirect("relay", &rsa_key)?;
     let verified_strong =
         UrlVerifier::new(rsa_key.public_key()).verify_request_url(&signed_strong)?;
-    assert_eq!(verified_strong.relay_state(), Some("relay"));
+    assert_eq!(verified_strong.raw_relay_state(), Some("relay"));
 
     // Missing or disallowed destination schemes are rejected.
     let mut missing_dest = req.clone();
@@ -575,7 +577,11 @@ fn post_and_signed_post_bindings() -> Result<(), Box<dyn std::error::Error>> {
     assert!(form_html.contains("state&amp;1&lt;2&gt;"));
     let encoded_req =
         extract_hidden_input(&form_html, "SAMLRequest").expect("missing SAMLRequest input");
-    let decoded_xml = String::from_utf8(general_purpose::STANDARD.decode(encoded_req)?)?;
+    let decoded_xml = String::from_utf8(
+        general_purpose::STANDARD
+            .decode(encoded_req)
+            .map_err(|e| e.to_string())?,
+    )?;
     assert_eq!(decoded_xml.parse::<AuthnRequest>()?.id, req.id);
 
     for (relay, (_, cert, creds)) in [("relay-post", load_idp_rsa()), ("", load_ec())] {
@@ -590,7 +596,11 @@ fn post_and_signed_post_bindings() -> Result<(), Box<dyn std::error::Error>> {
         }
         let encoded =
             extract_hidden_input(&signed_html, "SAMLRequest").expect("missing SAMLRequest input");
-        let xml = String::from_utf8(general_purpose::STANDARD.decode(encoded)?)?;
+        let xml = String::from_utf8(
+            general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| e.to_string())?,
+        )?;
         let verified = verify_and_extract_signed(&xml, &[cert], &SignaturePolicy::default())?;
         assert!(verified.root_was_signed());
     }
@@ -1301,10 +1311,10 @@ fn decrypt_encrypted_assertion_with_multiple_retrieval_methods() {
                 encrypted_key: Vec::new(),
                 retrieval_methods: vec![
                     RetrievalMethod {
-                        uri: "#ek-1".to_owned(),
+                        uri: Some("#ek-1".to_owned()),
                     },
                     RetrievalMethod {
-                        uri: "#ek-2".to_owned(),
+                        uri: Some("#ek-2".to_owned()),
                     },
                 ],
             }),
@@ -1326,7 +1336,7 @@ fn decrypt_encrypted_assertion_with_multiple_retrieval_methods() {
         .unwrap()
         .encrypted_assertion
         .unwrap();
-    let uris: Vec<&str> = reparsed
+    let uris: Vec<Option<&str>> = reparsed
         .data
         .as_ref()
         .unwrap()
@@ -1335,9 +1345,9 @@ fn decrypt_encrypted_assertion_with_multiple_retrieval_methods() {
         .unwrap()
         .retrieval_methods
         .iter()
-        .map(|rm| rm.uri.as_str())
+        .map(|rm| rm.uri.as_deref())
         .collect();
-    assert_eq!(uris, vec!["#ek-1", "#ek-2"]);
+    assert_eq!(uris, vec![Some("#ek-1"), Some("#ek-2")]);
     assert_eq!(
         reparsed
             .decrypt_to_xml(&recipient_key, false)

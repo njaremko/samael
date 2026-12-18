@@ -9,7 +9,7 @@ use samael_core::cert_encoding::encode_base64_compact;
 use samael_core::url::{
     QueryParamError, UrlError, append_query_params, for_each_decoded_query_param,
     is_reserved_saml_param, is_reserved_saml_param_ignore_ascii_case, percent_decode_form_strict,
-    rfc3986_percent_encode, split_uri_query_fragment,
+    rfc3986_percent_encode_into, split_uri_query_fragment,
 };
 
 use crate::error::{CryptoError, UrlVerifierError};
@@ -28,6 +28,55 @@ const MAX_RAW_SIG_ALG_BYTES: usize = 512;
 /// Overhead allowance beyond `max_bytes` covering `Signature`, `SigAlg`, and the
 /// surrounding URL/query framing (scheme, authority, path, parameter names, and separators).
 const MAX_URL_OVERHEAD_BYTES: usize = MAX_RAW_SIGNATURE_BYTES + MAX_RAW_SIG_ALG_BYTES + 4096;
+
+const ALL_SIGNATURE_ALGORITHMS: [SignatureAlgorithm; 8] = [
+    SignatureAlgorithm::RsaSha256,
+    SignatureAlgorithm::RsaSha384,
+    SignatureAlgorithm::RsaSha512,
+    SignatureAlgorithm::EcdsaSha256,
+    SignatureAlgorithm::EcdsaSha384,
+    SignatureAlgorithm::EcdsaSha512,
+    SignatureAlgorithm::RsaSha224,
+    SignatureAlgorithm::RsaSha1,
+];
+
+/// Returns the canonical uppercase RFC 3986 percent-encoding of `alg.uri()`.
+const fn encoded_sig_alg(alg: SignatureAlgorithm) -> Option<&'static str> {
+    match alg {
+        SignatureAlgorithm::RsaSha256 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha256")
+        }
+        SignatureAlgorithm::RsaSha384 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha384")
+        }
+        SignatureAlgorithm::RsaSha512 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha512")
+        }
+        SignatureAlgorithm::EcdsaSha256 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha256")
+        }
+        SignatureAlgorithm::EcdsaSha384 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha384")
+        }
+        SignatureAlgorithm::EcdsaSha512 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23ecdsa-sha512")
+        }
+        SignatureAlgorithm::RsaSha224 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha224")
+        }
+        SignatureAlgorithm::RsaSha1 => {
+            Some("http%3A%2F%2Fwww.w3.org%2F2000%2F09%2Fxmldsig%23rsa-sha1")
+        }
+        _ => None,
+    }
+}
+
+/// Zero-allocation fast-path lookup for canonical uppercase RFC 3986-encoded `SigAlg` values.
+fn sig_alg_from_encoded(raw_sig_alg: &str) -> Option<SignatureAlgorithm> {
+    ALL_SIGNATURE_ALGORITHMS
+        .into_iter()
+        .find(|&alg| encoded_sig_alg(alg) == Some(raw_sig_alg))
+}
 
 fn check_url_len(len: usize, max_bytes: usize) -> Result<(), UrlVerifierError> {
     let max_len = max_bytes.saturating_add(MAX_URL_OVERHEAD_BYTES);
@@ -220,21 +269,21 @@ fn map_crypto_key_err(err: CryptoError) -> UrlVerifierError {
 /// Verified raw percent-encoded HTTP-Redirect query parameters borrowed directly from the
 /// verified input URL or query string.
 ///
-/// Callers should decode [`Self::payload`] and [`Self::relay_state`] directly instead of
+/// Callers should decode [`Self::raw_payload`] and [`Self::raw_relay_state`] directly instead of
 /// re-parsing the original URL so they consume the exact values covered by the signature.
 ///
 /// # Decompression safety
 /// Identity Provider callers in the root `samael` crate (with the `idp` feature) can use
 /// `UnverifiedAuthnRequest::from_redirect_url` or `from_redirect_query` for bounded
 /// raw-DEFLATE decompression, strict root-namespace parsing, and typestate signature
-/// verification. Callers decoding [`Self::payload`] manually for an HTTP-Redirect `SAMLRequest`
+/// verification. Callers decoding [`Self::raw_payload`] manually for an HTTP-Redirect `SAMLRequest`
 /// **MUST** bound raw-DEFLATE decompression (for example with `DeflateDecoder::take(max_bytes as u64 + 1)`
 /// and rejecting inputs exceeding `max_bytes` bytes) before passing the decompressed XML to
 /// `UnverifiedAuthnRequest::from_xml_with_max_bytes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VerifiedRedirectQuery<'a> {
-    payload: &'a str,
-    relay_state: Option<&'a str>,
+    raw_payload: &'a str,
+    raw_relay_state: Option<&'a str>,
     signature_algorithm: SignatureAlgorithm,
     matched_key_index: usize,
 }
@@ -242,14 +291,14 @@ pub struct VerifiedRedirectQuery<'a> {
 impl<'a> VerifiedRedirectQuery<'a> {
     /// Returns the raw percent-encoded `SAMLRequest` or `SAMLResponse` parameter value.
     #[must_use]
-    pub const fn payload(&self) -> &'a str {
-        self.payload
+    pub const fn raw_payload(&self) -> &'a str {
+        self.raw_payload
     }
 
     /// Returns the raw percent-encoded `RelayState` parameter value, if present.
     #[must_use]
-    pub const fn relay_state(&self) -> Option<&'a str> {
-        self.relay_state
+    pub const fn raw_relay_state(&self) -> Option<&'a str> {
+        self.raw_relay_state
     }
 
     /// Returns the verified signature algorithm from `SigAlg`.
@@ -448,8 +497,8 @@ impl UrlVerifier {
             &self.policy,
         )?;
         Ok(VerifiedRedirectQuery {
-            payload: raw_payload,
-            relay_state: params.relay_state,
+            raw_payload,
+            raw_relay_state: params.relay_state,
             signature_algorithm,
             matched_key_index,
         })
@@ -509,11 +558,17 @@ fn verify_params_with_keys(
         ));
     }
 
-    let decoded_sig_alg = percent_decode_form_strict(raw_sig_alg)?;
-    let Some(sig_alg) =
-        SignatureAlgorithm::from_uri(&decoded_sig_alg).filter(|&alg| policy.allows_signature(alg))
-    else {
-        return Err(UrlVerifierError::InvalidSignatureAlgorithm(decoded_sig_alg));
+    let sig_alg = match sig_alg_from_encoded(raw_sig_alg) {
+        Some(alg) if policy.allows_signature(alg) => alg,
+        _ => {
+            let decoded_sig_alg = percent_decode_form_strict(raw_sig_alg)?;
+            let Some(alg) = SignatureAlgorithm::from_uri(&decoded_sig_alg)
+                .filter(|&alg| policy.allows_signature(alg))
+            else {
+                return Err(UrlVerifierError::InvalidSignatureAlgorithm(decoded_sig_alg));
+            };
+            alg
+        }
     };
 
     let mut saw_any_key = false;
@@ -652,11 +707,10 @@ pub fn sign_url_with(
     sign_url_inner(unsigned_url, private_key, alg, policy, &mut SystemRng)
 }
 
-/// Like the 4-argument [`sign_url_with`] (not the 2-argument [`sign_url`]), supplying `rng` for
-/// RSA signature blinding.
+/// Like [`sign_url_with`], supplying `rng` for RSA signature blinding.
 ///
 /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
-pub fn sign_url_with_rng<R: EntropySource + ?Sized>(
+pub fn sign_url_with_alg_policy_and_rng<R: EntropySource + ?Sized>(
     unsigned_url: &str,
     private_key: &PrivateKey,
     alg: SignatureAlgorithm,
@@ -711,13 +765,14 @@ fn sign_url_inner(
         .check_rsa_bits(private_key.rsa_bits())
         .map_err(map_crypto_key_err)?;
 
-    let encoded_sig_alg = rfc3986_percent_encode(alg.uri());
+    let encoded_sig_alg = encoded_sig_alg(alg)
+        .ok_or_else(|| UrlVerifierError::InvalidSignatureAlgorithm(alg.uri().to_owned()))?;
     let sep_len = usize::from(!raw_query.ends_with('&'));
+    let prefix_len = "SigAlg=".len() + "&Signature=".len() + encoded_sig_alg.len();
     let base_len = unsigned_url
         .len()
         .saturating_add(sep_len)
-        .saturating_add("SigAlg=".len() + "&Signature=".len())
-        .saturating_add(encoded_sig_alg.len());
+        .saturating_add(prefix_len);
     check_url_len(
         base_len.saturating_add(min_encoded_signature_len(private_key, alg)),
         policy.max_xml_bytes,
@@ -728,16 +783,29 @@ fn sign_url_inner(
         payload_key,
         raw_payload,
         params.relay_state,
-        &encoded_sig_alg,
+        encoded_sig_alg,
     )?;
 
     let signature = signing::sign_prehash(private_key, alg, digest.as_slice(), rng)?;
-    let encoded_signature = rfc3986_percent_encode(&encode_base64_compact(&signature));
+    let signature_b64 = encode_base64_compact(&signature);
+    let extra_pct = signature_b64
+        .bytes()
+        .filter(|&b| matches!(b, b'+' | b'/' | b'='))
+        .count()
+        .saturating_mul(2);
+    let mut appended = String::with_capacity(
+        prefix_len
+            .saturating_add(signature_b64.len())
+            .saturating_add(extra_pct),
+    );
+    appended.push_str("SigAlg=");
+    appended.push_str(encoded_sig_alg);
+    appended.push_str("&Signature=");
+    rfc3986_percent_encode_into(&signature_b64, &mut appended);
     check_url_len(
-        base_len.saturating_add(encoded_signature.len()),
+        base_len.saturating_add(appended.len() - prefix_len),
         policy.max_xml_bytes,
     )?;
-    let appended = format!("SigAlg={encoded_sig_alg}&Signature={encoded_signature}");
     Ok(append_query_params(unsigned_url, &appended))
 }
 
@@ -829,6 +897,8 @@ fn hash_canonical_signed_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use samael_core::url::rfc3986_percent_encode;
+
     use crate::keys::KeySpec;
 
     const IDP_KEY_DER: &[u8] = include_bytes!("../../../test_vectors/idp_private_key.der");
@@ -860,8 +930,8 @@ mod tests {
         .unwrap();
         assert!(signed_req.ends_with("#frag"));
         let verified_req = rsa_verifier.verify_request_url(&signed_req).unwrap();
-        assert_eq!(verified_req.payload(), "abc%2Bdef");
-        assert_eq!(verified_req.relay_state(), None);
+        assert_eq!(verified_req.raw_payload(), "abc%2Bdef");
+        assert_eq!(verified_req.raw_relay_state(), None);
         assert_eq!(
             verified_req.signature_algorithm(),
             SignatureAlgorithm::RsaSha256
@@ -884,8 +954,8 @@ mod tests {
         )
         .unwrap();
         let verified_resp = ec_verifier.verify_response_url(&signed_resp).unwrap();
-        assert_eq!(verified_resp.payload(), "xyz%3D");
-        assert_eq!(verified_resp.relay_state(), Some("home%20page"));
+        assert_eq!(verified_resp.raw_payload(), "xyz%3D");
+        assert_eq!(verified_resp.raw_relay_state(), Some("home%20page"));
         assert_eq!(
             verified_resp.signature_algorithm(),
             SignatureAlgorithm::EcdsaSha256
@@ -1772,7 +1842,10 @@ mod tests {
         .unwrap();
         assert!(signed_max.len() <= max_len);
         assert_eq!(
-            bounded.verify_response_url(&signed_max).unwrap().payload(),
+            bounded
+                .verify_response_url(&signed_max)
+                .unwrap()
+                .raw_payload(),
             payload
         );
 
@@ -1908,7 +1981,10 @@ mod tests {
             let signed_ok = sign_url_with(&unsigned_ok, key, alg, &policy).unwrap();
             assert_eq!(signed_ok.len(), max_len);
             assert_eq!(
-                verifier.verify_request_url(&signed_ok).unwrap().payload(),
+                verifier
+                    .verify_request_url(&signed_ok)
+                    .unwrap()
+                    .raw_payload(),
                 "a"
             );
         }
@@ -1939,7 +2015,10 @@ mod tests {
             let signed = sign_url_with(&exact, &p256_key, alg, &policy).unwrap();
             assert_eq!(signed.len(), max_len);
             assert_eq!(
-                p256_verifier.verify_request_url(&signed).unwrap().payload(),
+                p256_verifier
+                    .verify_request_url(&signed)
+                    .unwrap()
+                    .raw_payload(),
                 "a"
             );
             let over = format!("{prefix}{}{suffix}", "x".repeat(pad_len + 1));
@@ -2080,10 +2159,48 @@ mod tests {
                 let verified = verifier
                     .verify_request_url(&signed)
                     .expect("signed redirect URL must verify");
-                prop_assert_eq!(verified.payload(), payload.as_str());
-                prop_assert_eq!(verified.relay_state(), relay_state.as_deref());
+                prop_assert_eq!(verified.raw_payload(), payload.as_str());
+                prop_assert_eq!(verified.raw_relay_state(), relay_state.as_deref());
                 prop_assert_eq!(verified.signature_algorithm(), SignatureAlgorithm::EcdsaSha256);
             }
         }
+    }
+
+    #[test]
+    fn encoded_sig_alg_matches_rfc3986_and_fast_path_preserves_fallback() {
+        for alg in ALL_SIGNATURE_ALGORITHMS {
+            let expected = rfc3986_percent_encode(alg.uri());
+            let encoded = encoded_sig_alg(alg).expect("every SignatureAlgorithm has an encoding");
+            assert_eq!(encoded, expected, "{alg:?}");
+            assert_eq!(sig_alg_from_encoded(encoded), Some(alg), "{alg:?}");
+            assert_eq!(sig_alg_from_encoded(&encoded.to_ascii_lowercase()), None);
+        }
+
+        // Disallowed canonical SigAlg still returns InvalidSignatureAlgorithm with the decoded URI.
+        let (_, verifier) = rsa_pair();
+        let disallowed_enc = encoded_sig_alg(SignatureAlgorithm::RsaSha224).unwrap();
+        assert!(matches!(
+            verifier.verify_request_query(&format!(
+                "SAMLRequest=abc&SigAlg={disallowed_enc}&Signature=AAAA"
+            )),
+            Err(UrlVerifierError::InvalidSignatureAlgorithm(uri))
+                if uri == SignatureAlgorithm::RsaSha224.uri()
+        ));
+
+        // Lowercase percent-encoding still falls back to decoding and is accepted when allowed.
+        let (rsa_key, rsa_verifier) = rsa_pair();
+        let lower_alg = encoded_sig_alg(SignatureAlgorithm::RsaSha256)
+            .unwrap()
+            .to_ascii_lowercase();
+        let to_sign = format!("SAMLRequest=abc&SigAlg={lower_alg}");
+        let sig = rfc3986_percent_encode(&encode_base64_compact(
+            &signing::sign(&rsa_key, SignatureAlgorithm::RsaSha256, to_sign.as_bytes()).unwrap(),
+        ));
+        let query = format!("{to_sign}&Signature={sig}");
+        let verified = rsa_verifier.verify_request_query(&query).unwrap();
+        assert_eq!(
+            verified.signature_algorithm(),
+            SignatureAlgorithm::RsaSha256
+        );
     }
 }

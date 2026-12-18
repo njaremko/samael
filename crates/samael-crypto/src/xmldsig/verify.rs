@@ -1,13 +1,15 @@
 //! Strict XMLDSig grammar validation, digest-first verification, lazy key resolution, and
 //! structural extraction of the verified SAML element.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use roxmltree::{Document, Node, NodeId};
 
 use samael_core::algorithms::{C14nAlgorithm, DigestAlgorithm, SignatureAlgorithm};
 use samael_core::ns::{
-    SAML_ASSERTION_NS, SAML_PROTOCOL_NS, TRANSFORM_ENVELOPED, XML_DSIG_NS, XML_EXC_C14N_NS,
+    SAML_ASSERTION_NS, SAML_METADATA_NS, SAML_PROTOCOL_NS, TRANSFORM_ENVELOPED, XML_DSIG_NS,
+    XML_EXC_C14N_NS,
 };
 
 use crate::error::CryptoError;
@@ -500,12 +502,13 @@ pub fn verify_and_extract_self_signed(
     if summary.root_closed && !summary.saw_signature {
         return Err(CryptoError::MissingSignature);
     }
-    let doc = parse_prepared_xml(&prepared, policy.max_xml_nodes)?;
+    let normalized = prepared.into_normalized();
+    let doc = parse_prepared_xml(&normalized, policy.max_xml_nodes)?;
+    let scan = scan_document(&doc, policy.max_xml_depth)?;
     let mut certs = extract_root_signature_certs_from_doc(&doc, max_certs)?;
     if certs.is_empty() {
         return Err(CryptoError::EmptyCertificates);
     }
-    let scan = scan_document(&doc, policy.max_xml_depth)?;
     let verified = verify_scanned_doc(&doc, scan, &KeySource::Certs(&certs), policy)?;
     let cert = certs.swap_remove(verified.matched_cert_index());
     Ok((verified, cert))
@@ -546,7 +549,8 @@ fn with_scanned_doc<R>(
     {
         return Err(CryptoError::MissingSignature);
     }
-    let doc = parse_prepared_xml(&prepared, policy.max_xml_nodes)?;
+    let normalized = prepared.into_normalized();
+    let doc = parse_prepared_xml(&normalized, policy.max_xml_nodes)?;
     let scan = scan_document(&doc, policy.max_xml_depth)?;
     f(&doc, scan)
 }
@@ -698,18 +702,40 @@ fn verify_scanned_doc<'a>(
         xml,
         root_was_signed,
         matched_cert_index: primary_matched_cert_index,
-        root_local_name: extracted.tag_name().name().to_owned(),
+        root_local_name: intern_root_local_name(extracted.tag_name().name()),
         root_namespace: extracted
             .tag_name()
             .namespace()
             .filter(|ns| !ns.is_empty())
-            .map(str::to_owned),
+            .map(intern_root_namespace),
         has_encrypted_assertion: is_response && scan.root_has_encrypted_assertion,
         has_signed_direct_assertion: is_response
             && candidates
                 .iter()
                 .any(|candidate| is_direct_assertion(root, candidate.meta.target)),
     })
+}
+
+fn intern_root_local_name(name: &str) -> Cow<'static, str> {
+    match name {
+        "Response" => Cow::Borrowed("Response"),
+        "Assertion" => Cow::Borrowed("Assertion"),
+        "AuthnRequest" => Cow::Borrowed("AuthnRequest"),
+        "LogoutRequest" => Cow::Borrowed("LogoutRequest"),
+        "LogoutResponse" => Cow::Borrowed("LogoutResponse"),
+        "EntityDescriptor" => Cow::Borrowed("EntityDescriptor"),
+        "EntitiesDescriptor" => Cow::Borrowed("EntitiesDescriptor"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn intern_root_namespace(ns: &str) -> Cow<'static, str> {
+    match ns {
+        SAML_PROTOCOL_NS => Cow::Borrowed(SAML_PROTOCOL_NS),
+        SAML_ASSERTION_NS => Cow::Borrowed(SAML_ASSERTION_NS),
+        SAML_METADATA_NS => Cow::Borrowed(SAML_METADATA_NS),
+        other => Cow::Owned(other.to_owned()),
+    }
 }
 
 fn is_direct_assertion(root: Node<'_, '_>, node: Node<'_, '_>) -> bool {

@@ -196,6 +196,10 @@ pub(crate) fn sign(
 ///
 /// For `EcdsaSha512` (P-521), callers must pass the raw 64-byte SHA-512 digest without
 /// left-padding (safe on `p521 >= 0.14.1` / `ecdsa >= 0.17.1`).
+///
+/// Upstream zeroization caveats: `rfc6979` 0.6.0 / `ecdsa` 0.17.1 leave the ECDSA signing nonce
+/// `k` and `HmacDrbg` state unzeroized on the stack, and `rsa` 0.10.0 leaves transient
+/// `BoxedUint` / Montgomery intermediates unzeroized on the heap.
 pub(crate) fn sign_prehash(
     key: &PrivateKey,
     alg: SignatureAlgorithm,

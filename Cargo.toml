@@ -22,7 +22,7 @@ samael-schema = { version = "=0.2.0", path = "crates/samael-schema" }
 samael-crypto = { version = "=0.2.0", path = "crates/samael-crypto", default-features = false }
 
 # Core / XML / serialization
-base64 = "0.22.1"
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 flate2 = { version = "1.1.0", default-features = false, features = ["miniz_oxide"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 quick-xml = { version = "0.41.0", default-features = false }

@@ -40,7 +40,7 @@ impl_xml_struct_deserialize! {
         opt {
             "@affiliationOwnerID" => affiliation_owner_id,
             "@ID" => id,
-            "@validUntil" => valid_until,
+            "@validUntil" => valid_until [timestamp],
             "@cacheDuration" => cache_duration,
             "Signature" => signature,
         }

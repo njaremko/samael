@@ -6,7 +6,7 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::define_field_enum;
 use samael_core::ns::{SAML_ASSERTION_NS, SAML_PROTOCOL_NS};
 use samael_core::traits::{
-    ParseError, ToXml, XmlWriteError, XmlWriter, push_opt_attr, set_unique_field,
+    ParseError, ToXml, XmlWriteError, XmlWriter, push_opt_attr, set_unique_field, trim_xml_ws,
     write_text_elements,
 };
 use serde::{Deserialize, Deserializer, de};
@@ -70,7 +70,7 @@ impl RequestedAuthnContext {
     /// whitespace-only).
     #[must_use]
     pub fn new(refs: AuthnContextRefs) -> Option<Self> {
-        if refs.is_empty() || refs.as_slice().iter().any(|s| s.trim().is_empty()) {
+        if refs.is_empty() || refs.as_slice().iter().any(|s| trim_xml_ws(s).is_empty()) {
             return None;
         }
         Some(Self {
@@ -158,9 +158,15 @@ impl<'de> Deserialize<'de> for RequestedAuthnContext {
                                 ));
                             }
                             let item: ContextRefValue = map.next_value()?;
-                            if let Some(value) = item.value.filter(|s| !s.trim().is_empty()) {
-                                values.push(value);
-                            }
+                            let Some(value) = item.value.filter(|s| !trim_xml_ws(s).is_empty())
+                            else {
+                                return Err(de::Error::custom(if field_is_class {
+                                    "AuthnContextClassRef must not be empty or whitespace-only"
+                                } else {
+                                    "AuthnContextDeclRef must not be empty or whitespace-only"
+                                }));
+                            };
+                            values.push(value);
                         }
                         Field::Ignore => {
                             let _ = map.next_value::<de::IgnoredAny>()?;
@@ -173,13 +179,6 @@ impl<'de> Deserialize<'de> for RequestedAuthnContext {
                         "RequestedAuthnContext must contain at least one AuthnContextClassRef or AuthnContextDeclRef",
                     ));
                 };
-                if values.is_empty() {
-                    return Err(de::Error::custom(if is_class {
-                        "RequestedAuthnContext must contain at least one non-empty AuthnContextClassRef"
-                    } else {
-                        "RequestedAuthnContext must contain at least one non-empty AuthnContextDeclRef"
-                    }));
-                }
                 let refs = if is_class {
                     AuthnContextRefs::ClassRefs(values)
                 } else {
@@ -391,22 +390,30 @@ mod test {
             ),
             (
                 r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextClassRef/></saml2p:RequestedAuthnContext>"#,
-                "at least one non-empty AuthnContextClassRef",
+                "AuthnContextClassRef must not be empty or whitespace-only",
             ),
             (
                 r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextClassRef></saml2:AuthnContextClassRef><saml2:AuthnContextClassRef>   </saml2:AuthnContextClassRef></saml2p:RequestedAuthnContext>"#,
-                "at least one non-empty AuthnContextClassRef",
+                "AuthnContextClassRef must not be empty or whitespace-only",
+            ),
+            (
+                r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextClassRef>urn:a</saml2:AuthnContextClassRef><saml2:AuthnContextClassRef>   </saml2:AuthnContextClassRef></saml2p:RequestedAuthnContext>"#,
+                "AuthnContextClassRef must not be empty or whitespace-only",
             ),
             (
                 r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextDeclRef/></saml2p:RequestedAuthnContext>"#,
-                "at least one non-empty AuthnContextDeclRef",
+                "AuthnContextDeclRef must not be empty or whitespace-only",
+            ),
+            (
+                r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextDeclRef>urn:a</saml2:AuthnContextDeclRef><saml2:AuthnContextDeclRef/></saml2p:RequestedAuthnContext>"#,
+                "AuthnContextDeclRef must not be empty or whitespace-only",
             ),
             (
                 r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextClassRef>urn:a</saml2:AuthnContextClassRef><saml2:AuthnContextDeclRef>urn:b</saml2:AuthnContextDeclRef></saml2p:RequestedAuthnContext>"#,
                 "cannot contain both AuthnContextClassRef and AuthnContextDeclRef",
             ),
             (
-                r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextClassRef/><saml2:AuthnContextDeclRef>urn:b</saml2:AuthnContextDeclRef></saml2p:RequestedAuthnContext>"#,
+                r#"<saml2p:RequestedAuthnContext xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:AuthnContextClassRef>urn:a</saml2:AuthnContextClassRef><saml2:AuthnContextDeclRef/></saml2p:RequestedAuthnContext>"#,
                 "cannot contain both AuthnContextClassRef and AuthnContextDeclRef",
             ),
         ];

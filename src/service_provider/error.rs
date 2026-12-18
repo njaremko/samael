@@ -301,9 +301,6 @@ pub enum Error {
     /// An I/O error occurred (for example, while deflating an HTTP-Redirect payload).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// A decoded SAML response was not valid UTF-8.
-    #[error("Invalid UTF-8 in SAML response: {0}")]
-    Utf8(#[from] std::str::Utf8Error),
 }
 
 struct BadStatusCodeDisplay<'a> {

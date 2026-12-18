@@ -6,7 +6,7 @@ use samael_core::ns::XML_DSIG_NS;
 use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_opt_attr, write_all};
 use serde::Deserialize;
 
-use crate::EncryptedKey;
+use crate::{EncryptedKey, MAX_ENCRYPTED_KEYS};
 
 const NAME: &str = "ds:KeyInfo";
 const SCHEMA: (&str, &str) = ("xmlns:ds", XML_DSIG_NS);
@@ -32,7 +32,7 @@ impl_xml_struct_deserialize! {
             "@Id" => id,
         }
         vec {
-            "EncryptedKey" => encrypted_key,
+            "EncryptedKey" => encrypted_key [max = MAX_ENCRYPTED_KEYS],
             "RetrievalMethod" => retrieval_methods,
         }
     }
@@ -58,16 +58,16 @@ impl ToXml for EncryptedKeyInfo {
 /// XML-DSig `<ds:RetrievalMethod>` element locating key material by URI.
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RetrievalMethod {
-    /// URI (typically a same-document `#id` fragment) identifying the referenced key element (`URI`).
+    /// Optional URI (typically a same-document `#id` fragment) identifying the referenced key element (`URI`).
     #[serde(rename = "@URI")]
-    pub uri: String,
+    pub uri: Option<String>,
 }
 
 impl ToXml for RetrievalMethod {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let writer = writer.inner_mut();
         let mut root = BytesStart::new(RETRIEVAL_METHOD_NAME);
-        root.push_attribute(("URI", self.uri.as_str()));
+        push_opt_attr(&mut root, "URI", self.uri.as_deref());
         writer.write_event(Event::Start(root))?;
         writer.write_event(Event::End(BytesEnd::new(RETRIEVAL_METHOD_NAME)))?;
         Ok(())
@@ -88,7 +88,7 @@ mod test {
         assert_eq!(
             parsed.retrieval_methods,
             vec![RetrievalMethod {
-                uri: "#key1".to_owned(),
+                uri: Some("#key1".to_owned()),
             }]
         );
 
@@ -109,7 +109,7 @@ mod test {
         assert_eq!(
             parsed_dsig.retrieval_methods,
             vec![RetrievalMethod {
-                uri: "#key2".to_owned(),
+                uri: Some("#key2".to_owned()),
             }]
         );
     }
@@ -141,10 +141,10 @@ mod test {
             parsed.retrieval_methods,
             vec![
                 RetrievalMethod {
-                    uri: "#k1".to_owned(),
+                    uri: Some("#k1".to_owned()),
                 },
                 RetrievalMethod {
-                    uri: "#k2".to_owned(),
+                    uri: Some("#k2".to_owned()),
                 },
             ]
         );
@@ -172,10 +172,44 @@ mod test {
         let parsed: EncryptedKeyInfo =
             deserialize_xml(&xml).expect("interleaved KeyInfo with large X509Data should parse");
         assert_eq!(parsed.retrieval_methods.len(), 2);
-        assert_eq!(parsed.retrieval_methods[0].uri, "#r1");
-        assert_eq!(parsed.retrieval_methods[1].uri, "#r2");
+        assert_eq!(parsed.retrieval_methods[0].uri.as_deref(), Some("#r1"));
+        assert_eq!(parsed.retrieval_methods[1].uri.as_deref(), Some("#r2"));
         assert_eq!(parsed.encrypted_key.len(), 2);
         assert_eq!(parsed.encrypted_key[0].id.as_deref(), Some("ek1"));
         assert_eq!(parsed.encrypted_key[1].id.as_deref(), Some("ek2"));
+    }
+
+    #[test]
+    fn test_encrypted_key_info_key_limit_and_optional_retrieval_uri() {
+        let no_uri: RetrievalMethod = deserialize_xml(
+            r#"<ds:RetrievalMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#,
+        )
+        .unwrap();
+        assert_eq!(no_uri.uri, None);
+        assert_eq!(
+            no_uri.to_xml().unwrap(),
+            "<ds:RetrievalMethod></ds:RetrievalMethod>"
+        );
+
+        let keys_ok = "<xenc:EncryptedKey/>".repeat(MAX_ENCRYPTED_KEYS);
+        let ok_xml = format!(
+            r#"<ds:KeyInfo xmlns:ds="{XML_DSIG_NS}" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">{keys_ok}</ds:KeyInfo>"#
+        );
+        assert_eq!(
+            deserialize_xml::<EncryptedKeyInfo>(&ok_xml)
+                .unwrap()
+                .encrypted_key
+                .len(),
+            MAX_ENCRYPTED_KEYS
+        );
+
+        let keys_over = "<xenc:EncryptedKey/>".repeat(MAX_ENCRYPTED_KEYS + 1);
+        let over_xml = format!(
+            r#"<ds:KeyInfo xmlns:ds="{XML_DSIG_NS}" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">{keys_over}</ds:KeyInfo>"#
+        );
+        assert!(matches!(
+            deserialize_xml::<EncryptedKeyInfo>(&over_xml),
+            Err(samael_core::traits::ParseError::Xml(ref msg)) if msg.contains("EncryptedKey")
+        ));
     }
 }

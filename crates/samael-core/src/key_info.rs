@@ -131,4 +131,33 @@ mod test {
         let empty: KeyInfo = deserialize_xml("<ds:KeyInfo/>").unwrap();
         assert!(empty.x509_data.is_empty());
     }
+
+    #[test]
+    fn test_key_info_xml_size_hint() {
+        assert_eq!(KeyInfo::default().xml_size_hint(), 64);
+        assert_eq!(
+            KeyInfo {
+                id: None,
+                x509_data: vec![X509Data::default()],
+            }
+            .xml_size_hint(),
+            1536
+        );
+        assert_eq!(
+            KeyInfo {
+                id: None,
+                x509_data: vec![X509Data::default(); 682],
+            }
+            .xml_size_hint(),
+            1_047_552
+        );
+        assert_eq!(
+            KeyInfo {
+                id: None,
+                x509_data: vec![X509Data::default(); 683],
+            }
+            .xml_size_hint(),
+            1_048_576
+        );
+    }
 }
