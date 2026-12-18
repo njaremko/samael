@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::{Engine as _, engine::general_purpose};
+use hegel::TestCase;
+use hegel::generators as gs;
 use rsa::pkcs8::DecodePublicKey as _;
 use serde_json::Value;
 use sha2::{Sha256, Sha384, Sha512};
@@ -43,7 +45,7 @@ use samael::metadata::{
     EntitiesDescriptor, EntityDescriptor, EntityDescriptorType, IdpSsoDescriptor, IndexedEndpoint,
     KeyDescriptor, LocalizedName, Organization, RoleExtensions, SpSsoDescriptor, UiInfo,
 };
-use samael::ns::{NAMEID_FORMAT_ENTITY, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS};
+use samael::ns::{NAMEID_FORMAT_ENTITY, SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS};
 use samael::schema::{
     Assertion, AudienceRestriction, CipherData, CipherValue, Conditions, EncryptedData,
     EncryptedKey, EncryptionMethod, Issuer, LogoutRequest, LogoutResponse, Mgf, NameId,
@@ -126,6 +128,10 @@ fn rel_display(root: &Path, path: &Path) -> String {
 fn wrap_for_strict_ns(xml: &str) -> String {
     let stripped = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
     let body = if let Some(after_prefix) = stripped.strip_prefix("<?xml")
+        && after_prefix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace)
         && let Some(end) = after_prefix.find("?>")
     {
         &after_prefix[end + 2..]
@@ -164,8 +170,10 @@ fn decode_hex(hex: &str) -> Vec<u8> {
         }
     };
     hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| (nibble(hi) << 4) | nibble(lo))
         .collect()
 }
 
@@ -176,10 +184,20 @@ fn decode_b64_ws(input: &str) -> Vec<u8> {
         .unwrap_or_else(|err| panic!("invalid base64: {err}"))
 }
 
-fn has_doctype_outside_comments_and_cdata(xml: &str) -> bool {
+fn has_prolog_doctype(xml: &str) -> bool {
     let bytes = xml.as_bytes();
-    let mut i = 0;
+    let mut i = if bytes.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
     while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
         let rest = &bytes[i..];
         if rest.starts_with(b"<!--") {
             match find_bytes(&rest[4..], b"-->") {
@@ -191,18 +209,12 @@ fn has_doctype_outside_comments_and_cdata(xml: &str) -> bool {
                 Some(end) => i += 2 + end + 2,
                 None => break,
             }
-        } else if rest.starts_with(b"<![CDATA[") {
-            match find_bytes(&rest[9..], b"]]>") {
-                Some(end) => i += 9 + end + 3,
-                None => break,
-            }
-        } else if rest
-            .get(..9)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!DOCTYPE"))
-        {
+        } else if rest.starts_with(b"<!DOCTYPE") {
             return true;
         } else {
-            i += 1;
+            // Stop once the root element `<...`, a non-DOCTYPE `<!...` markup
+            // declaration, or stray prolog text begins.
+            break;
         }
     }
     false
@@ -388,15 +400,18 @@ fn w3c_xmlconf_conformance() {
     );
 
     let dummy_cert = Certificate::from_der(IDP_RSA_CERT_DER).expect("valid fixture cert");
+    let dummy_ec_key = PrivateKey::from_pem(EC_KEY_PEM).expect("valid fixture EC key");
     let policy = SignaturePolicy::default();
 
     let mut total_tests = 0usize;
     let mut utf8_tests = 0usize;
     let mut doctype_tests = 0usize;
     let mut doctype_exact_err = 0usize;
+    let mut sig_doctype_exact_err = 0usize;
     let mut not_wf_checked = 0usize;
     let mut ns10_not_wf_checked = 0usize;
     let mut wf_dtd_free_checked = 0usize;
+    let mut saw_allowlist: BTreeSet<String> = BTreeSet::new();
     let mut unexpected_ok: Vec<String> = Vec::new();
     let mut unexpected_wf_err: Vec<String> = Vec::new();
 
@@ -440,29 +455,73 @@ fn w3c_xmlconf_conformance() {
                 "unexpected self-signed verification success on xmlconf `{rel}`"
             );
 
-            let has_doctype = has_doctype_outside_comments_and_cdata(xml);
+            let has_doctype = has_prolog_doctype(xml);
             if has_doctype {
                 doctype_tests += 1;
                 if matches!(de_res, Err(ParseError::DtdNotAllowed)) {
                     doctype_exact_err += 1;
+                }
+                if matches!(sig_res, Err(CryptoError::DtdNotAllowed)) {
+                    sig_doctype_exact_err += 1;
                 }
                 assert!(
                     de_res.is_err(),
                     "expected DTD-containing xmlconf `{rel}` (`{}`) to be rejected",
                     entry.id
                 );
+                assert!(
+                    !matches!(sig_res, Err(CryptoError::MissingSignature)),
+                    "expected DTD-containing xmlconf `{rel}` (`{}`) to fail as malformed/DTD in `verify_and_extract_signed`, not MissingSignature",
+                    entry.id
+                );
+                assert!(
+                    !matches!(self_sig_res, Err(CryptoError::MissingSignature)),
+                    "expected DTD-containing xmlconf `{rel}` (`{}`) to fail as malformed/DTD in `verify_and_extract_self_signed`, not MissingSignature",
+                    entry.id
+                );
                 continue;
             }
 
-            let is_xml11 =
-                is_xml11_catalog || matches!(entry.recommendation.as_str(), "XML1.1" | "NS1.1");
-            if is_xml11 {
-                continue;
-            }
+            // `sign_xml` unconditionally runs `parse_xml` (`BUILD_DOM = true`), so comparing
+            // `MissingSignature` vs malformed against `sig_res` keeps `BUILD_DOM` paths aligned.
+            let sign_res = sign_xml(xml, &dummy_ec_key, &policy);
+            assert!(
+                sign_res.is_err(),
+                "unexpected sign_xml success on xmlconf `{rel}` (`{}`)",
+                entry.id
+            );
+            assert_eq!(
+                matches!(sign_res, Err(CryptoError::MissingSignature)),
+                matches!(sig_res, Err(CryptoError::MissingSignature)),
+                "sign_xml vs verify_and_extract_signed mismatch on `{}` ({rel}): sign={sign_res:?}, sig={sig_res:?}",
+                entry.id
+            );
+
             if !entry.edition.is_empty() && !entry.edition.split_whitespace().any(|ed| ed == "5") {
                 continue;
             }
+            let is_xml11 =
+                is_xml11_catalog || matches!(entry.recommendation.as_str(), "XML1.1" | "NS1.1");
+            if is_xml11 {
+                assert!(
+                    de_res.is_err(),
+                    "expected XML/NS 1.1 DTD-free `{}` ({rel}) to be rejected by `deserialize_xml`",
+                    entry.id
+                );
+                assert!(
+                    !matches!(sig_res, Err(CryptoError::MissingSignature)),
+                    "expected XML/NS 1.1 DTD-free `{}` ({rel}) to be rejected as malformed by `dom.rs`, not MissingSignature",
+                    entry.id
+                );
+                continue;
+            }
             if entry.namespace == "no" {
+                assert!(
+                    !matches!(sig_res, Err(CryptoError::MissingSignature)),
+                    "expected NAMESPACE=no DTD-free `{}` ({rel}) to be rejected as malformed by `dom.rs`, not MissingSignature",
+                    entry.id
+                );
+                check_strict_ns_rejected(xml, &entry.id);
                 continue;
             }
 
@@ -472,8 +531,14 @@ fn w3c_xmlconf_conformance() {
                     if is_ns10_catalog || entry.recommendation == "NS1.0" {
                         ns10_not_wf_checked += 1;
                     }
+                    assert!(
+                        !matches!(sig_res, Err(CryptoError::MissingSignature)),
+                        "expected `dom.rs` to reject not-wf `{}` ({rel}) as malformed, not MissingSignature",
+                        entry.id
+                    );
                     if de_res.is_ok() {
                         if XMLCONF_NOT_WF_ALLOWLIST.contains(&entry.id.as_str()) {
+                            saw_allowlist.insert(entry.id.clone());
                             check_strict_ns_rejected(xml, &entry.id);
                         } else {
                             unexpected_ok.push(format!("{} ({rel})", entry.id));
@@ -492,6 +557,19 @@ fn w3c_xmlconf_conformance() {
                         "expected MissingSignature for unsigned well-formed `{}` ({rel}), got {sig_res:?}",
                         entry.id
                     );
+                    assert!(
+                        matches!(self_sig_res, Err(CryptoError::MissingSignature)),
+                        "expected self-signed MissingSignature for unsigned well-formed `{}` ({rel}), got {self_sig_res:?}",
+                        entry.id
+                    );
+                }
+                "error" => {
+                    assert_eq!(
+                        de_res.is_ok(),
+                        matches!(sig_res, Err(CryptoError::MissingSignature)),
+                        "xml_de vs dom.rs disagreement on TYPE=error `{}` ({rel}): de={de_res:?}, sig={sig_res:?}",
+                        entry.id
+                    );
                 }
                 _ => {}
             }
@@ -508,6 +586,11 @@ fn w3c_xmlconf_conformance() {
         if let Ok(xml) = std::str::from_utf8(&raw) {
             disk_utf8 += 1;
             let _ = deserialize_xml::<IgnoredElement>(xml);
+            assert!(
+                verify_and_extract_signed(xml, std::slice::from_ref(&dummy_cert), &policy).is_err(),
+                "unexpected signature verification success on disk xmlconf `{}`",
+                rel_display(&root, path)
+            );
         }
     }
 
@@ -530,6 +613,15 @@ fn w3c_xmlconf_conformance() {
     assert!(
         doctype_exact_err >= 1000,
         "expected >= 1000 exact DtdNotAllowed errors, found {doctype_exact_err}"
+    );
+    assert!(
+        sig_doctype_exact_err >= 1000,
+        "expected >= 1000 exact CryptoError::DtdNotAllowed errors, found {sig_doctype_exact_err}"
+    );
+    assert_eq!(
+        saw_allowlist.len(),
+        XMLCONF_NOT_WF_ALLOWLIST.len(),
+        "stale entries in XMLCONF_NOT_WF_ALLOWLIST: saw {saw_allowlist:?}"
     );
     assert!(
         not_wf_checked >= 190,
@@ -666,21 +758,48 @@ fn mattermost_xml_roundtrip_validator() {
         extracted.len()
     );
 
+    const UNBOUND_PREFIX_PAYLOADS: &[&str] = &[
+        r#"<x:Root></x:Root>"#,
+        r#"<x:Root xmlns="http://example.com/"></x:Root>"#,
+        r#"<Root xmlns="http://example.com/1" x:attr="y"/>"#,
+        r#"<x:Root xmlns="http://example.com/1" x:attr="y" x:attr2="z"/>"#,
+    ];
+
     let dummy_cert = Certificate::from_der(IDP_RSA_CERT_DER).expect("valid fixture cert");
+    let dummy_ec_key = PrivateKey::from_pem(EC_KEY_PEM).expect("valid fixture EC key");
     let policy = SignaturePolicy::default();
 
     let mut parsed_benchmark_response = false;
     for payload in &extracted {
         let de_res = deserialize_xml::<IgnoredElement>(payload);
+        let sig_res =
+            verify_and_extract_signed(payload, std::slice::from_ref(&dummy_cert), &policy);
+        let self_sig_res = verify_and_extract_self_signed(payload, 8, &policy);
+        let sign_res = sign_xml(payload, &dummy_ec_key, &policy);
         assert!(
-            verify_and_extract_signed(payload, std::slice::from_ref(&dummy_cert), &policy).is_err(),
+            sig_res.is_err(),
             "unexpected signature verification on extracted payload: {payload:?}"
         );
         assert!(
-            verify_and_extract_self_signed(payload, 8, &policy).is_err(),
+            self_sig_res.is_err(),
             "unexpected self-signed verification on extracted payload: {payload:?}"
         );
+        assert!(
+            sign_res.is_err(),
+            "unexpected sign_xml success on extracted payload: {payload:?}"
+        );
+        assert_eq!(
+            matches!(sign_res, Err(CryptoError::MissingSignature)),
+            matches!(sig_res, Err(CryptoError::MissingSignature)),
+            "sign_xml vs verify_and_extract_signed mismatch on {payload:?}: sign={sign_res:?}, sig={sig_res:?}"
+        );
         if payload.starts_with("<samlp:Response ") {
+            // `BenchmarkSAMLResponse` embeds a real RSA-SHA1 `<dsig:Signature>`, so under the
+            // default policy it fails signature validation rather than returning MissingSignature.
+            assert!(
+                !matches!(sig_res, Err(CryptoError::MissingSignature)),
+                "BenchmarkSAMLResponse unexpectedly returned MissingSignature: {sig_res:?}"
+            );
             assert!(
                 de_res.is_ok(),
                 "BenchmarkSAMLResponse failed deserialize_xml: {de_res:?}"
@@ -690,6 +809,12 @@ fn mattermost_xml_roundtrip_validator() {
                 .expect("BenchmarkSAMLResponse should parse as Response");
             assert_eq!(parsed.version, "2.0");
             parsed_benchmark_response = true;
+        } else if !UNBOUND_PREFIX_PAYLOADS.contains(&payload.as_str()) {
+            assert_eq!(
+                de_res.is_ok(),
+                matches!(sig_res, Err(CryptoError::MissingSignature)),
+                "xml_de vs dom.rs disagreement on {payload:?}: de={de_res:?}, sig={sig_res:?}"
+            );
         }
     }
     assert!(
@@ -734,6 +859,13 @@ fn mattermost_xml_roundtrip_validator() {
             deserialize_xml::<IgnoredElement>(attack).is_err(),
             "expected `deserialize_xml` to reject attack payload: {attack:?}"
         );
+        assert!(
+            !matches!(
+                verify_and_extract_signed(attack, std::slice::from_ref(&dummy_cert), &policy),
+                Err(CryptoError::MissingSignature)
+            ),
+            "expected `dom.rs` to reject attack payload as malformed, not MissingSignature: {attack:?}"
+        );
     }
 
     const DOCTYPE_PAYLOAD: &str = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">"#;
@@ -742,16 +874,22 @@ fn mattermost_xml_roundtrip_validator() {
         deserialize_xml::<IgnoredElement>(DOCTYPE_PAYLOAD),
         Err(ParseError::DtdNotAllowed)
     ));
+    assert!(matches!(
+        verify_and_extract_signed(DOCTYPE_PAYLOAD, std::slice::from_ref(&dummy_cert), &policy),
+        Err(CryptoError::DtdNotAllowed)
+    ));
 
     // Unbound-prefix inputs accepted by Go's `encoding/xml` must fail under strict namespace mode.
-    for unbound in [
-        r#"<x:Root></x:Root>"#,
-        r#"<x:Root xmlns="http://example.com/"></x:Root>"#,
-        r#"<Root xmlns="http://example.com/1" x:attr="y"/>"#,
-        r#"<x:Root xmlns="http://example.com/1" x:attr="y" x:attr2="z"/>"#,
-    ] {
-        assert!(extracted.contains(unbound));
+    for unbound in UNBOUND_PREFIX_PAYLOADS {
+        assert!(extracted.contains(*unbound));
         check_strict_ns_rejected(unbound, unbound);
+        assert!(
+            !matches!(
+                verify_and_extract_signed(unbound, std::slice::from_ref(&dummy_cert), &policy),
+                Err(CryptoError::MissingSignature)
+            ),
+            "expected `dom.rs` to reject unbound-prefix payload as malformed, not MissingSignature: {unbound:?}"
+        );
     }
 }
 
@@ -821,6 +959,11 @@ fn xmlsec_xmldsig_sweep_and_positive_vectors() {
 
     const SWEEP_DIRS: &[&str] = &[
         "merlin-exc-c14n-one",
+        "merlin-exc-c14n-one.modern",
+        "merlin-c14n-three",
+        "merlin-c14n-three.modern",
+        "merlin-xpath-filter2-three",
+        "merlin-xpath-filter2-three.modern",
         "merlin-xmldsig-twenty-three",
         "merlin-xmldsig-twenty-three.modern",
         "aleksey-xmldsig-01",
@@ -830,9 +973,14 @@ fn xmlsec_xmldsig_sweep_and_positive_vectors() {
         "nist-aesgcm",
         "phaos-xmldsig-three",
         "phaos-xmldsig-three.modern",
+        "phaos-xmlenc-three-01",
+        "phaos-xmlenc-three-01.modern",
         "xmldsig11-interop-2012",
+        "xmldsig11-interop-2012.modern",
         "xmlenc11-interop-2012",
+        "xmlenc11-interop-2012.modern",
         "xmldsig2ed-tests",
+        "xmldsig2ed-tests.modern",
     ];
 
     let mut files = Vec::new();
@@ -1100,8 +1248,12 @@ fn xmlsec_xmlenc_and_nist_aesgcm_vectors() {
     let mut enc_files = Vec::new();
     for dir in [
         "merlin-xmlenc-five",
+        "merlin-xmlenc-five.modern",
         "aleksey-xmlenc-01",
+        "phaos-xmlenc-three-01",
+        "phaos-xmlenc-three-01.modern",
         "xmlenc11-interop-2012",
+        "xmlenc11-interop-2012.modern",
     ] {
         collect_xml_files(&root.join(dir), &mut enc_files);
     }
@@ -1963,6 +2115,10 @@ fn wycheproof_crypto_glue() {
                     decrypt_assertion_value_bytes(&encoded, alg, &key),
                     Err(CryptoError::DecryptionFailed)
                 ));
+                assert!(matches!(
+                    decrypt_assertion_value_bytes_ct(&encoded, alg, &key),
+                    Err(CryptoError::DecryptionFailed)
+                ));
                 gcm_aad_rejected += 1;
                 continue;
             }
@@ -1991,6 +2147,7 @@ fn wycheproof_crypto_glue() {
     let mut oaep_valid = 0usize;
     let mut oaep_invalid = 0usize;
     let mut oaep_labeled = 0usize;
+    let mut saw_oaep_allowlist: BTreeSet<(&str, u64)> = BTreeSet::new();
     for (file, params) in [
         (
             "rsa_oaep_2048_sha256_mgf1sha256_test.json",
@@ -2023,6 +2180,10 @@ fn wycheproof_crypto_glue() {
                         decrypt_assertion_key_info(&ct_b64, &labeled_params, &priv_key),
                         Err(CryptoError::DecryptionFailed)
                     ));
+                    assert!(matches!(
+                        decrypt_assertion_key_info(&ct_b64, &params, &priv_key),
+                        Err(CryptoError::DecryptionFailed)
+                    ));
                     oaep_labeled += 1;
                     continue;
                 }
@@ -2044,6 +2205,7 @@ fn wycheproof_crypto_glue() {
                                 KNOWN_RSA_OAEP_NONZERO_Y_ALLOWLIST.contains(&(file, tc_id)),
                                 "unexpected OAEP decrypt Ok for invalid {file} tcId={tc_id}"
                             );
+                            saw_oaep_allowlist.insert((file, tc_id));
                         } else {
                             assert!(matches!(res, Err(CryptoError::DecryptionFailed)));
                         }
@@ -2056,6 +2218,11 @@ fn wycheproof_crypto_glue() {
     assert!(oaep_valid >= 18, "oaep_valid={oaep_valid}");
     assert!(oaep_invalid >= 35, "oaep_invalid={oaep_invalid}");
     assert!(oaep_labeled >= 14, "oaep_labeled={oaep_labeled}");
+    assert_eq!(
+        saw_oaep_allowlist.len(),
+        KNOWN_RSA_OAEP_NONZERO_Y_ALLOWLIST.len(),
+        "stale entries in KNOWN_RSA_OAEP_NONZERO_Y_ALLOWLIST: saw {saw_oaep_allowlist:?}"
+    );
 
     // 3. RSA-PKCS#1 v1.5 decryption (implicit rejection in `rsa` 0.10.0).
     let pkcs1_json = load_json(&vec_dir.join("rsa_pkcs1_2048_test.json"));
@@ -2093,6 +2260,8 @@ fn wycheproof_crypto_glue() {
                     } else if let Ok(synthetic) = res {
                         // Implicit rejection returns deterministic pseudorandom bytes, never `msg`.
                         assert_ne!(synthetic.as_slice(), msg.as_slice());
+                    } else {
+                        assert!(matches!(res, Err(CryptoError::DecryptionFailed)));
                     }
                 }
                 _ => {}
@@ -2168,12 +2337,10 @@ fn wycheproof_crypto_glue() {
                 let res = verifier.verify_request_query(&query);
                 ecdsa_sigs += 1;
                 let result = tc["result"].as_str().expect("result");
-                if is_der || result == "invalid" {
-                    assert!(
-                        res.is_err(),
-                        "unexpected UrlVerifier acceptance for {file} (is_der={is_der}, result={result})"
-                    );
-                }
+                assert!(
+                    res.is_err(),
+                    "unexpected UrlVerifier acceptance for {file} (is_der={is_der}, result={result})"
+                );
             }
         }
     }
@@ -2257,9 +2424,10 @@ fn wycheproof_crypto_glue() {
                     rfc3986_percent_encode(&general_purpose::STANDARD.encode(&sig))
                 );
                 let url_res = verifier.verify_request_query(&query);
-                if result == "invalid" {
-                    assert!(url_res.is_err());
-                }
+                assert!(
+                    url_res.is_err(),
+                    "unexpected UrlVerifier acceptance for {file} tcId={tc_id} (result={result})"
+                );
 
                 let raw_res = match sig_alg {
                     SignatureAlgorithm::RsaSha256 => rsa_pk.pkcs1v15_verify::<Sha256>(&msg, &sig),
@@ -2317,6 +2485,15 @@ fn xmllint_c14n(flag: &str, xml: &str) -> String {
 }
 
 fn render_sig_template(uri: &str, c14n_alg: &str, prefix_list: Option<&str>) -> String {
+    render_sig_template_with_alg(uri, SignatureAlgorithm::RsaSha256, c14n_alg, prefix_list)
+}
+
+fn render_sig_template_with_alg(
+    uri: &str,
+    sig_alg: SignatureAlgorithm,
+    c14n_alg: &str,
+    prefix_list: Option<&str>,
+) -> String {
     let c14n_tx = match prefix_list {
         Some(prefixes) => format!(
             r#"<ds:Transform Algorithm="{c14n_alg}"><ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="{prefixes}"/></ds:Transform>"#
@@ -2342,7 +2519,7 @@ fn render_sig_template(uri: &str, c14n_alg: &str, prefix_list: Option<&str>) -> 
             r#"</ds:Signature>"#,
         ),
         TRANSFORM_EXCL_C14N,
-        SignatureAlgorithm::RsaSha256.uri(),
+        sig_alg.uri(),
         uri,
         TRANSFORM_ENVELOPED,
         c14n_tx,
@@ -2462,4 +2639,191 @@ fn xmllint_differential_c14n() {
         let expected = xmllint_c14n("--c14n", &stripped);
         assert_eq!(verified.xml(), expected, "C14N mismatch on `{rel}`");
     }
+}
+
+#[hegel::test(test_cases = 32)]
+#[ignore = "requires external conformance suites (set SAMAEL_* env vars or run nix flake check)"]
+fn hegel_xmllint_differential_c14n(tc: TestCase) {
+    const NS_POOL: &[&str] = &["urn:ns:a", "urn:ns:b", "urn:ns:c"];
+    const OPT_NS_POOL: &[Option<&str>] =
+        &[None, Some("urn:ns:a"), Some("urn:ns:b"), Some("urn:ns:c")];
+    const DEF_POOL: &[Option<&str>] = &[
+        None,
+        Some(""),
+        Some("urn:ns:a"),
+        Some("urn:ns:b"),
+        Some("urn:ns:c"),
+    ];
+    const LANG_POOL: &[Option<&str>] = &[None, Some("en"), Some("fr"), Some("")];
+    const SPACE_POOL: &[Option<&str>] = &[None, Some("default"), Some("preserve")];
+    const TAG_PREFIXES: &[&str] = &["", "p:", "q:"];
+    const ATTR_VALS: &[&str] = &[
+        "v",
+        "a &amp; b",
+        "&lt;x&gt;&quot;y&quot;",
+        "s 1&#x9;2&#xA;3&#xD;4",
+        "  tab\tnl\nend",
+    ];
+    const LEAF_BODIES: &[&str] = &[
+        "",
+        "plain",
+        "1 &lt; 2 &amp; 3 &gt; 0 &quot;q&quot;",
+        "<![CDATA[1 < 2 & 3 > 0]]>",
+    ];
+
+    let ec_key = PrivateKey::from_pem(EC_KEY_PEM).expect("ec key");
+    let ec_cert = Certificate::from_der(EC_CERT_DER).expect("ec cert");
+    let policy =
+        SignaturePolicy::default().allow_canonicalization_algorithm(C14nAlgorithm::Inclusive);
+
+    let use_inclusive = tc.draw(gs::booleans());
+    let is_case2 = tc.draw(gs::booleans());
+    let add_comment = tc.draw(gs::booleans());
+
+    let root_def = tc.draw(gs::sampled_from(DEF_POOL));
+    let root_p = tc.draw(gs::sampled_from(NS_POOL));
+    let root_q = tc.draw(gs::sampled_from(NS_POOL));
+    let root_lang = tc.draw(gs::sampled_from(LANG_POOL));
+    let root_space = tc.draw(gs::sampled_from(SPACE_POOL));
+    let root_prefix = tc.draw(gs::sampled_from(TAG_PREFIXES));
+
+    let mid_def = tc.draw(gs::sampled_from(DEF_POOL));
+    let mid_p = tc.draw(gs::sampled_from(OPT_NS_POOL));
+    let mid_q = tc.draw(gs::sampled_from(OPT_NS_POOL));
+    let mid_lang = tc.draw(gs::sampled_from(LANG_POOL));
+    let mid_space = tc.draw(gs::sampled_from(SPACE_POOL));
+    let mid_prefix = tc.draw(gs::sampled_from(TAG_PREFIXES));
+    let mid_has_attrs = tc.draw(gs::booleans());
+    let mid_val = tc.draw(gs::sampled_from(ATTR_VALS));
+
+    let leaf_def = tc.draw(gs::sampled_from(DEF_POOL));
+    let leaf_p = tc.draw(gs::sampled_from(OPT_NS_POOL));
+    let leaf_q = tc.draw(gs::sampled_from(OPT_NS_POOL));
+    let leaf_prefix = tc.draw(gs::sampled_from(TAG_PREFIXES));
+    let leaf_has_attrs = tc.draw(gs::booleans());
+    let leaf_val = tc.draw(gs::sampled_from(ATTR_VALS));
+    let leaf_body = tc.draw(gs::sampled_from(LEAF_BODIES));
+
+    let fmt_decls = |def: Option<&str>, p: Option<&str>, q: Option<&str>| -> String {
+        let mut s = String::new();
+        if let Some(u) = def {
+            s.push_str(&format!(r#" xmlns="{u}""#));
+        }
+        if let Some(u) = p {
+            s.push_str(&format!(r#" xmlns:p="{u}""#));
+        }
+        if let Some(u) = q {
+            s.push_str(&format!(r#" xmlns:q="{u}""#));
+        }
+        s
+    };
+    let fmt_xml_attrs = |lang: Option<&str>, space: Option<&str>| -> String {
+        let mut s = String::new();
+        if let Some(v) = lang {
+            s.push_str(&format!(r#" xml:lang="{v}""#));
+        }
+        if let Some(v) = space {
+            s.push_str(&format!(r#" xml:space="{v}""#));
+        }
+        s
+    };
+    let fmt_user_attrs = |eff_p: &str, eff_q: &str, val: &str, include: bool| -> String {
+        if !include {
+            return String::new();
+        }
+        let q_local = if eff_p == eff_q { "m" } else { "k" };
+        format!(r#" z="1" a="{val}" p:k="{val}" q:{q_local}="2""#)
+    };
+
+    let root_decls = fmt_decls(root_def, Some(root_p), Some(root_q));
+    let root_xml_attrs = fmt_xml_attrs(root_lang, root_space);
+    let mid_decls = fmt_decls(mid_def, mid_p, mid_q);
+    let mid_xml_attrs = fmt_xml_attrs(mid_lang, mid_space);
+    let mid_eff_p = mid_p.unwrap_or(root_p);
+    let mid_eff_q = mid_q.unwrap_or(root_q);
+    let mid_attrs = fmt_user_attrs(mid_eff_p, mid_eff_q, mid_val, mid_has_attrs);
+
+    let leaf_decls = fmt_decls(leaf_def, leaf_p, leaf_q);
+    let leaf_eff_p = leaf_p.unwrap_or(mid_eff_p);
+    let leaf_eff_q = leaf_q.unwrap_or(mid_eff_q);
+    let leaf_attrs = fmt_user_attrs(leaf_eff_p, leaf_eff_q, leaf_val, leaf_has_attrs);
+    let leaf_tag = format!("{leaf_prefix}leaf");
+    let leaf_xml = format!("<{leaf_tag}{leaf_decls}{leaf_attrs}>{leaf_body}</{leaf_tag}>");
+
+    let (flag, c14n_alg) = if use_inclusive {
+        ("--c14n", TRANSFORM_INCL_C14N)
+    } else {
+        ("--exc-c14n", TRANSFORM_EXCL_C14N)
+    };
+    // `xmllint` preserves comments while XMLDSig §4.3.3.2 strips them on same-document
+    // references; inject comments only into `doc` (not `oracle_xml`).
+    let comment = if add_comment { "<!-- drop -->" } else { "" };
+
+    let (doc, oracle_xml) = if is_case2 {
+        let sig =
+            render_sig_template_with_alg("#a1", SignatureAlgorithm::EcdsaSha256, c14n_alg, None);
+        let doc = format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}"{root_decls}{root_xml_attrs} ID="r1"><saml:Assertion{mid_decls}{mid_xml_attrs} ID="a1"{mid_attrs}>{sig}{comment}{leaf_xml}</saml:Assertion></samlp:Response>"#
+        );
+        // Hoist non-overridden ancestor namespace declarations (and `xml:*` attributes for
+        // Inclusive C14N) onto a standalone `<saml:Assertion>` so `xmllint` canonicalizes
+        // the exact same subtree context as C14N over `#a1`.
+        let mut hoisted = String::new();
+        if use_inclusive {
+            hoisted.push_str(&format!(r#" xmlns:samlp="{SAML_PROTOCOL_NS}""#));
+        }
+        hoisted.push_str(&format!(r#" xmlns:saml="{SAML_ASSERTION_NS}""#));
+        if mid_def.is_none()
+            && let Some(u) = root_def
+        {
+            hoisted.push_str(&format!(r#" xmlns="{u}""#));
+        }
+        if mid_p.is_none() {
+            hoisted.push_str(&format!(r#" xmlns:p="{root_p}""#));
+        }
+        if mid_q.is_none() {
+            hoisted.push_str(&format!(r#" xmlns:q="{root_q}""#));
+        }
+        if use_inclusive {
+            if mid_lang.is_none()
+                && let Some(v) = root_lang
+            {
+                hoisted.push_str(&format!(r#" xml:lang="{v}""#));
+            }
+            if mid_space.is_none()
+                && let Some(v) = root_space
+            {
+                hoisted.push_str(&format!(r#" xml:space="{v}""#));
+            }
+        }
+        let oracle_xml = format!(
+            r#"<saml:Assertion{hoisted}{mid_decls}{mid_xml_attrs} ID="a1"{mid_attrs}>{leaf_xml}</saml:Assertion>"#
+        );
+        (doc, oracle_xml)
+    } else {
+        let sig =
+            render_sig_template_with_alg("#r1", SignatureAlgorithm::EcdsaSha256, c14n_alg, None);
+        let root_tag = format!("{root_prefix}r");
+        let mid_tag = format!("{mid_prefix}mid");
+        let mid_xml =
+            format!("<{mid_tag}{mid_decls}{mid_xml_attrs}{mid_attrs}>{leaf_xml}</{mid_tag}>");
+        let doc = format!(
+            r#"<{root_tag}{root_decls}{root_xml_attrs} ID="r1">{sig}{comment}{mid_xml}</{root_tag}>"#
+        );
+        let oracle_xml =
+            format!(r#"<{root_tag}{root_decls}{root_xml_attrs} ID="r1">{mid_xml}</{root_tag}>"#);
+        (doc, oracle_xml)
+    };
+
+    let signed = sign_xml(&doc, &ec_key, &policy)
+        .unwrap_or_else(|err| panic!("sign_xml failed: {err}\n{doc}"));
+    let verified = verify_and_extract_signed(&signed, std::slice::from_ref(&ec_cert), &policy)
+        .unwrap_or_else(|err| panic!("verify failed: {err}\n{signed}"));
+    assert_eq!(verified.root_was_signed(), !is_case2);
+    let expected = xmllint_c14n(flag, &oracle_xml);
+    assert_eq!(
+        verified.xml(),
+        expected,
+        "C14N mismatch (flag={flag}, case2={is_case2})\ndoc:\n{doc}\noracle:\n{oracle_xml}"
+    );
 }

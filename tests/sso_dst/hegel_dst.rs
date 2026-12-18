@@ -23,11 +23,12 @@ use samael::service_provider::{
     AuthnRequestBindingExt as _, Error as SpError, ExpectedRequest, ServiceProvider, SpConfig,
 };
 use samael::timing::TimingPolicy;
+use samael::traits::ParseError;
 use samael::{SignedDuration, Timestamp};
 
 use crate::attacker::{
-    AuthnRequestAttackKind, RedirectAttackKind, ResponseAttackCtx, ResponseAttackKind,
-    mutate_authn_request_xml, mutate_redirect_url, mutate_response,
+    AuthnRequestAttackKind, MutationClass, RedirectAttackKind, ResponseAttackCtx,
+    ResponseAttackKind, mutate_authn_request_xml, mutate_redirect_url, mutate_response,
 };
 use crate::fixtures::{
     BuiltResponse, KeyBank, ResponseBuildOpts, ResponseMode, add_mixed_ca_cert_to_sp_ed,
@@ -61,11 +62,14 @@ const UNSIGNED_REDIRECT_ATTACKS: [RedirectAttackKind; 5] = [
     RedirectAttackKind::TrailingDeflateBytes,
 ];
 
-const SIGNED_POST_ATTACKS: [AuthnRequestAttackKind; 9] = [
+const SIGNED_POST_ATTACKS: [AuthnRequestAttackKind; 12] = [
     AuthnRequestAttackKind::SpoofAcsUrl,
+    AuthnRequestAttackKind::AcsUrlWithFragment,
+    AuthnRequestAttackKind::BothAcsIndexAndUrl,
     AuthnRequestAttackKind::WrongDestination,
     AuthnRequestAttackKind::WrongIssuer,
     AuthnRequestAttackKind::Version11,
+    AuthnRequestAttackKind::WrongRootLogoutRequest,
     AuthnRequestAttackKind::DtdInjection,
     AuthnRequestAttackKind::FlipSignatureByte,
     AuthnRequestAttackKind::XmlnsEmptyIssuer,
@@ -73,18 +77,21 @@ const SIGNED_POST_ATTACKS: [AuthnRequestAttackKind; 9] = [
     AuthnRequestAttackKind::NbspPadDestination,
 ];
 
-const UNSIGNED_POST_ATTACKS: [AuthnRequestAttackKind; 8] = [
+const UNSIGNED_POST_ATTACKS: [AuthnRequestAttackKind; 11] = [
     AuthnRequestAttackKind::SpoofAcsUrl,
+    AuthnRequestAttackKind::AcsUrlWithFragment,
+    AuthnRequestAttackKind::BothAcsIndexAndUrl,
     AuthnRequestAttackKind::WrongDestination,
     AuthnRequestAttackKind::WrongIssuer,
     AuthnRequestAttackKind::Version11,
+    AuthnRequestAttackKind::WrongRootLogoutRequest,
     AuthnRequestAttackKind::DtdInjection,
     AuthnRequestAttackKind::XmlnsEmptyIssuer,
     AuthnRequestAttackKind::NbspPadIssuer,
     AuthnRequestAttackKind::NbspPadDestination,
 ];
 
-const RESPONSE_SWAP_ATTACKS: [ResponseAttackKind; 9] = [
+const RESPONSE_SWAP_ATTACKS: [ResponseAttackKind; 18] = [
     ResponseAttackKind::SwapInResponseTo,
     ResponseAttackKind::SwapRecipient,
     ResponseAttackKind::SwapDestination,
@@ -92,20 +99,33 @@ const RESPONSE_SWAP_ATTACKS: [ResponseAttackKind; 9] = [
     ResponseAttackKind::SwapIssuer,
     ResponseAttackKind::SwapIssuerFormat,
     ResponseAttackKind::NonSuccessStatusCode,
+    ResponseAttackKind::RemoveAuthnInstant,
     ResponseAttackKind::AddNotBeforeOnBearer,
     ResponseAttackKind::NbspPadIssuer,
+    ResponseAttackKind::NbspPadDestination,
+    ResponseAttackKind::DtdInjection,
+    ResponseAttackKind::XswWrapInForgedOuter,
+    ResponseAttackKind::XswInjectSecondUnsignedAssertion,
+    ResponseAttackKind::StripOuterSignature,
+    ResponseAttackKind::StripInnerSignature,
+    ResponseAttackKind::Case2AddSiblingEncryptedAssertion,
+    ResponseAttackKind::TextChangingCommentInNameId,
 ];
 
 struct HegelEntropy<'a> {
     tc: &'a TestCase,
-    fail_next: bool,
+    fail_on_call: Option<u8>,
     counter: u64,
 }
 
 impl EntropySource for HegelEntropy<'_> {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), EntropyError> {
-        if std::mem::take(&mut self.fail_next) {
-            return Err(EntropyError::new("hegel entropy fault"));
+        if let Some(remaining) = self.fail_on_call.as_mut() {
+            if *remaining <= 1 {
+                self.fail_on_call = None;
+                return Err(EntropyError::new("hegel entropy fault"));
+            }
+            *remaining -= 1;
         }
         let bytes = self
             .tc
@@ -229,7 +249,8 @@ struct SsoStateMachine {
     probes: Probes,
     requests: Vec<CapturedReq>,
     responses: Vec<CapturedResp>,
-    fail_next_entropy: bool,
+    accepted_replay_until: BTreeMap<(usize, String), Timestamp>,
+    fail_on_call: Option<u8>,
     entropy_counter: u64,
 }
 
@@ -279,7 +300,8 @@ impl SsoStateMachine {
             probes: Probes::default(),
             requests: Vec::new(),
             responses: Vec::new(),
-            fail_next_entropy: false,
+            accepted_replay_until: BTreeMap::new(),
+            fail_on_call: None,
             entropy_counter: 0,
         };
         for i in 0..2 {
@@ -425,6 +447,80 @@ impl SsoStateMachine {
             );
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mint_response(
+        &mut self,
+        tc: &TestCase,
+        idp_idx: usize,
+        sp_idx: usize,
+        sp_entity_id: &str,
+        acs_url: &str,
+        in_response_to: Option<String>,
+        resp_mode: ResponseMode,
+        idp_now: Timestamp,
+        policy: &samael::crypto::SignaturePolicy,
+    ) -> bool {
+        let creds = &self.keys.get(self.idps[idp_idx].active_key_id).creds;
+        let mut params = AuthnResponseParams::new(
+            &self.idps[idp_idx].entity_id,
+            sp_entity_id,
+            acs_url,
+            SUBJECT_USER,
+        )
+        .validity(SignedDuration::from_secs(60));
+        if let Some(ref irt) = in_response_to {
+            params = params.in_response_to(irt);
+        }
+        let opts = ResponseBuildOpts::new(resp_mode, creds);
+        let mut enc_rng = SimRng::seed_from_u64(0);
+        let mut entropy = HegelEntropy {
+            tc,
+            fail_on_call: self.fail_on_call,
+            counter: self.entropy_counter,
+        };
+        let built_res = build_response_at_with_rng(
+            &self.idps[idp_idx].idp,
+            &params,
+            &opts,
+            idp_now,
+            policy,
+            &mut enc_rng,
+            &mut entropy,
+        );
+        self.fail_on_call = entropy.fail_on_call;
+        self.entropy_counter = entropy.counter;
+        let built = match built_res {
+            Ok(b) => b,
+            Err(IdpError::Crypto(CryptoError::RandomGenerationFailed(_))) => {
+                tc.event("entropy_fault");
+                return false;
+            }
+            Err(err) => panic!("hegel build_response_at_with_rng failed: {err:?}"),
+        };
+
+        self.oracle.record_assertion(IssuedAssertion {
+            assertion_id: built.assertion_id.clone(),
+            response_id: built.response_id.clone(),
+            idp_idx,
+            target_sp_idx: sp_idx,
+            subject_name_id: SUBJECT_USER.to_owned(),
+            attributes: BTreeMap::new(),
+            in_response_to,
+            mode: resp_mode,
+            outer_cert: built.outer_cert.clone(),
+            inner_cert: built.inner_cert.clone(),
+            not_on_or_after: built.not_on_or_after,
+            used_rsa_1_5: false,
+            used_cbc: false,
+        });
+        self.responses.push(CapturedResp {
+            built,
+            idp_idx,
+            sp_idx,
+        });
+        true
+    }
 }
 
 #[hegel::state_machine]
@@ -456,7 +552,7 @@ impl SsoStateMachine {
 
         let mut entropy = HegelEntropy {
             tc: &tc,
-            fail_next: self.fail_next_entropy,
+            fail_on_call: self.fail_on_call,
             counter: self.entropy_counter,
         };
         let req_res = self.sps[sp_idx].idp_views[&idp_idx]
@@ -465,8 +561,9 @@ impl SsoStateMachine {
         let req = match req_res {
             Ok(r) => r,
             Err(SpError::Crypto(CryptoError::RandomGenerationFailed(_))) => {
-                self.fail_next_entropy = entropy.fail_next;
+                self.fail_on_call = entropy.fail_on_call;
                 self.entropy_counter = entropy.counter;
+                tc.event("entropy_fault");
                 return;
             }
             Err(err) => panic!("hegel make_authn_request_at_with_rng failed: {err:?}"),
@@ -491,8 +588,9 @@ impl SsoStateMachine {
                 Err(SpError::UrlSign(UrlVerifierError::Crypto(
                     CryptoError::RandomGenerationFailed(_),
                 ))) => {
-                    self.fail_next_entropy = entropy.fail_next;
+                    self.fail_on_call = entropy.fail_on_call;
                     self.entropy_counter = entropy.counter;
+                    tc.event("entropy_fault");
                     return;
                 }
                 Err(err) => panic!("hegel redirect binding failed: {err:?}"),
@@ -513,8 +611,9 @@ impl SsoStateMachine {
                 Err(SpError::SignXml(SignXmlError::Crypto(
                     CryptoError::RandomGenerationFailed(_),
                 ))) => {
-                    self.fail_next_entropy = entropy.fail_next;
+                    self.fail_on_call = entropy.fail_on_call;
                     self.entropy_counter = entropy.counter;
+                    tc.event("entropy_fault");
                     return;
                 }
                 Err(err) => panic!("hegel POST binding failed: {err:?}"),
@@ -524,7 +623,7 @@ impl SsoStateMachine {
                 .and_then(|v| String::from_utf8(v).ok());
             (pb.saml_request, xml)
         };
-        self.fail_next_entropy = entropy.fail_next;
+        self.fail_on_call = entropy.fail_on_call;
         self.entropy_counter = entropy.counter;
 
         let expected_raw_relay_state =
@@ -554,86 +653,170 @@ impl SsoStateMachine {
         tc.event("issue_request");
     }
 
+    #[rule(weight = 2.0)]
+    fn issue_idp_initiated_response(&mut self, tc: TestCase) {
+        let idp_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+        let sp_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(1));
+        let mode_idx = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
+        let resp_mode = match mode_idx {
+            0 => ResponseMode::Case1a,
+            1 => ResponseMode::Case2,
+            _ => ResponseMode::Case1aInnerSigned,
+        };
+
+        self.advance_sim_ms(500);
+        let idp_now = ts_from_ms(self.idps[idp_idx].clock.now_ms(self.sim_ms));
+        let sp_entity_id = self.sps[sp_idx].entity_id.clone();
+        let acs_url = self.sps[sp_idx].acs_url.clone();
+        let policy = policy_for(false, false);
+        if self.mint_response(
+            &tc,
+            idp_idx,
+            sp_idx,
+            &sp_entity_id,
+            &acs_url,
+            None,
+            resp_mode,
+            idp_now,
+            &policy,
+        ) {
+            tc.event("idp_initiated_issued");
+        }
+    }
+
     #[rule(weight = 4.0)]
     fn deliver_request(&mut self, tc: TestCase) {
         tc.assume(!self.requests.is_empty());
-        tc.event("deliver_request");
         let req_idx = tc.draw(
             gs::integers::<usize>()
                 .min_value(0)
                 .max_value(self.requests.len() - 1),
         );
         let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
-        let mut_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(8));
         let test_into_owned = tc.draw(gs::booleans());
         let test_self_signed_on_redirect = tc.draw(gs::booleans());
-        let resp_case2 = tc.draw(gs::booleans());
+        let resp_mode_idx = tc.draw(gs::integers::<u8>().min_value(0).max_value(2));
 
         self.advance_sim_ms(500);
         let cap = self.requests[req_idx].clone();
         let policy = policy_for(false, false);
 
-        let (target_idp, is_invalidating, payload, is_raw_query, is_hash_before_sig, debug_origin) =
-            match mode {
-                0 => (cap.idp_idx, false, cap.payload, false, false, "Valid"),
-                2 => (1 - cap.idp_idx, true, cap.payload, false, false, "CrossIdp"),
-                _ => {
-                    if cap.is_redirect {
-                        let list: &[RedirectAttackKind] = if cap.signed {
-                            &SIGNED_REDIRECT_ATTACKS
-                        } else {
-                            &UNSIGNED_REDIRECT_ATTACKS
-                        };
-                        let kind = list[mut_idx % list.len()];
-                        let Some((mutated, raw_q)) = mutate_redirect_url(&cap.payload, kind) else {
-                            return;
-                        };
-                        (
-                            cap.idp_idx,
-                            true,
-                            mutated,
-                            raw_q,
-                            kind == RedirectAttackKind::HashBeforeSignature,
-                            "MutatedRedirect",
-                        )
+        let (
+            target_idp,
+            is_invalidating,
+            payload,
+            is_raw_query,
+            is_hash_before_sig,
+            is_dtd_attack,
+            debug_origin,
+        ) = match mode {
+            0 => (
+                cap.idp_idx,
+                false,
+                cap.payload,
+                false,
+                false,
+                false,
+                "Valid",
+            ),
+            2 => (
+                1 - cap.idp_idx,
+                true,
+                cap.payload,
+                false,
+                false,
+                false,
+                "CrossIdp",
+            ),
+            _ => {
+                if cap.is_redirect {
+                    let list: &[RedirectAttackKind] = if cap.signed {
+                        &SIGNED_REDIRECT_ATTACKS
                     } else {
-                        let Some(ref raw_xml) = cap.raw_xml else {
-                            return;
-                        };
-                        let list: &[AuthnRequestAttackKind] = if cap.signed {
-                            &SIGNED_POST_ATTACKS
-                        } else {
-                            &UNSIGNED_POST_ATTACKS
-                        };
-                        let kind = list[mut_idx % list.len()];
-                        let sp_creds = &self.keys.get(self.sps[cap.sp_idx].signing_key_id).creds;
-                        let ca_creds = &self.keys.get(self.keys.rsa1024_ca).creds;
-                        let resign = cap.signed.then_some(sp_creds);
-                        let mut mut_rng = SimRng::seed_from_u64(0);
-                        let Some(mutated_xml) = mutate_authn_request_xml(
-                            raw_xml,
-                            kind,
-                            resign,
-                            ca_creds,
-                            &policy,
-                            &mut mut_rng,
-                        ) else {
-                            return;
-                        };
-                        (
-                            cap.idp_idx,
-                            true,
-                            general_purpose::STANDARD.encode(mutated_xml.as_bytes()),
-                            false,
-                            false,
-                            "MutatedPost",
-                        )
-                    }
+                        &UNSIGNED_REDIRECT_ATTACKS
+                    };
+                    let mut_idx = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(list.len() - 1),
+                    );
+                    let kind = list[mut_idx];
+                    let Some((mutated, raw_q)) = mutate_redirect_url(&cap.payload, kind) else {
+                        tc.event("req_noop_mutation");
+                        return;
+                    };
+                    (
+                        cap.idp_idx,
+                        true,
+                        mutated,
+                        raw_q,
+                        kind == RedirectAttackKind::HashBeforeSignature,
+                        false,
+                        "MutatedRedirect",
+                    )
+                } else {
+                    let Some(ref raw_xml) = cap.raw_xml else {
+                        tc.event("req_noop_mutation");
+                        return;
+                    };
+                    let list: &[AuthnRequestAttackKind] = if cap.signed {
+                        &SIGNED_POST_ATTACKS
+                    } else {
+                        &UNSIGNED_POST_ATTACKS
+                    };
+                    let mut_idx = tc.draw(
+                        gs::integers::<usize>()
+                            .min_value(0)
+                            .max_value(list.len() - 1),
+                    );
+                    let kind = list[mut_idx];
+                    let sp_creds = &self.keys.get(self.sps[cap.sp_idx].signing_key_id).creds;
+                    let ca_creds = &self.keys.get(self.keys.rsa1024_ca).creds;
+                    let resign = cap.signed.then_some(sp_creds);
+                    let mut mut_rng = SimRng::seed_from_u64(0);
+                    let Some(mutated_xml) = mutate_authn_request_xml(
+                        raw_xml,
+                        kind,
+                        resign,
+                        ca_creds,
+                        &policy,
+                        &mut mut_rng,
+                    ) else {
+                        tc.event("req_noop_mutation");
+                        return;
+                    };
+                    (
+                        cap.idp_idx,
+                        true,
+                        general_purpose::STANDARD.encode(mutated_xml.as_bytes()),
+                        false,
+                        false,
+                        kind == AuthnRequestAttackKind::DtdInjection,
+                        "MutatedPost",
+                    )
                 }
-            };
+            }
+        };
+        tc.event("deliver_request");
 
-        let Ok(unverified) = parse_unverified_req(&payload, cap.is_redirect, is_raw_query) else {
-            return;
+        let unverified = match parse_unverified_req(&payload, cap.is_redirect, is_raw_query) {
+            Ok(u) => {
+                assert!(
+                    !is_dtd_attack,
+                    "DtdInjection AuthnRequest unexpectedly passed parse_unverified_req"
+                );
+                u
+            }
+            Err(err) => {
+                if is_dtd_attack {
+                    assert!(
+                        matches!(err, IdpError::ParseAuthnRequest(ParseError::DtdNotAllowed)),
+                        "DtdInjection AuthnRequest rejected with {err:?}, expected ParseAuthnRequest(DtdNotAllowed)"
+                    );
+                }
+                tc.event("req_rejected");
+                return;
+            }
         };
         let unverified: UnverifiedAuthnRequest<'_> = if test_into_owned {
             let (owned, orig_redir, orig_sig, orig_iss, orig_relay) = {
@@ -687,6 +870,7 @@ impl SsoStateMachine {
             .unverified_issuer()
             .and_then(|iss| self.sps.iter().position(|s| s.entity_id == iss))
         else {
+            tc.event("req_rejected");
             return;
         };
         let idp_now = ts_from_ms(self.idps[target_idp].clock.now_ms(self.sim_ms));
@@ -708,12 +892,16 @@ impl SsoStateMachine {
                             "HashBeforeSignature rejected with {err:?}, expected RedirectVerification"
                         );
                     }
+                    tc.event("req_rejected");
                     return;
                 }
                 Ok(verified) => {
                     match verified.validate_at(&view.metadata, &expected_dest, self.timing, idp_now)
                     {
-                        Err(_) => return,
+                        Err(_) => {
+                            tc.event("req_rejected");
+                            return;
+                        }
                         Ok(val) => {
                             let r = val.request();
                             (
@@ -741,7 +929,10 @@ impl SsoStateMachine {
                 self.timing,
                 idp_now,
             ) {
-                Err(_) => return,
+                Err(_) => {
+                    tc.event("req_rejected");
+                    return;
+                }
                 Ok((acs_url, acs_binding)) => (
                     r.id.clone(),
                     view.metadata.entity_id().to_owned(),
@@ -801,83 +992,58 @@ impl SsoStateMachine {
         if is_invalidating {
             return;
         }
-        let resp_mode = if resp_case2 {
-            ResponseMode::Case2
-        } else {
-            ResponseMode::Case1a
+        let resp_mode = match resp_mode_idx {
+            0 => ResponseMode::Case1a,
+            1 => ResponseMode::Case2,
+            _ => ResponseMode::Case1aInnerSigned,
         };
-        let creds = &self.keys.get(self.idps[target_idp].active_key_id).creds;
-        let params = AuthnResponseParams::new(
-            &self.idps[target_idp].entity_id,
+        if self.mint_response(
+            &tc,
+            target_idp,
+            sp_idx,
             &sp_entity_id,
             &acs_url,
-            SUBJECT_USER,
-        )
-        .in_response_to(&request_id)
-        .validity(SignedDuration::from_secs(60));
-        let opts = ResponseBuildOpts::new(resp_mode, creds);
-        let mut enc_rng = SimRng::seed_from_u64(0);
-        let mut entropy = HegelEntropy {
-            tc: &tc,
-            fail_next: self.fail_next_entropy,
-            counter: self.entropy_counter,
-        };
-        let built_res = build_response_at_with_rng(
-            &self.idps[target_idp].idp,
-            &params,
-            &opts,
+            Some(request_id),
+            resp_mode,
             idp_now,
             &policy,
-            &mut enc_rng,
-            &mut entropy,
-        );
-        self.fail_next_entropy = entropy.fail_next;
-        self.entropy_counter = entropy.counter;
-        let built = match built_res {
-            Ok(b) => b,
-            Err(IdpError::Crypto(CryptoError::RandomGenerationFailed(_))) => return,
-            Err(err) => panic!("hegel build_response_at_with_rng failed: {err:?}"),
-        };
-
-        self.oracle.record_assertion(IssuedAssertion {
-            assertion_id: built.assertion_id.clone(),
-            response_id: built.response_id.clone(),
-            idp_idx: target_idp,
-            target_sp_idx: sp_idx,
-            subject_name_id: SUBJECT_USER.to_owned(),
-            attributes: BTreeMap::new(),
-            in_response_to: Some(request_id),
-            mode: resp_mode,
-            outer_cert: built.outer_cert.clone(),
-            inner_cert: built.inner_cert.clone(),
-            not_on_or_after: built.not_on_or_after,
-            used_rsa_1_5: false,
-            used_cbc: false,
-        });
-        self.responses.push(CapturedResp {
-            built,
-            idp_idx: target_idp,
-            sp_idx,
-        });
-        tc.event("req_accepted");
+        ) {
+            tc.event("req_accepted");
+        }
     }
 
     #[rule(weight = 4.0)]
     fn deliver_response(&mut self, tc: TestCase) {
         tc.assume(!self.responses.is_empty());
-        tc.event("deliver_response");
-        let resp_idx = tc.draw(
-            gs::integers::<usize>()
-                .min_value(0)
-                .max_value(self.responses.len() - 1),
-        );
         let mode = tc.draw(gs::integers::<u8>().min_value(0).max_value(5));
+        let accepted_indices: Vec<usize> = if mode == 3 {
+            self.responses
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, r)| {
+                    self.oracle
+                        .was_accepted(r.sp_idx, &r.built.assertion_id)
+                        .then_some(idx)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let resp_idx = if !accepted_indices.is_empty() {
+            let pick = tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(accepted_indices.len() - 1),
+            );
+            accepted_indices[pick]
+        } else {
+            tc.draw(
+                gs::integers::<usize>()
+                    .min_value(0)
+                    .max_value(self.responses.len() - 1),
+            )
+        };
         let via_post = tc.draw(gs::booleans());
-        let swap_idx = tc.draw(
-            gs::integers::<usize>()
-                .min_value(0)
-                .max_value(RESPONSE_SWAP_ATTACKS.len() - 1),
-        );
 
         self.advance_sim_ms(500);
         let cap = self.responses[resp_idx].clone();
@@ -890,14 +1056,21 @@ impl SsoStateMachine {
             .expect("rsa3072 pub");
 
         let (target_sp, target_idp, xml, origin) = match mode {
-            0 | 3 => (
-                cap.sp_idx,
-                cap.idp_idx,
-                cap.built.xml,
-                DeliveryOrigin::Honest {
-                    assertion_id: cap.built.assertion_id,
-                },
-            ),
+            0 | 3 => {
+                let origin = if self
+                    .oracle
+                    .was_accepted(cap.sp_idx, &cap.built.assertion_id)
+                {
+                    DeliveryOrigin::Replay {
+                        assertion_id: cap.built.assertion_id,
+                    }
+                } else {
+                    DeliveryOrigin::Honest {
+                        assertion_id: cap.built.assertion_id,
+                    }
+                };
+                (cap.sp_idx, cap.idp_idx, cap.built.xml, origin)
+            }
             1 => {
                 let ctx = ResponseAttackCtx {
                     keys: self.keys,
@@ -914,6 +1087,7 @@ impl SsoStateMachine {
                     &ctx,
                     &mut mut_rng,
                 ) else {
+                    tc.event("resp_noop_mutation");
                     return;
                 };
                 (
@@ -926,6 +1100,11 @@ impl SsoStateMachine {
                 )
             }
             2 => {
+                let swap_idx = tc.draw(
+                    gs::integers::<usize>()
+                        .min_value(0)
+                        .max_value(RESPONSE_SWAP_ATTACKS.len() - 1),
+                );
                 let kind = RESPONSE_SWAP_ATTACKS[swap_idx];
                 let idp_creds = &self.keys.get(self.idps[cap.idp_idx].active_key_id).creds;
                 let ctx = ResponseAttackCtx {
@@ -938,14 +1117,29 @@ impl SsoStateMachine {
                 };
                 let mut mut_rng = SimRng::seed_from_u64(0);
                 let Some(m) = mutate_response(&cap.built, kind, &ctx, &mut mut_rng) else {
+                    tc.event("resp_noop_mutation");
                     return;
                 };
-                (
-                    cap.sp_idx,
-                    cap.idp_idx,
-                    m.xml,
-                    DeliveryOrigin::Invalidating { attack: kind },
-                )
+                let origin = match m.class {
+                    MutationClass::Invalidating => DeliveryOrigin::Invalidating { attack: kind },
+                    MutationClass::MustPreserveOrReject => {
+                        if self
+                            .oracle
+                            .was_accepted(cap.sp_idx, &cap.built.assertion_id)
+                        {
+                            DeliveryOrigin::Replay {
+                                assertion_id: cap.built.assertion_id,
+                            }
+                        } else {
+                            DeliveryOrigin::EquivMutated {
+                                assertion_id: cap.built.assertion_id,
+                                attack: kind,
+                                effective_mode: m.effective_mode,
+                            }
+                        }
+                    }
+                };
+                (cap.sp_idx, cap.idp_idx, m.xml, origin)
             }
             4 => (
                 1 - cap.sp_idx,
@@ -964,9 +1158,9 @@ impl SsoStateMachine {
                 },
             ),
         };
+        tc.event("deliver_response");
 
         let sp_now = ts_from_ms(self.sps[target_sp].clock.now_ms(self.sim_ms));
-        self.prune_all_replay_caches();
 
         let pending_ids: Vec<String> = self.sps[target_sp]
             .pending_requests
@@ -974,11 +1168,13 @@ impl SsoStateMachine {
             .cloned()
             .collect();
         let pending_refs: Vec<&str> = pending_ids.iter().map(String::as_str).collect();
-        let expected = ExpectedRequest::AnyOf(&pending_refs);
+        let expected = ExpectedRequest::SpOrIdpInitiated {
+            allowed_ids: &pending_refs,
+        };
 
         let mut entropy = HegelEntropy {
             tc: &tc,
-            fail_next: self.fail_next_entropy,
+            fail_on_call: self.fail_on_call,
             counter: self.entropy_counter,
         };
         let parse_res = if via_post {
@@ -991,16 +1187,24 @@ impl SsoStateMachine {
                 .sp
                 .parse_xml_response_at_with_rng(&xml, expected, sp_now, &mut entropy)
         };
-        self.fail_next_entropy = entropy.fail_next;
+        self.fail_on_call = entropy.fail_on_call;
         self.entropy_counter = entropy.counter;
 
-        let Ok(va) = parse_res else {
-            return;
+        let va = match parse_res {
+            Ok(va) => va,
+            Err(err) => {
+                if matches!(err, SpError::Crypto(CryptoError::RandomGenerationFailed(_))) {
+                    tc.event("entropy_fault");
+                }
+                tc.event("resp_rejected");
+                return;
+            }
         };
         if self.sps[target_sp]
             .replay_cache
             .contains_key(va.assertion_id())
         {
+            tc.event("resp_replay_cached");
             return;
         }
 
@@ -1037,6 +1241,9 @@ impl SsoStateMachine {
         let _ = self.sps[target_sp]
             .replay_cache
             .insert(va.assertion_id().to_owned(), va.replay_until());
+        let _ = self
+            .accepted_replay_until
+            .insert((target_sp, va.assertion_id().to_owned()), va.replay_until());
         tc.event("resp_accepted");
     }
 
@@ -1124,8 +1331,9 @@ impl SsoStateMachine {
     }
 
     #[rule(weight = 0.5)]
-    fn arm_entropy_fault(&mut self, _: TestCase) {
-        self.fail_next_entropy = true;
+    fn arm_entropy_fault(&mut self, tc: TestCase) {
+        let call = tc.draw(gs::integers::<u8>().min_value(1).max_value(3));
+        self.fail_on_call = Some(call);
     }
 
     #[invariant(always_run)]
@@ -1147,6 +1355,18 @@ impl SsoStateMachine {
                 assert!(
                     replay_until > watermark,
                     "SP {sp_idx} replay_cache retained expired entry {aid}: {replay_until} <= {watermark}"
+                );
+            }
+        }
+        for ((sp_idx, aid), &replay_until) in &self.accepted_replay_until {
+            let sp = &self.sps[*sp_idx];
+            let watermark = ts_from_ms(sp.clock.peek_ms(self.sim_ms));
+            let eviction_floor = ts_from_ms(sp.eviction_floor_ms);
+            if replay_until > watermark && replay_until >= eviction_floor {
+                assert_eq!(
+                    sp.replay_cache.get(aid),
+                    Some(&replay_until),
+                    "SP {sp_idx} replay_cache missing live accepted assertion {aid} (replay_until={replay_until}, watermark={watermark}, eviction_floor={eviction_floor})"
                 );
             }
         }

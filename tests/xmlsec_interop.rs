@@ -1130,8 +1130,9 @@ fn c14n_byte_for_byte_matches_xmlsec1_store_references() {
         true,
     );
     let expected_attr_cr = extract_pre_digest("bare-cr-attr-before-amp", &stdout, &stderr);
-    let verified_attr_cr = verify_and_extract_signed(&attr_cr_signed, &[rsa_cert], &policy)
-        .expect("samael should normalize bare CR before &amp; in attribute to space");
+    let verified_attr_cr =
+        verify_and_extract_signed(&attr_cr_signed, std::slice::from_ref(&rsa_cert), &policy)
+            .expect("samael should normalize bare CR before &amp; in attribute to space");
     assert_eq!(verified_attr_cr.xml(), expected_attr_cr);
     assert!(verified_attr_cr.xml().contains("val=\"a &amp;b\""));
 
@@ -1146,6 +1147,59 @@ fn c14n_byte_for_byte_matches_xmlsec1_store_references() {
         None,
         false,
     );
+
+    // 10. Depth-3 subtree with `xmlns=""` overriding an outer default namespace (`xmlns="urn:u"`).
+    // Cross-checks `c14n.rs`'s outer-to-inner ancestor replay directly against `xmlsec1`.
+    let d3_tmpl = format!(
+        r#"<r xmlns="urn:u"><mid xmlns=""><Assertion ID="_d3">{}x</Assertion></mid></r>"#,
+        excl_sig("#_d3", None),
+    );
+    let d3_signed = sign_xml(&d3_tmpl, &rsa_key, &policy)
+        .expect("samael should sign depth-3 Assertion under xmlns=\"\"");
+    // Unsigned-root depth-3 documents are intentionally rejected by `verify_and_extract_signed`
+    // (only a signed root or a direct-child `Assertion` of a SAML `Response` is permitted).
+    assert!(matches!(
+        verify_and_extract_signed(&d3_signed, std::slice::from_ref(&rsa_cert), &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+    let d3_path = dir.write("depth3-xmlns-undecl.verify.xml", &d3_signed);
+    let d3_output = Command::new("xmlsec1")
+        .arg("--verify")
+        .arg("--lax-key-search")
+        .arg("--pubkey-cert-pem")
+        .arg(&cert_pem)
+        .arg("--store-references")
+        .arg("--verbose")
+        .arg("--id-attr:ID")
+        .arg("Assertion")
+        .arg(&d3_path)
+        .output()
+        .expect("failed to execute xmlsec1 --verify");
+    let d3_stdout = String::from_utf8(d3_output.stdout).expect("xmlsec1 stdout was not UTF-8");
+    let d3_stderr = String::from_utf8(d3_output.stderr).expect("xmlsec1 stderr was not UTF-8");
+    assert!(
+        d3_output.status.success() && (d3_stdout.contains("OK") || d3_stderr.contains("OK")),
+        "xmlsec1 --verify failed for `depth3-xmlns-undecl` (status: {}).\nstdout:\n{d3_stdout}\nstderr:\n{d3_stderr}",
+        d3_output.status,
+    );
+    let d3_expected = extract_pre_digest("depth3-xmlns-undecl", &d3_stdout, &d3_stderr);
+    assert_eq!(d3_expected, r#"<Assertion ID="_d3">x</Assertion>"#);
+
+    // Also wrap the signed depth-3 `<Assertion>` inside a signed root `<r>` so
+    // `verify_and_extract_signed` exercises and validates the depth-3 inner digest as well.
+    let d3_dual_tmpl = d3_signed.replacen(
+        r#"<r xmlns="urn:u">"#,
+        &format!(
+            r#"<r xmlns="urn:u" ID="_d3_root">{}"#,
+            excl_sig("#_d3_root", None)
+        ),
+        1,
+    );
+    let d3_dual_signed = sign_xml(&d3_dual_tmpl, &rsa_key, &policy)
+        .expect("samael should sign outer root wrapping depth-3 Assertion");
+    let d3_dual_verified = verify_and_extract_signed(&d3_dual_signed, &[rsa_cert], &policy)
+        .expect("samael should verify dual-signed depth-3 Assertion document");
+    assert!(d3_dual_verified.root_was_signed());
 }
 
 #[test]

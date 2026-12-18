@@ -10,7 +10,7 @@
 //! - plus `node-saml/LICENSE` and `test_vectors/third_party/README.md` (213
 //!   files total).
 //!
-//! # Anticipated strictness differences vs upstream (review on `cargo test`)
+//! # Documented strictness differences vs upstream
 //!
 //! 1. **Non-`Z` UTC timestamps (`+00:00` or omitted `Z`):** `samael` enforces
 //!    strict `YYYY-MM-DDThh:mm:ss[.fff...]Z` per SAML Core §1.3.3. All
@@ -38,15 +38,15 @@
 //!    validly signed direct-child `Assertion` beside an unsigned `Assertion`.
 //!    By design, `verify_and_extract_signed` (Case 2) extracts *only* the
 //!    single signed assertion and discards the unsigned wrapper and unsigned
-//!    sibling (so the forged `NameID` is never returned). Confirm during review
-//!    whether that extract-only-signed contract should remain as-is or also
-//!    reject the document outright like an extra `<EncryptedAssertion>`.
-//! 6. **Encoded CR (`&#13;` / `&#xd;`) inside `<SignatureValue>`:** Watch
-//!    `response.root-signed.assertion-unsigned-{13,xd}-signature.xml` on the
-//!    first `cargo test` run. `roxmltree` expands `&#13;`/`&#xd;` to `\r`, and
-//!    `decode_node_base64_bounded` strips `\r` via `is_xml_ws_byte`, so they
-//!    are asserted `Ok`; any failure there would indicate a real parser edge
-//!    case.
+//!    sibling (so the forged `NameID` is never returned). This extract-only-signed
+//!    Case 2 contract is settled: the unsigned sibling is discarded while an extra
+//!    `<EncryptedAssertion>` is rejected outright, and the tests below parse each
+//!    extracted `Assertion` and verify its exact `Subject`/`NameID`.
+//! 6. **Encoded CR (`&#13;` / `&#xd;`) inside `<SignatureValue>`:**
+//!    `samael-crypto`'s flat-arena XML parser expands `&#13;`/`&#xd;` to `\r` via
+//!    `resolve_xml_general_ref`, and `decode_node_base64_bounded` strips `\r` via
+//!    `is_xml_ws_byte`, so `response.root-signed.assertion-unsigned-{13,xd}-signature.xml`
+//!    verify `Ok`.
 //! 7. **`ruby-saml/responses/invalids/` intentionally accepted when trusting
 //!    the embedded `FEIDE` RSA-1024 cert (`AF:E7:1C:28...`):**
 //!    - `duplicated_attributes.xml.base64` (SAML Core §2.7.3 allows repeated
@@ -56,6 +56,7 @@
 //!      `SPNameQualifier == sp_entity_id`).
 //!    - `no_issuer_response.xml.base64` (`<Response>/<Issuer>` is optional per
 //!      SAML Core §3.2.2, and Case 2 ignores the unsigned outer wrapper).
+//!
 //!    All four are verified rejected under an untrusted cert (`ruby-saml.crt`)
 //!    and checked explicitly under their embedded cert.
 //! 8. **Signature child order:** `invalid_signature_position.xml.base64` puts
@@ -70,13 +71,12 @@
 //!    `<AttributeValue>`. `samael` supports only simple text `AttributeValue`s
 //!    and rejects these during XML deserialization (their XMLDSig signatures
 //!    and `testshib` decryption still succeed).
-//! 10. **Watch `unsigned_message_aes{128,192,256}gcm_encrypted_signed_assertion.xml.base64`
-//!     and `response_with_retrieval_method.xml`:** The GCM plaintexts are 1 byte
-//!     longer than the CBC plaintexts (4075 vs 4074, expected to be trailing
-//!     `\n`), and `response_with_retrieval_method.xml`'s inner signature uses
-//!     `InclusiveNamespaces PrefixList="xs"` (upstream `ruby-saml` only tested
-//!     decryption on those fixtures). If either fails, inspect whether it is a
-//!     fixture signature mismatch vs an XML-Enc / C14N difference.
+//! 10. **`unsigned_message_aes{128,192,256}gcm_encrypted_signed_assertion.xml.base64`
+//!     and `response_with_retrieval_method.xml`:** All four decrypt and verify
+//!     cleanly (upstream `ruby-saml` only tested decryption on those fixtures).
+//!     The GCM plaintexts are 1 byte longer than the CBC plaintexts (4075 vs
+//!     4074, trailing `\n`), and `response_with_retrieval_method.xml`'s inner
+//!     signature uses `InclusiveNamespaces PrefixList="xs"`.
 //! 11. **Double-encoded certs and raw-DEFLATE `.base64` fixtures:** Several
 //!     `ruby-saml` fixtures store `base64(PEM)` inside `<X509Certificate>`
 //!     (`adfs_response_sha*.xml`, `adfs_response_xmlns.xml`, `idp_descriptor.xml`),
@@ -91,12 +91,18 @@ use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose};
 use flate2::bufread::DeflateDecoder;
-use samael::crypto::{DEFAULT_MAX_XML_BYTES, verify_and_extract_signed_with_keys};
+use samael::crypto::{
+    ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, KeyTransportParams, XMLENC_RSA_OAEP_MGF1P,
+    decode_encrypted_value, decrypt_assertion_key_info, decrypt_assertion_value_bytes,
+    verify_and_extract_signed_with_keys,
+};
 use samael::key_info::{KeyInfo, X509Data};
 use samael::metadata::{IdpSsoDescriptor, KeyDescriptor};
 use samael::ns::SAML_PROTOCOL_NS;
 use samael::prelude::*;
 use samael::schema::LogoutRequest;
+use samael::traits::trim_xml_ws;
+use sha1::{Digest as _, Sha1};
 
 const THIRD_PARTY_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test_vectors/third_party");
 
@@ -1060,10 +1066,25 @@ fn ruby_saml_attack_and_cve_responses() {
     // assertion: `samael` Case 2 extracts *only* the signed assertion and never
     // exposes `bogus@onelogin.com`.
     let assertion_wrapped = load_xml("ruby-saml/responses/response_assertion_wrapped.xml.base64");
-    let extracted = verify_and_extract_signed(&assertion_wrapped, &[cert1.clone()], &policy)
-        .expect("single signed direct-child assertion extracted");
+    let extracted =
+        verify_and_extract_signed(&assertion_wrapped, std::slice::from_ref(&cert1), &policy)
+            .expect("single signed direct-child assertion extracted");
     assert!(!extracted.root_was_signed());
-    assert!(extracted.xml().contains("test@onelogin.com"));
+    let extracted_assertion =
+        Assertion::from_xml_with_max_bytes(extracted.xml(), DEFAULT_MAX_XML_BYTES)
+            .expect("extracted signed assertion parses");
+    assert_eq!(
+        extracted_assertion.id,
+        "pfx9516b0f3-4536-10f6-c6fa-9dd523e1498c"
+    );
+    assert_eq!(
+        extracted_assertion
+            .subject
+            .as_ref()
+            .and_then(|s| s.name_id.as_ref())
+            .map(|n| n.value.as_str()),
+        Some("test@onelogin.com")
+    );
     assert!(!extracted.xml().contains("bogus@onelogin.com"));
     let wrapped_sp = build_sp(
         "audience",
@@ -1204,13 +1225,19 @@ fn ruby_saml_attack_and_cve_responses() {
     let ds_root_cert = extract_embedded_cert(&load_xml(
         "ruby-saml/responses/response_with_ds_namespace_at_the_root.xml.base64",
     ));
+    // Without `rsa-1-5`, `aes_sp` still refuses both `no_saml_ns` and `des192`
+    // below with opaque `SpError::DecryptionFailed`.
+    #[cfg(feature = "rsa-1-5")]
+    let aes_dec = dec_cbc.allow_rsa_1_5(true);
+    #[cfg(not(feature = "rsa-1-5"))]
+    let aes_dec = dec_cbc;
     let aes_sp = build_sp(
         "http://sp.example.com/demo1/metadata.php",
         "http://sp.example.com/demo1/index.php?acs",
         "http://idp.example.com/metadata.php",
         &ds_root_cert,
         policy,
-        Some(dec_cbc.allow_rsa_1_5(true)),
+        Some(aes_dec),
         false,
     );
     let no_saml_ns = load_xml(
@@ -1244,7 +1271,7 @@ fn ruby_saml_attack_and_cve_responses() {
         .encrypted_assertion
         .expect("EncryptedAssertion present");
     assert!(matches!(
-        des192_ea.decrypt_to_xml(&rkey, true),
+        des192_ea.decrypt_to_xml(&rkey, cfg!(feature = "rsa-1-5")),
         Err(CryptoError::EncryptedAssertionValueMethodUnsupported { .. })
     ));
 }
@@ -1317,26 +1344,66 @@ fn inline_cve_2024_2025_parser_differential_and_xpath_regressions() {
         Err(CryptoError::InvalidSignature)
     ));
 
-    // 6. Real `<ds:DigestValue>` smuggled into `<samlp:Extensions>` while
-    //    `<ds:SignedInfo>`'s digest is forged (defeats unscoped `//ds:DigestValue`).
+    // 6. True CVE-2024-45409 (unscoped `//ds:DigestValue` returning the first
+    //    digest in document order): use an assertion-signed fixture with
+    //    `<ds:SignedInfo>` and `<ds:SignatureValue>` kept completely intact,
+    //    tamper the assertion's `NameID`, compute the real SHA-1 digest of the
+    //    tampered assertion's exc-c14n, and smuggle it into `<samlp:Extensions>`
+    //    *before* `<ds:Signature>`.
     let dv_start = base.find("<ds:DigestValue>").expect("DigestValue open") + 16;
     let dv_end = base.find("</ds:DigestValue>").expect("DigestValue close");
     let real_dv = &base[dv_start..dv_end];
-    let smuggled_dv = base
-        .replacen(
-            &format!("<ds:DigestValue>{real_dv}</ds:DigestValue>"),
-            "<ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue>",
-            1,
-        )
+
+    const ORIG_SA2_NID: &str = "e40c0890745ce9250ad223b59090cc6dc5d1f5a1";
+    const ORIG_SA2_DV: &str = "tn77j1c1D4J7Oi3k5VUZR6b9se4=";
+    let sa2 = load_xml("ruby-saml/responses/response_with_signed_assertion_2.xml.base64");
+    let sa2_cert = Certificate::from_base64(&read_text(
+        "ruby-saml/certificates/certificate_without_head_foot",
+    ))
+    .expect("certificate_without_head_foot parses");
+    let sa2_policy = policy_sha1();
+    let sa2_verified =
+        verify_and_extract_signed(&sa2, std::slice::from_ref(&sa2_cert), &sa2_policy)
+            .expect("baseline assertion-signed fixture verifies");
+    assert!(!sa2_verified.root_was_signed());
+    assert_eq!(
+        general_purpose::STANDARD.encode(Sha1::digest(sa2_verified.xml().as_bytes())),
+        ORIG_SA2_DV,
+        "pre-digest canonical XML must hash to the fixture's DigestValue"
+    );
+    let tampered_sa2_c14n = sa2_verified
+        .xml()
+        .replacen(ORIG_SA2_NID, "admin@evil.example", 1);
+    assert_ne!(tampered_sa2_c14n, sa2_verified.xml());
+    let tampered_sa2_dv =
+        general_purpose::STANDARD.encode(Sha1::digest(tampered_sa2_c14n.as_bytes()));
+    let cve_2024_45409 = sa2
         .replacen(
             "<samlp:Status>",
             &format!(
-                r#"<samlp:Extensions><ds:DigestValue xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{real_dv}</ds:DigestValue></samlp:Extensions><samlp:Status>"#
+                r#"<samlp:Extensions><ds:DigestValue xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{tampered_sa2_dv}</ds:DigestValue></samlp:Extensions><samlp:Status>"#
             ),
             1,
-        );
+        )
+        .replacen(ORIG_SA2_NID, "admin@evil.example", 1);
+    assert!(
+        cve_2024_45409.contains(&format!("<ds:DigestValue>{ORIG_SA2_DV}</ds:DigestValue>")),
+        "SignedInfo DigestValue must remain intact for CVE-2024-45409"
+    );
+    assert!(
+        cve_2024_45409
+            .find(&tampered_sa2_dv)
+            .expect("smuggled DigestValue present")
+            < cve_2024_45409
+                .find("<ds:Signature")
+                .expect("ds:Signature present")
+    );
     assert!(matches!(
-        verify_and_extract_signed(&smuggled_dv, std::slice::from_ref(&cert), &policy),
+        verify_and_extract_signed(
+            &cve_2024_45409,
+            std::slice::from_ref(&sa2_cert),
+            &sa2_policy
+        ),
         Err(CryptoError::InvalidSignature)
     ));
 
@@ -1368,6 +1435,157 @@ fn inline_cve_2024_2025_parser_differential_and_xpath_regressions() {
         Response::from_xml_with_max_bytes(&trailing_root, DEFAULT_MAX_XML_BYTES),
         Err(ParseError::TrailingContent)
     ));
+
+    // 10. Void C14N: empty-string SHA-1 / SHA-256 DigestValue and visibly
+    //     utilized relative namespace URI `xmlns:x="foo"`.
+    const EMPTY_SHA1_B64: &str = "2jmj7l5rSw0yVb/vlWAYkK/YBwk=";
+    const EMPTY_SHA256_B64: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let void_sha1 = base.replacen(
+        &format!("<ds:DigestValue>{real_dv}</ds:DigestValue>"),
+        &format!("<ds:DigestValue>{EMPTY_SHA1_B64}</ds:DigestValue>"),
+        1,
+    );
+    assert_ne!(void_sha1, base);
+    assert!(matches!(
+        verify_and_extract_signed(&void_sha1, std::slice::from_ref(&cert), &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    let adfs_sha256 = read_text("ruby-saml/responses/adfs_response_xmlns.xml");
+    let adfs_sha256_cert = extract_embedded_cert(&adfs_sha256);
+    let void_sha256 = adfs_sha256.replacen(
+        "<DigestValue>5mUndDm7OQSGNYVTevsJw3JRVZiwvlDnR2nprJ+6Mhc=</DigestValue>",
+        &format!("<DigestValue>{EMPTY_SHA256_B64}</DigestValue>"),
+        1,
+    );
+    assert_ne!(void_sha256, adfs_sha256);
+    assert!(matches!(
+        verify_and_extract_signed(
+            &void_sha256,
+            std::slice::from_ref(&adfs_sha256_cert),
+            &SignaturePolicy::default(),
+        ),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    let rel_ns = base.replacen(
+        "<samlp:Response ",
+        r#"<samlp:Response xmlns:x="foo" x:a="1" "#,
+        1,
+    );
+    assert_ne!(rel_ns, base);
+    assert!(matches!(
+        verify_and_extract_signed(&rel_ns, std::slice::from_ref(&cert), &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+    let rel_ns_void = rel_ns.replacen(
+        &format!("<ds:DigestValue>{real_dv}</ds:DigestValue>"),
+        &format!("<ds:DigestValue>{EMPTY_SHA1_B64}</ds:DigestValue>"),
+        1,
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&rel_ns_void, std::slice::from_ref(&cert), &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // 11. Attribute pollution: literal duplicate and namespace-expanded duplicate.
+    for attr_pollution in [
+        base.replacen("<samlp:Status>", r#"<samlp:Status x="1" x="2">"#, 1),
+        base.replacen(
+            "<samlp:Status>",
+            r#"<samlp:Status xmlns:p="urn:x" xmlns:q="urn:x" p:a="1" q:a="2">"#,
+            1,
+        ),
+    ] {
+        assert_ne!(attr_pollution, base);
+        assert!(matches!(
+            verify_and_extract_signed(&attr_pollution, std::slice::from_ref(&cert), &policy),
+            Err(CryptoError::InvalidXml(_))
+        ));
+    }
+
+    // 12. Prefixed and wrong-case ID / XMLDSig attributes (Fragile Lock).
+    for bad_ref in [
+        base.replacen(
+            r#"ID="pfxd7a13e68-5796-a145-71b6-686687cfbe08""#,
+            r#"xmlns:p="urn:x" p:ID="pfxd7a13e68-5796-a145-71b6-686687cfbe08""#,
+            1,
+        ),
+        base.replacen(
+            r#"ID="pfxd7a13e68-5796-a145-71b6-686687cfbe08""#,
+            r#"id="pfxd7a13e68-5796-a145-71b6-686687cfbe08""#,
+            1,
+        ),
+        base.replacen(
+            r##"URI="#pfxd7a13e68-5796-a145-71b6-686687cfbe08""##,
+            r##"xmlns:p="urn:x" p:URI="#pfxd7a13e68-5796-a145-71b6-686687cfbe08""##,
+            1,
+        ),
+    ] {
+        assert_ne!(bad_ref, base);
+        assert!(matches!(
+            verify_and_extract_signed(&bad_ref, std::slice::from_ref(&cert), &policy),
+            Err(CryptoError::InvalidReferenceUri { .. })
+        ));
+    }
+    let prefixed_alg = base.replacen(
+        r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2000/09/xmldsig#rsa-sha1"/>"#,
+        r#"<ds:SignatureMethod xmlns:p="urn:x" p:Algorithm="http://www.w3.org/2000/09/xmldsig#rsa-sha1"/>"#,
+        1,
+    );
+    assert_ne!(prefixed_alg, base);
+    assert!(matches!(
+        verify_and_extract_signed(&prefixed_alg, std::slice::from_ref(&cert), &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // 13. Mixed-namespace child inside `<ds:Signature>` (outer stays in XML_DSIG_NS).
+    let mixed_ns_dv = base.replacen(
+        "<ds:DigestValue>",
+        r#"<ds:DigestValue xmlns:ds="urn:evil">"#,
+        1,
+    );
+    assert_ne!(mixed_ns_dv, base);
+    assert!(matches!(
+        verify_and_extract_signed(&mixed_ns_dv, std::slice::from_ref(&cert), &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
+
+    // 14. Reserved / invalid `xmlns` bindings.
+    for bad_xmlns in [
+        base.replacen(
+            "<samlp:Status>",
+            r#"<samlp:Status xmlns:xml="urn:evil">"#,
+            1,
+        ),
+        base.replacen("<samlp:Status>", r#"<samlp:Status xmlns:a="">"#, 1),
+    ] {
+        assert_ne!(bad_xmlns, base);
+        assert!(matches!(
+            verify_and_extract_signed(&bad_xmlns, std::slice::from_ref(&cert), &policy),
+            Err(CryptoError::InvalidXml(_))
+        ));
+    }
+
+    // 15. Quoted `]>` inside DTD internal subset and mixed-case `<!doctype a>`.
+    for dtd in [
+        base.replacen(
+            "<samlp:Response",
+            "<!DOCTYPE a [ <!ENTITY x \"]>\"> ]>\n<samlp:Response",
+            1,
+        ),
+        base.replacen("<samlp:Response", "<!doctype a>\n<samlp:Response", 1),
+    ] {
+        assert_ne!(dtd, base);
+        assert!(matches!(
+            verify_and_extract_signed(&dtd, std::slice::from_ref(&cert), &policy),
+            Err(CryptoError::DtdNotAllowed)
+        ));
+        assert!(matches!(
+            Response::from_xml_with_max_bytes(&dtd, DEFAULT_MAX_XML_BYTES),
+            Err(ParseError::DtdNotAllowed)
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2295,7 +2513,8 @@ fn node_saml_invalid_signatures_all_29_files() {
     let ts_key = node_saml_testshib_key();
 
     // 27 of the 29 files fail `verify_and_extract_signed` outright.
-    let direct_rejections: &[(&str, fn(&CryptoError) -> bool)] = &[
+    type DirectRejection = (&'static str, fn(&CryptoError) -> bool);
+    let direct_rejections: &[DirectRejection] = &[
         ("logoutrequest.root-signed.duplicate-root-id.xml", |e| {
             matches!(e, CryptoError::DuplicateIdAttribute { .. })
         }),
@@ -2436,28 +2655,62 @@ fn node_saml_invalid_signatures_all_29_files() {
         .expect("outer Response signature is valid");
     assert!(outer.root_was_signed());
     assert!(outer.has_encrypted_assertion());
-    assert!(
-        sp.parse_xml_response_at(&enc_invalid_xml, ExpectedRequest::IdpInitiated, now)
-            .is_err(),
-        "{enc_invalid} must be rejected by ServiceProvider"
-    );
-    // Also inspect the decrypted inner assertion directly (after normalizing
+    assert!(matches!(
+        sp.parse_xml_response_at(&enc_invalid_xml, ExpectedRequest::IdpInitiated, now),
+        Err(SpError::ParseSamlResponse(_))
+    ));
+    // Also inspect the encrypted inner assertion directly (after normalizing
     // the outer `+00:00` timestamp purely so `Response` can deserialize the
-    // `EncryptedAssertion` node): it must fail decryption or signature check.
+    // `EncryptedAssertion` node): `ts_key` decrypts the raw RSA-OAEP +
+    // AES-128-CBC ciphertext, after which `decrypt_to_xml` rejects the inner
+    // `<saml:Assertion>` because it omits `xmlns:saml` (opaque `DecryptionFailed`).
+    // Even after restoring `xmlns:saml`, the tampered inner assertion fails XMLDSig.
     let norm_outer = enc_invalid_xml.replacen("+00:00", "Z", 1);
     let parsed_outer = Response::from_xml_with_max_bytes(&norm_outer, DEFAULT_MAX_XML_BYTES)
         .expect("outer Response with Z parses");
-    if let Ok(inner_xml) = parsed_outer
+    let enc_assertion = parsed_outer
         .encrypted_assertion
-        .expect("EncryptedAssertion present")
-        .decrypt_to_xml(&ts_key, false)
-    {
-        assert!(
-            verify_and_extract_signed(inner_xml.as_str(), std::slice::from_ref(&cert), &policy)
-                .is_err(),
-            "decrypted inner assertion must fail XMLDSig verification"
-        );
-    }
+        .expect("EncryptedAssertion present");
+    assert!(matches!(
+        enc_assertion.decrypt_to_xml(&ts_key, false),
+        Err(CryptoError::DecryptionFailed)
+    ));
+    let ed = enc_assertion.data.as_ref().expect("EncryptedData present");
+    let (value_cv, _) = ed.value_info().expect("EncryptedData value_info");
+    let key_cv = ed
+        .key_info
+        .as_ref()
+        .and_then(|ki| ki.encrypted_key.first())
+        .and_then(|ek| ek.cipher_data.as_ref())
+        .and_then(|cd| cd.cipher_value.as_ref())
+        .expect("EncryptedKey CipherValue present");
+    let cek = decrypt_assertion_key_info(
+        &key_cv.value,
+        &KeyTransportParams::new(XMLENC_RSA_OAEP_MGF1P),
+        &ts_key,
+    )
+    .expect("testshib 4096-bit key unwraps EncryptedKey");
+    let encoded_val = decode_encrypted_value(&value_cv.value).expect("valid CipherValue base64");
+    let inner_bytes = decrypt_assertion_value_bytes(
+        &encoded_val,
+        ContentEncryptionAlgorithm::Aes128Cbc,
+        cek.as_slice(),
+    )
+    .expect("unwrapped CEK decrypts inner assertion");
+    let inner_xml = std::str::from_utf8(inner_bytes.as_slice()).expect("inner assertion is UTF-8");
+    assert!(matches!(
+        verify_and_extract_signed(inner_xml, std::slice::from_ref(&cert), &policy),
+        Err(CryptoError::InvalidXml(_))
+    ));
+    let inner_with_ns = inner_xml.replacen(
+        "<saml:Assertion ",
+        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" "#,
+        1,
+    );
+    assert!(matches!(
+        verify_and_extract_signed(&inner_with_ns, std::slice::from_ref(&cert), &policy),
+        Err(CryptoError::InvalidSignature)
+    ));
 
     // #29: `response.root-unsigned.assertion-signed.assertion-unsigned.xml`.
     // `samael` Case 2 extracts ONLY the single signed direct-child assertion
@@ -2471,10 +2724,21 @@ fn node_saml_invalid_signatures_all_29_files() {
         verify_and_extract_signed(&sibling_xml, std::slice::from_ref(&cert), &policy)
             .expect("Case 2 extracts the single signed direct-child assertion");
     assert!(!sibling_verified.root_was_signed());
-    assert!(
-        sibling_verified
-            .xml()
-            .contains("vincent.vega@evil-corp.com")
+    let sibling_norm = sibling_verified.xml().replace("+00:00", "Z");
+    let sibling_assertion =
+        Assertion::from_xml_with_max_bytes(&sibling_norm, DEFAULT_MAX_XML_BYTES)
+            .expect("extracted signed assertion parses after normalizing +00:00");
+    assert_eq!(
+        sibling_assertion.id,
+        "pfx59cc269d-c4b9-8780-add2-0d79aebd8047"
+    );
+    assert_eq!(
+        sibling_assertion
+            .subject
+            .as_ref()
+            .and_then(|s| s.name_id.as_ref())
+            .map(|n| trim_xml_ws(n.value.as_str())),
+        Some("vincent.vega@evil-corp.com")
     );
     assert!(
         !sibling_verified
@@ -2632,7 +2896,8 @@ fn node_saml_valid_signatures_all_17_files() {
     assert!(verify_and_extract_signed(&cr_xml, std::slice::from_ref(&cert), &policy).is_ok());
 
     // 3 intentionally rejected upstream "valid" fixtures:
-    let intentional_rejections: &[(&str, fn(&CryptoError) -> bool)] = &[
+    type IntentionalRejection = (&'static str, fn(&CryptoError) -> bool);
+    let intentional_rejections: &[IntentionalRejection] = &[
         (
             // Single `<ds:Signature>` carries 2 `<ds:Reference>` elements.
             "response.root-signed.assertion-signed.2advice-signed.xml",
@@ -2853,9 +3118,10 @@ fn node_saml_metadata_logout_encrypted_and_subject_confirmations() {
             .expect("encrypted_name_id logout request parses");
     assert!(enc_nid_req.name_id.is_none());
 
-    // `SubjectConfirmation` variants: all three verify cryptographically, carry
-    // the expected `SubjectConfirmation` counts when timestamps are normalized
-    // to `Z`, and fail `ServiceProvider::parse_xml_response_at` on raw `+00:00`.
+    // `SubjectConfirmation` variants: all three fail closed with `InvalidSignature`
+    // (and `SpError::SignatureValidation(CryptoError::InvalidSignature)`) on their
+    // stale inner Assertion signature, and carry the expected `SubjectConfirmation`
+    // counts when parsed after normalizing timestamps to `Z`.
     let sp = build_sp(
         "onesaml_login",
         "https://evil-corp.madness.com/sso/callback",

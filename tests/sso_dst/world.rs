@@ -3557,7 +3557,7 @@ impl SimWorld {
                     .check_sp_reject(&err, expect_opaque_case3, &mut self.probes)?;
                 self.transcript.update_tag("sp_err");
                 self.transcript.update_tag(sp_error_tag(&err));
-                self.record_reject_probes(&resp, &err);
+                self.record_reject_probes(&resp, &err, expect_opaque_case3);
 
                 if (self.cfg.require_all_honest_succeed || self.healed_phase)
                     && matches!(resp.origin, DeliveryOrigin::Honest { .. })
@@ -3660,7 +3660,12 @@ impl SimWorld {
         }
     }
 
-    fn record_reject_probes(&mut self, resp: &DeliveredResponse, err: &SpError) {
+    fn record_reject_probes(
+        &mut self,
+        resp: &DeliveredResponse,
+        err: &SpError,
+        expect_opaque_case3: bool,
+    ) {
         if matches!(err, SpError::MetadataExpired { .. }) {
             self.probes.record(Probe::SometimesRejectedExpiredMetadata);
             if self.sps[resp.sp_idx]
@@ -3881,11 +3886,20 @@ impl SimWorld {
                     if matches!(
                         err,
                         SpError::ParseSamlResponse(ParseError::DtdNotAllowed)
-                            | SpError::ParseSamlAssertion(ParseError::DtdNotAllowed)
                             | SpError::SignatureValidation(CryptoError::DtdNotAllowed)
-                            | SpError::Crypto(CryptoError::DtdNotAllowed)
                     ) {
                         self.probes.record(Probe::SometimesRejectedDtd);
+                    } else {
+                        assert!(
+                            is_entropy_err
+                                || expect_opaque_case3
+                                || matches!(
+                                    err,
+                                    SpError::MetadataExpired { .. }
+                                        | SpError::MissingIdpSigningCertificates
+                                ),
+                            "DtdInjection response rejected with unexpected error {err:?} (expected DtdNotAllowed)"
+                        );
                     }
                 }
                 _ => {}
