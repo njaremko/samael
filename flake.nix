@@ -133,9 +133,9 @@
             cargo-audit
             cargo-nextest
             # Only used by fixture generation scripts, conformance checks, and `#[ignore]` interop tests.
-            libxml2
-            openssl
-            xmlsec
+            libxml2.bin
+            openssl.bin
+            xmlsec.out
           ];
         };
 
@@ -218,7 +218,7 @@
 
               meta_schema_tree="$(cargo tree --locked --offline -e normal --prefix none -f '{p}' -p samael --no-default-features -F metadata,schema)"
               assert_no_match "metadata,schema" \
-                '^(samael-crypto|rsa|p256|p384|p521|aes|aes-gcm|cbc|sha1|sha2|x509-cert|pkcs1|pkcs8|sec1|spki|der|signature|zeroize|subtle|const-oid|roxmltree|getrandom|flate2|url|openssl|openssl-sys) v' \
+                '^(samael-crypto|rsa|p256|p384|p521|aes|aes-gcm|cbc|sha1|sha2|x509-cert|pkcs1|pkcs8|sec1|spki|der|signature|zeroize|subtle|const-oid|roxmltree|xmlparser|getrandom|flate2|url|openssl|openssl-sys) v' \
                 "$meta_schema_tree"
 
               idp_tree="$(cargo tree --locked --offline -e normal,build --prefix none -f '{p} [{f}]' -p samael --no-default-features -F idp)"
@@ -238,8 +238,8 @@
               assert_no_match "sp (without cert-builder or rsa-1-5)" '^samael-crypto v.*(\[|,)(cert-builder|rsa-1-5)(,|\])' "$sp_tree"
 
               all_normal_tree="$(cargo tree --locked --offline -e normal,build --prefix none -f '{p}' -p samael --all-features)"
-              assert_no_match "all-features (without dev-only PBT/JSON deps)" \
-                '^(hegeltest|hegeltest-c|hegeltest-macros|proptest|serde_json) v' \
+              assert_no_match "all-features (without dev-only PBT/JSON or roxmltree deps)" \
+                '^(hegeltest|hegeltest-c|hegeltest-macros|proptest|serde_json|roxmltree|xmlparser) v' \
                 "$all_normal_tree"
 
               cargoWithProfile test --locked --offline -p samael --no-default-features --lib
@@ -251,7 +251,8 @@
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,sha1 --test schema_crypto
               cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F idp,xmlenc --test xmlsec_interop
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,idp,sha1 --test sso_dst
-              cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,idp,sha1,rsa-1-5 --test third_party_saml
+              cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F sp,sha1 --test third_party_saml
+              cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F sp,idp,sha1,rsa-1-5 --test conformance_suites
               getrandom_hits="$(grep -rnE '\b(getrandom|SysRng)\b' crates/*/src src tests/sso_dst tests/common | grep -v '^crates/samael-crypto/src/rng\.rs:' | grep -v '^[^:]*:[0-9]*:[[:space:]]*//' | grep -Ev '^[^:]+/(tests\.rs):' || true)"
               assert_no_match "non-test getrandom outside samael-crypto/src/rng.rs" '.' "$getrandom_hits"
               cargoWithProfile test --locked --offline --workspace --all-features --doc
@@ -269,7 +270,7 @@
             '';
           });
 
-          # Run the `#[ignore]` xmlsec1/openssl/xmllint CLI differential interoperability tests
+          # Run the `#[ignore]` xmlsec1/openssl CLI differential interoperability tests
           samael-xmlsec-diff = craneLib.mkCargoDerivation (commonArgs // {
             src = testSrc;
             inherit cargoArtifacts;
@@ -277,10 +278,9 @@
             HEGEL_DATABASE = "disabled";
             HEGEL_DERANDOMIZE = "true";
             HEGEL_SUPPRESS_HEALTH_CHECK = "too_slow";
-            nativeBuildInputs = with pkgs; [
-              libxml2
-              openssl
-              xmlsec
+            nativeBuildInputs = [
+              pkgs.openssl.bin
+              pkgs.xmlsec.out
             ];
             doCheck = false;
             doInstallCargoArtifacts = false;
@@ -300,11 +300,7 @@
             SAMAEL_WYCHEPROOF = "${wycheproof}";
             SAMAEL_PYTHON3_SAML = "${python3-saml}";
             SAMAEL_XML_ROUNDTRIP_VALIDATOR = "${xml-roundtrip-validator}";
-            nativeBuildInputs = with pkgs; [
-              libxml2
-              openssl
-              xmlsec
-            ];
+            nativeBuildInputs = [ pkgs.libxml2.bin ];
             doCheck = false;
             doInstallCargoArtifacts = false;
             buildPhaseCargoCommand = "cargoWithProfile test --locked --offline -p samael --all-features --test conformance_suites -- --ignored";
