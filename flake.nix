@@ -44,6 +44,10 @@
             in
             relPath != "fuzz"
             && !lib.hasPrefix "fuzz/" relPath
+            && relPath != ".hegel"
+            && !lib.hasPrefix ".hegel/" relPath
+            && !lib.hasInfix "/.hegel/" relPath
+            && !lib.hasSuffix "/.hegel" relPath
             && (
               craneLib.filterCargoSources path type
               || relPath == "README.md"
@@ -152,6 +156,9 @@
             inherit cargoArtifacts;
             partitions = 1;
             partitionType = "count";
+            HEGEL_DATABASE = "disabled";
+            HEGEL_DERANDOMIZE = "true";
+            HEGEL_SUPPRESS_HEALTH_CHECK = "too_slow";
           });
 
           # Verify feature matrix compilation, dependency isolation, unit tests, doctests, and packaging
@@ -161,6 +168,9 @@
             pnameSuffix = "-features";
             doCheck = false;
             doInstallCargoArtifacts = false;
+            HEGEL_DATABASE = "disabled";
+            HEGEL_DERANDOMIZE = "true";
+            HEGEL_SUPPRESS_HEALTH_CHECK = "too_slow";
             buildPhaseCargoCommand = ''
               assert_no_match() {
                 local label="$1"
@@ -206,6 +216,11 @@
                 "$sp_tree"
               assert_no_match "sp (without cert-builder or rsa-1-5)" '^samael-crypto v.*(\[|,)(cert-builder|rsa-1-5)(,|\])' "$sp_tree"
 
+              all_normal_tree="$(cargo tree --locked --offline -e normal,build --prefix none -f '{p}' -p samael --all-features)"
+              assert_no_match "all-features (without PBT dev-deps)" \
+                '^(hegeltest|hegeltest-c|hegeltest-macros|proptest) v' \
+                "$all_normal_tree"
+
               cargoWithProfile test --locked --offline -p samael --no-default-features --lib
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp --lib
               cargoWithProfile test --locked --offline -p samael --no-default-features -F idp --lib
@@ -215,7 +230,7 @@
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,sha1 --test schema_crypto
               cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F idp,xmlenc --test xmlsec_interop
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,idp,sha1 --test sso_dst
-              getrandom_hits="$(grep -rnE '\b(getrandom|SysRng)\b' crates/*/src src tests/sso_dst | grep -v '^crates/samael-crypto/src/rng\.rs:' | grep -v '^[^:]*:[0-9]*:[[:space:]]*//' | grep -Ev '^[^:]+/(tests\.rs):' || true)"
+              getrandom_hits="$(grep -rnE '\b(getrandom|SysRng)\b' crates/*/src src tests/sso_dst tests/common | grep -v '^crates/samael-crypto/src/rng\.rs:' | grep -v '^[^:]*:[0-9]*:[[:space:]]*//' | grep -Ev '^[^:]+/(tests\.rs):' || true)"
               assert_no_match "non-test getrandom outside samael-crypto/src/rng.rs" '.' "$getrandom_hits"
               cargoWithProfile test --locked --offline --workspace --all-features --doc
               cargo package --locked --offline --no-verify --allow-dirty --registry crates-io -p samael-core
@@ -223,7 +238,7 @@
                 pkg_list="$(cargo package --locked --offline --allow-dirty --list -p "$pkg")"
                 printf '%s\n' "$pkg_list" | grep -qx 'LICENSE' || { echo "ERROR: $pkg package missing LICENSE" >&2; exit 1; }
                 printf '%s\n' "$pkg_list" | grep -qx 'README.md' || { echo "ERROR: $pkg package missing README.md" >&2; exit 1; }
-                assert_no_match "$pkg package" '^(test_vectors|tests|fuzz|clippy\.toml|flake\.)' "$pkg_list"
+                assert_no_match "$pkg package" '^(test_vectors|tests|fuzz|clippy\.toml|flake\.)|(^|/)\.hegel(/|$)' "$pkg_list"
                 if [ "$pkg" = "samael" ]; then
                   printf '%s\n' "$pkg_list" | grep -qx 'CHANGELOG.md' || { echo "ERROR: $pkg package missing CHANGELOG.md" >&2; exit 1; }
                   printf '%s\n' "$pkg_list" | grep -qx 'MIGRATING.md' || { echo "ERROR: $pkg package missing MIGRATING.md" >&2; exit 1; }
