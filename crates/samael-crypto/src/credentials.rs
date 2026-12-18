@@ -15,7 +15,7 @@ use crate::keys::PrivateKey;
 use crate::rng::{EntropySource, SystemRng};
 use crate::x509::Certificate;
 #[cfg(feature = "cert-builder")]
-use crate::x509::CertificateParams;
+use crate::x509::{CertificateParams, validate_self_signed_params};
 
 struct SigningCredentialsInner {
     private_key: PrivateKey,
@@ -103,6 +103,7 @@ impl SigningCredentials {
         now: Timestamp,
         rng: &mut dyn EntropySource,
     ) -> Result<Self, CryptoError> {
+        validate_self_signed_params(params, now)?;
         let private_key = PrivateKey::generate_with_rng(spec, rng)?;
         let certificate = Certificate::self_signed_at_with_rng(&private_key, params, now, rng)?;
         Ok(Self::from_validated(private_key, certificate))

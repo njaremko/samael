@@ -140,6 +140,12 @@ impl NameIdFormat {
     }
 }
 
+impl AsRef<str> for NameIdFormat {
+    fn as_ref(&self) -> &str {
+        self.value()
+    }
+}
+
 impl fmt::Display for NameIdFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.value())

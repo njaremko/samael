@@ -521,6 +521,8 @@ impl ServiceProvider {
 
     /// Like [`Self::make_authn_request_at`], generating the request identifier from `rng`
     /// instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn make_authn_request_at_with_rng<R: EntropySource + ?Sized>(
         &self,
         idp_sso_url: &str,

@@ -413,24 +413,125 @@ const OID_ECDSA_WITH_SHA512: der::oid::ObjectIdentifier =
     der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
 
 #[cfg(feature = "cert-builder")]
+pub(crate) struct ValidatedSelfSignedParams {
+    validity: x509_cert::time::Validity,
+    subject: x509_cert::name::RdnSequence,
+    issuer: x509_cert::name::RdnSequence,
+}
+
+#[cfg(feature = "cert-builder")]
+pub(crate) fn validate_self_signed_params(
+    params: &CertificateParams<'_>,
+    now: Timestamp,
+) -> Result<ValidatedSelfSignedParams, CryptoError> {
+    use der::asn1::{GeneralizedTime, UtcTime};
+    use der::{Any, Tag};
+    use x509_cert::attr::AttributeTypeAndValue;
+    use x509_cert::name::{RdnSequence, RelativeDistinguishedName};
+    use x509_cert::time::{Time, Validity};
+
+    fn cn_name(cn: &str) -> Result<RdnSequence, CryptoError> {
+        if cn.is_empty() {
+            return Err(CryptoError::CertificateBuildFailed {
+                reason: "common name must not be empty",
+            });
+        }
+        let value = Any::new(Tag::Utf8String, cn.as_bytes().to_vec()).map_err(|_| {
+            CryptoError::CertificateBuildFailed {
+                reason: "common name exceeds ASN.1 length limit",
+            }
+        })?;
+        let atv = AttributeTypeAndValue {
+            oid: OID_COMMON_NAME,
+            value,
+        };
+        let mut rdn = RelativeDistinguishedName::default();
+        rdn.insert(atv)
+            .map_err(|_| CryptoError::CertificateBuildFailed {
+                reason: "failed to construct RDN set",
+            })?;
+        let mut seq = RdnSequence::default();
+        seq.push(rdn);
+        Ok(seq)
+    }
+
+    // Accepts whole seconds in 1970-01-01T00:00:00Z..=9999-12-30T22:00:00Z (the intersection of
+    // `der::DateTime` and `jiff::Timestamp::MAX`).
+    fn secs_to_x509_time(sec: i64) -> Result<Time, CryptoError> {
+        const RANGE_ERR: CryptoError = CryptoError::CertificateBuildFailed {
+            reason: "certificate validity timestamp must be in 1970-01-01T00:00:00Z..=9999-12-30T22:00:00Z",
+        };
+        if sec < 0 {
+            return Err(RANGE_ERR);
+        }
+        let ts = Timestamp::from_second(sec).map_err(|_| RANGE_ERR)?;
+        let utc = jiff::tz::Offset::UTC.to_datetime(ts);
+        let year = utc.year();
+        let dt = der::DateTime::new(
+            year as u16,
+            utc.month() as u8,
+            utc.day() as u8,
+            utc.hour() as u8,
+            utc.minute() as u8,
+            utc.second() as u8,
+        )
+        .map_err(|_| CryptoError::CertificateBuildFailed {
+            reason: "certificate validity date is not representable in ASN.1",
+        })?;
+        if year <= 2049 {
+            UtcTime::from_date_time(dt).map(Time::UtcTime).map_err(|_| {
+                CryptoError::CertificateBuildFailed {
+                    reason: "failed to encode UTCTime",
+                }
+            })
+        } else {
+            Ok(Time::GeneralTime(GeneralizedTime::from_date_time(dt)))
+        }
+    }
+
+    let start_sec = now
+        .as_second()
+        .saturating_sub(i64::from(now.subsec_nanosecond() < 0));
+    let end_sec = start_sec.saturating_add(i64::from(params.days_until_expiration) * 86_400);
+
+    let validity = Validity::new(secs_to_x509_time(start_sec)?, secs_to_x509_time(end_sec)?);
+
+    if params
+        .common_name
+        .len()
+        .saturating_add(params.issuer_name.len())
+        > MAX_CERT_DER_BYTES
+    {
+        return Err(CryptoError::CertificateBuildFailed {
+            reason: "certificate DER exceeds maximum size",
+        });
+    }
+
+    let subject = cn_name(params.common_name)?;
+    let issuer = cn_name(params.issuer_name)?;
+    Ok(ValidatedSelfSignedParams {
+        validity,
+        subject,
+        issuer,
+    })
+}
+
+#[cfg(feature = "cert-builder")]
 fn build_self_signed(
     key: &PrivateKey,
     params: &CertificateParams<'_>,
     now: Timestamp,
     rng: &mut dyn EntropySource,
 ) -> Result<Certificate, CryptoError> {
-    use der::asn1::{
-        BitStringRef, ContextSpecific, ContextSpecificRef, GeneralizedTime, OctetString, UtcTime,
-    };
+    use der::asn1::{BitStringRef, ContextSpecific, ContextSpecificRef, OctetString};
     use der::{Any, Encode as _, EncodeValue, FixedTag, Length, Tag, TagMode, TagNumber, Writer};
     use spki::AlgorithmIdentifierOwned;
-    use x509_cert::attr::AttributeTypeAndValue;
     use x509_cert::certificate::Version;
     use x509_cert::ext::Extension;
     use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
-    use x509_cert::name::{RdnSequence, RelativeDistinguishedName};
+    use x509_cert::name::RdnSequence;
     use x509_cert::serial_number::SerialNumber;
-    use x509_cert::time::{Time, Validity};
+    use x509_cert::time::Validity;
 
     use crate::keys::PrivateKeyInner;
 
@@ -518,65 +619,6 @@ fn build_self_signed(
         const TAG: Tag = Tag::Sequence;
     }
 
-    fn cn_name(cn: &str) -> Result<RdnSequence, CryptoError> {
-        if cn.is_empty() {
-            return Err(CryptoError::CertificateBuildFailed {
-                reason: "common name must not be empty",
-            });
-        }
-        let value = Any::new(Tag::Utf8String, cn.as_bytes().to_vec()).map_err(|_| {
-            CryptoError::CertificateBuildFailed {
-                reason: "common name exceeds ASN.1 length limit",
-            }
-        })?;
-        let atv = AttributeTypeAndValue {
-            oid: OID_COMMON_NAME,
-            value,
-        };
-        let mut rdn = RelativeDistinguishedName::default();
-        rdn.insert(atv)
-            .map_err(|_| CryptoError::CertificateBuildFailed {
-                reason: "failed to construct RDN set",
-            })?;
-        let mut seq = RdnSequence::default();
-        seq.push(rdn);
-        Ok(seq)
-    }
-
-    // Accepts whole seconds in 1970-01-01T00:00:00Z..=9999-12-30T22:00:00Z (the intersection of
-    // `der::DateTime` and `jiff::Timestamp::MAX`).
-    fn secs_to_x509_time(sec: i64) -> Result<Time, CryptoError> {
-        const RANGE_ERR: CryptoError = CryptoError::CertificateBuildFailed {
-            reason: "certificate validity timestamp must be in 1970-01-01T00:00:00Z..=9999-12-30T22:00:00Z",
-        };
-        if sec < 0 {
-            return Err(RANGE_ERR);
-        }
-        let ts = Timestamp::from_second(sec).map_err(|_| RANGE_ERR)?;
-        let utc = jiff::tz::Offset::UTC.to_datetime(ts);
-        let year = utc.year();
-        let dt = der::DateTime::new(
-            year as u16,
-            utc.month() as u8,
-            utc.day() as u8,
-            utc.hour() as u8,
-            utc.minute() as u8,
-            utc.second() as u8,
-        )
-        .map_err(|_| CryptoError::CertificateBuildFailed {
-            reason: "certificate validity date is not representable in ASN.1",
-        })?;
-        if year <= 2049 {
-            UtcTime::from_date_time(dt).map(Time::UtcTime).map_err(|_| {
-                CryptoError::CertificateBuildFailed {
-                    reason: "failed to encode UTCTime",
-                }
-            })
-        } else {
-            Ok(Time::GeneralTime(GeneralizedTime::from_date_time(dt)))
-        }
-    }
-
     fn critical_ext<E: der::Encode + der::oid::AssociatedOid>(
         ext: &E,
     ) -> Result<Extension, CryptoError> {
@@ -596,26 +638,11 @@ fn build_self_signed(
         })
     }
 
-    let start_sec = now
-        .as_second()
-        .saturating_sub(i64::from(now.subsec_nanosecond() < 0));
-    let end_sec = start_sec.saturating_add(i64::from(params.days_until_expiration) * 86_400);
-
-    let validity = Validity::new(secs_to_x509_time(start_sec)?, secs_to_x509_time(end_sec)?);
-
-    if params
-        .common_name
-        .len()
-        .saturating_add(params.issuer_name.len())
-        > MAX_CERT_DER_BYTES
-    {
-        return Err(CryptoError::CertificateBuildFailed {
-            reason: "certificate DER exceeds maximum size",
-        });
-    }
-
-    let subject = cn_name(params.common_name)?;
-    let issuer = cn_name(params.issuer_name)?;
+    let ValidatedSelfSignedParams {
+        validity,
+        subject,
+        issuer,
+    } = validate_self_signed_params(params, now)?;
 
     // RFC 5280 §4.1.2.2: strictly positive integer in at most 20 octets, no leading zero octet.
     let mut serial_bytes = [0u8; 20];

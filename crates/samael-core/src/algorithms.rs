@@ -11,16 +11,18 @@ use thiserror::Error;
 use crate::ns;
 
 /// Error returned when parsing an unrecognized algorithm URI string.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Error)]
 #[error("unknown algorithm URI: {0}")]
 pub struct UnknownAlgorithmUri(pub String);
 
 /// Common URI mapping contract for canonical algorithm enums.
 pub trait AlgorithmId: Copy {
     /// Returns the canonical XML algorithm URI.
+    #[must_use]
     fn uri(self) -> &'static str;
 
     /// Parses a canonical XML algorithm URI, returning `None` if unknown.
+    #[must_use]
     fn from_uri(uri: &str) -> Option<Self>;
 }
 

@@ -1,4 +1,6 @@
-//! Random SAML 2.0 identifier generation backed by the operating system CSPRNG.
+//! Random SAML 2.0 identifier generation backed by the operating system CSPRNG, with
+//! `*_with_rng` entry points for caller-supplied [`EntropySource`](crate::EntropySource)
+//! implementations.
 
 use crate::error::CryptoError;
 use crate::rng::{EntropySource, SystemRng};

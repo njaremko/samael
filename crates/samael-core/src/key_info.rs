@@ -47,11 +47,10 @@ impl ToXml for KeyInfo {
     }
 
     fn xml_size_hint(&self) -> usize {
-        if self.x509_data.is_empty() {
-            64
-        } else {
-            1536 * self.x509_data.len()
-        }
+        self.x509_data
+            .len()
+            .saturating_mul(1536)
+            .clamp(64, 1024 * 1024)
     }
 }
 

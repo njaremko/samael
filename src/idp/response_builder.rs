@@ -433,16 +433,17 @@ pub(crate) fn build_response_template(
 
     let response_id = gen_saml_response_id_with_rng(rng)?;
     let assertion = build_assertion(params, issuer.clone(), now, not_on_or_after, rng)?;
+    let signature = build_signature_template(&response_id, credentials);
 
     Ok(Response {
-        id: response_id.clone(),
+        id: response_id,
         in_response_to: params.in_response_to.map(str::to_owned),
         version: "2.0".to_owned(),
         issue_instant: now,
         destination: Some(params.acs_url.to_owned()),
         consent: None,
         issuer: Some(issuer),
-        signature: Some(build_signature_template(&response_id, credentials)),
+        signature: Some(signature),
         status: Some(Status {
             status_code: StatusCode {
                 value: Some(SAML_STATUS_SUCCESS.to_owned()),

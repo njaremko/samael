@@ -65,6 +65,8 @@ impl IdentityProvider {
 
     /// Like [`Self::with_self_signed_at`], generating the certificate serial number and any
     /// required signing randomness from `rng` instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn with_self_signed_at_with_rng<R: EntropySource + ?Sized>(
         key: PrivateKey,
         params: &CertificateParams<'_>,
@@ -112,6 +114,8 @@ impl IdentityProvider {
 
     /// Like [`Self::build_response_template_at`], generating the `Response` and `Assertion`
     /// identifiers from `rng` instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn build_response_template_at_with_rng<R: EntropySource + ?Sized>(
         &self,
         params: &AuthnResponseParams<'_>,
@@ -122,9 +126,9 @@ impl IdentityProvider {
         build_response_template(params, &self.credentials, now, &mut rng)
     }
 
-    /// Builds and signs a SAML 2.0 `AuthnResponse` at the current system timestamp using
-    /// [`SignaturePolicy::default`], returning the exact signed XML document without
-    /// re-parsing.
+    /// Builds and signs a SAML 2.0 `AuthnResponse` at the current system timestamp (truncated to
+    /// millisecond precision) using [`SignaturePolicy::default`], returning the exact signed XML
+    /// document without re-parsing.
     pub fn sign_authn_response(&self, params: &AuthnResponseParams<'_>) -> Result<String, Error> {
         self.sign_authn_response_at(params, now_millis())
     }
@@ -140,9 +144,10 @@ impl IdentityProvider {
         self.sign_authn_response_with_policy_at(params, default_policy(), now)
     }
 
-    /// Builds and signs a SAML 2.0 `AuthnResponse` at the current system timestamp validated
-    /// against `policy` (for example, to sign with a custom `min_rsa_bits` or XML size budget),
-    /// returning the exact signed XML document without re-parsing.
+    /// Builds and signs a SAML 2.0 `AuthnResponse` at the current system timestamp (truncated to
+    /// millisecond precision) validated against `policy` (for example, to sign with a custom
+    /// `min_rsa_bits` or XML size budget), returning the exact signed XML document without
+    /// re-parsing.
     pub fn sign_authn_response_with_policy(
         &self,
         params: &AuthnResponseParams<'_>,
@@ -165,6 +170,8 @@ impl IdentityProvider {
 
     /// Like [`Self::sign_authn_response_with_policy_at`], drawing identifier and signing
     /// randomness from `rng` instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn sign_authn_response_with_policy_at_with_rng<R: EntropySource + ?Sized>(
         &self,
         params: &AuthnResponseParams<'_>,

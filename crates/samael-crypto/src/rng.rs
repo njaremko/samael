@@ -64,8 +64,9 @@ impl From<EntropyError> for CryptoError {
 /// XML-Enc dummy keys.
 ///
 /// Fault-injection implementations **MUST** return `Err(_)` rather than an infinite stream of
-/// all-zero (or otherwise degenerate) bytes with `Ok(())`, because RSA blinding and RSA key
-/// generation perform rejection sampling and can loop indefinitely on degenerate output.
+/// all-zero (or otherwise degenerate) bytes with `Ok(())`, because RSA blinding, RSA key
+/// generation, and ECDSA key generation perform rejection sampling and can loop indefinitely on
+/// degenerate streams such as all-`0x00` or all-`0xFF`.
 pub trait EntropySource {
     /// Fills `dest` completely with random bytes.
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), EntropyError>;
@@ -78,7 +79,7 @@ impl<R: EntropySource + ?Sized> EntropySource for &mut R {
 }
 
 /// Operating-system CSPRNG backed by `getrandom`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SystemRng;
 
 impl EntropySource for SystemRng {

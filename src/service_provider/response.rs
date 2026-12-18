@@ -31,7 +31,7 @@ use super::{Error, ServiceProvider};
 /// Empty or whitespace-only strings never match. `AnyOf(&[])` fails closed and rejects every
 /// response. `SpOrIdpInitiated { allowed_ids: &[] }` accepts absent `InResponseTo` and rejects
 /// any present `InResponseTo`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExpectedRequest<'a> {
     /// Accepts only `Some(id)` matching the given non-empty request ID.
     One(&'a str),
@@ -55,16 +55,14 @@ impl ExpectedRequest<'_> {
     pub fn matches(self, received: Option<&str>) -> bool {
         match (self, received) {
             (_, Some(id)) if id.trim().is_empty() => false,
-            (Self::One(expected), Some(id)) => !expected.trim().is_empty() && expected == id,
+            (Self::One(expected), Some(id)) => expected == id,
             (
                 Self::AnyOf(allowed)
                 | Self::SpOrIdpInitiated {
                     allowed_ids: allowed,
                 },
                 Some(id),
-            ) => allowed
-                .iter()
-                .any(|&item| !item.trim().is_empty() && item == id),
+            ) => allowed.contains(&id),
             (Self::IdpInitiated | Self::SpOrIdpInitiated { .. }, None) => true,
             (Self::One(_) | Self::AnyOf(_) | Self::IdpInitiated, _) => false,
         }
@@ -77,7 +75,7 @@ impl ExpectedRequest<'_> {
 /// `<OneTimeUse>` and `<ProxyRestriction>` conditions are parsed rather than rejected; callers
 /// caching assertions or acting as SAML proxies should inspect [`Assertion::conditions`]
 /// directly.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VerifiedAssertion {
     assertion: Assertion,
     matched_confirmation_index: usize,
@@ -343,6 +341,8 @@ impl ServiceProvider {
 
     /// Like [`Self::parse_post_response_at`], drawing any required decryption randomness (such as
     /// RSA blinding and constant-time fallback bytes) from `rng` instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn parse_post_response_at_with_rng<R: EntropySource + ?Sized>(
         &self,
         saml_response_b64: &str,
@@ -408,6 +408,8 @@ impl ServiceProvider {
 
     /// Like [`Self::parse_xml_response_at`], drawing any required decryption randomness (such as
     /// RSA blinding and constant-time fallback bytes) from `rng` instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn parse_xml_response_at_with_rng<R: EntropySource + ?Sized>(
         &self,
         response_xml: &str,
@@ -611,16 +613,13 @@ impl ServiceProvider {
                 (Some(_), Some(_)) => return Err(Error::ResponseContainsMultipleAssertions),
                 (None, None) => return Err(Error::ResponseMissingAssertion),
                 (Some(encrypted_assertion), None) => {
-                    let (assertion, inner_cert) = self.decrypt_and_parse_assertion(
-                        &encrypted_assertion,
-                        response_was_signed,
-                        active_certs,
-                        rng,
-                    )?;
-                    let assertion_was_signed = inner_cert.is_some();
-                    let signing_cert = outer_cert
-                        .or(inner_cert)
-                        .expect("unsigned encrypted response requires a verified inner signature");
+                    let (assertion, assertion_was_signed, signing_cert) = self
+                        .decrypt_and_parse_assertion(
+                            &encrypted_assertion,
+                            outer_cert,
+                            active_certs,
+                            rng,
+                        )?;
                     (assertion, assertion_was_signed, true, signing_cert)
                 }
                 (None, Some(assertion)) => {
@@ -649,21 +648,19 @@ impl ServiceProvider {
     fn decrypt_and_parse_assertion(
         &self,
         encrypted_assertion: &EncryptedAssertion,
-        response_was_signed: bool,
+        outer_cert: Option<(usize, Certificate)>,
         active_certs: &ActiveCerts<'_>,
         rng: &mut dyn EntropySource,
-    ) -> Result<(Assertion, Option<(usize, Certificate)>), Error> {
+    ) -> Result<(Assertion, bool, (usize, Certificate)), Error> {
         let decryption = self.decryption().ok_or(Error::MissingDecryptionKey)?;
         let policy = self.signature_policy();
+        let response_was_signed = outer_cert.is_some();
 
         let verify_inner =
             |decrypted_xml: &str| -> Result<(Assertion, (usize, Certificate)), Error> {
-                let verified = verify_and_extract_signed(
-                    decrypted_xml,
-                    active_certs.as_slice(),
-                    self.signature_policy(),
-                )
-                .map_err(Error::SignatureValidation)?;
+                let verified =
+                    verify_and_extract_signed(decrypted_xml, active_certs.as_slice(), policy)
+                        .map_err(Error::SignatureValidation)?;
                 if !verified.root_was_signed()
                     || !verified_is_element(&verified, SAML_ASSERTION_NS, "Assertion")
                 {
@@ -671,11 +668,9 @@ impl ServiceProvider {
                         "decrypted SAML payload is not a signed Assertion".to_owned(),
                     )));
                 }
-                let assertion: Assertion = deserialize_xml_bounded(
-                    verified.xml(),
-                    self.signature_policy().max_canonical_bytes,
-                )
-                .map_err(Error::ParseSamlAssertion)?;
+                let assertion: Assertion =
+                    deserialize_xml_bounded(verified.xml(), policy.max_canonical_bytes)
+                        .map_err(Error::ParseSamlAssertion)?;
                 let cert = active_certs.cert_with_global_index(verified.matched_cert_index());
                 Ok((assertion, cert))
             };
@@ -747,17 +742,17 @@ impl ServiceProvider {
             };
 
             if has_signature {
-                let (assertion, cert) = verify_inner(&decrypted_xml)?;
-                Ok((assertion, Some(cert)))
+                let (assertion, inner_cert) = verify_inner(&decrypted_xml)?;
+                Ok((assertion, true, outer_cert.unwrap_or(inner_cert)))
             } else {
-                if !response_was_signed || self.requires_assertions_signed() {
+                let Some(signing_cert) = outer_cert.filter(|_| !prefer_signed) else {
                     if let Some(msg) = last_rng_err {
                         return Err(Error::Crypto(CryptoError::RandomGenerationFailed(msg)));
                     }
                     return Err(Error::AssertionNotSigned);
-                }
+                };
                 let assertion: Assertion =
-                    deserialize_xml_bounded(&decrypted_xml, self.signature_policy().max_xml_bytes)
+                    deserialize_xml_bounded(&decrypted_xml, policy.max_xml_bytes)
                         .map_err(Error::ParseSamlAssertion)?;
                 if assertion.signature.is_some() {
                     return Err(Error::SignatureValidation(CryptoError::InvalidSignature));
@@ -770,7 +765,7 @@ impl ServiceProvider {
                         CryptoError::InvalidIdAttribute { id: assertion.id },
                     ));
                 }
-                Ok((assertion, None))
+                Ok((assertion, false, signing_cert))
             }
         })();
 
@@ -967,7 +962,7 @@ impl ServiceProvider {
             }
 
             if !recipient_matches {
-                first_error.get_or_insert(Error::AssertionRecipientMismatch {
+                first_error.get_or_insert_with(|| Error::AssertionRecipientMismatch {
                     assertion_recipient: data.recipient.clone(),
                     sp_acs_url: acs_url.to_owned(),
                 });
@@ -978,7 +973,7 @@ impl ServiceProvider {
             if !expected.matches(received_irt)
                 || response_in_response_to.is_some_and(|resp_irt| resp_irt != received_irt)
             {
-                first_error.get_or_insert(Error::AssertionInResponseToInvalid {
+                first_error.get_or_insert_with(|| Error::AssertionInResponseToInvalid {
                     received: data.in_response_to.clone(),
                 });
                 continue;
@@ -993,8 +988,7 @@ impl ServiceProvider {
 
         let (matched_idx, matched_noa) = matched
             .ok_or_else(|| first_error.unwrap_or(Error::AssertionSubjectConfirmationMissing))?;
-        let max_noa = max_bearer_not_on_or_after
-            .expect("matched bearer confirmation always contributes to max NotOnOrAfter");
+        let max_noa = max_bearer_not_on_or_after.map_or(matched_noa, |m| m.max(matched_noa));
         Ok((matched_idx, matched_noa, max_noa))
     }
 }

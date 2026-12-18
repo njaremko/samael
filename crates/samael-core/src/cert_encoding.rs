@@ -16,7 +16,7 @@ const MIN_RAW_BASE64_LIMIT: usize = 256;
 const STREAM_CHUNK_BYTES: usize = 4096;
 
 /// Error returned by [`decode_base64_xml`] and [`decode_base64_xml_bounded`].
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Error)]
 #[non_exhaustive]
 pub enum Base64DecodeError {
     /// Input was not valid canonical standard base64 (for example, bad alphabet or padding).

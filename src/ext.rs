@@ -99,6 +99,8 @@ mod sign_ext {
 
         /// Like [`Self::to_signed_xml_with_policy`], drawing any required signing randomness
         /// from `rng` instead of [`SystemRng`].
+        ///
+        /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
         fn to_signed_xml_with_policy_and_rng<R: EntropySource + ?Sized>(
             &self,
             creds: &SigningCredentials,
@@ -187,6 +189,8 @@ mod xmlenc_ext {
 
         /// Like [`Self::decrypt_to_xml`], drawing RSA blinding and constant-time fallback
         /// randomness from `rng` instead of [`SystemRng`].
+        ///
+        /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
         fn decrypt_to_xml_with_rng<R: EntropySource + ?Sized>(
             &self,
             key: &PrivateKey,

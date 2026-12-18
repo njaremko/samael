@@ -156,6 +156,8 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
 
     /// Like [`Self::signed_post_payload_with_policy`], drawing any required signing randomness
     /// from `rng` instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     fn signed_post_payload_with_policy_and_rng<R: EntropySource + ?Sized>(
         &self,
         relay_state: &str,
@@ -196,6 +198,8 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
 
     /// Like [`Self::signed_post_with_policy`], drawing any required signing randomness from
     /// `rng` instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     fn signed_post_with_policy_and_rng<R: EntropySource + ?Sized>(
         &self,
         relay_state: &str,
@@ -234,8 +238,11 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
         policy: &SignaturePolicy,
     ) -> Result<String, Error>;
 
-    /// Like [`Self::signed_redirect_with`], drawing any required signing randomness from `rng`
+    /// Like the 5-argument [`Self::signed_redirect_with`] (taking explicit `alg` and `policy`,
+    /// rather than [`Self::signed_redirect`]), drawing any required signing randomness from `rng`
     /// instead of [`SystemRng`].
+    ///
+    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     fn signed_redirect_with_rng<R: EntropySource + ?Sized>(
         &self,
         relay_state: &str,
@@ -331,7 +338,8 @@ impl AuthnRequestBindingExt for AuthnRequest {
         let mut writer = XmlWriter::new(&mut xml_buf);
         self.write_xml_with_signature(&mut writer, None)?;
 
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        let mut encoder =
+            DeflateEncoder::new(Vec::with_capacity(xml_buf.len()), Compression::default());
         encoder.write_all(&xml_buf)?;
         let compressed = encoder.finish()?;
         let encoded = encode_base64_compact(&compressed);

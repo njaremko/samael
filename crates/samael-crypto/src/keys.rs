@@ -404,6 +404,20 @@ impl PrivateKey {
             rsa::Error::Rng => CryptoError::from(adapter.take_error()),
             _ => CryptoError::KeyGenerationFailed,
         };
+        macro_rules! generate_ec_key {
+            ($secret_key:ty, $variant:ident) => {
+                // `elliptic-curve` 0.14.3's `SecretKey::try_generate_from_rng` delegates to
+                // `crypto-bigint::try_random_mod_vartime`, which accepts `0 < n` (panicking in
+                // debug builds or yielding a degenerate `d = 0` keypair in release builds).
+                loop {
+                    let sk = <$secret_key>::try_generate_from_rng(&mut adapter)
+                        .map_err(|_| CryptoError::from(adapter.take_error()))?;
+                    if !bool::from(sk.as_scalar_value().is_zero()) {
+                        break PrivateKeyInner::$variant(sk.into());
+                    }
+                }
+            };
+        }
         let inner = match spec {
             KeySpec::Rsa2048 => PrivateKeyInner::Rsa(
                 RsaPrivateKey::new(&mut adapter, 2048).map_err(|err| map_rsa(err, &mut adapter))?,
@@ -414,21 +428,9 @@ impl PrivateKey {
             KeySpec::Rsa4096 => PrivateKeyInner::Rsa(
                 RsaPrivateKey::new(&mut adapter, 4096).map_err(|err| map_rsa(err, &mut adapter))?,
             ),
-            KeySpec::EcP256 => PrivateKeyInner::P256(
-                p256::SecretKey::try_generate_from_rng(&mut adapter)
-                    .map(Into::into)
-                    .map_err(|_| CryptoError::from(adapter.take_error()))?,
-            ),
-            KeySpec::EcP384 => PrivateKeyInner::P384(
-                p384::SecretKey::try_generate_from_rng(&mut adapter)
-                    .map(Into::into)
-                    .map_err(|_| CryptoError::from(adapter.take_error()))?,
-            ),
-            KeySpec::EcP521 => PrivateKeyInner::P521(
-                p521::SecretKey::try_generate_from_rng(&mut adapter)
-                    .map(Into::into)
-                    .map_err(|_| CryptoError::from(adapter.take_error()))?,
-            ),
+            KeySpec::EcP256 => generate_ec_key!(p256::SecretKey, P256),
+            KeySpec::EcP384 => generate_ec_key!(p384::SecretKey, P384),
+            KeySpec::EcP521 => generate_ec_key!(p521::SecretKey, P521),
         };
         Ok(Self(Arc::new(inner)))
     }
@@ -1415,6 +1417,65 @@ mod tests {
                 PrivateKey::from_pkcs8_der(&pkcs8_der),
                 Err(CryptoError::InvalidPrivateKey { reason }) if reason.contains("65537")
             ));
+        }
+    }
+
+    #[test]
+    fn generates_ec_keys_skipping_zero_scalar() {
+        use crate::rng::EntropyError;
+        use crate::signing::{sign, verify};
+
+        struct ZeroThenOneRng {
+            remaining_zeros: usize,
+            total_bytes: usize,
+        }
+
+        impl EntropySource for ZeroThenOneRng {
+            fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), EntropyError> {
+                let zero_len = dest.len().min(self.remaining_zeros);
+                dest[..zero_len].fill(0x00);
+                dest[zero_len..].fill(0x01);
+                self.remaining_zeros -= zero_len;
+                self.total_bytes += dest.len();
+                Ok(())
+            }
+        }
+
+        for (spec, alg, sig_alg, scalar_bytes) in [
+            (
+                KeySpec::EcP256,
+                KeyAlgorithm::EcP256,
+                SignatureAlgorithm::EcdsaSha256,
+                32,
+            ),
+            (
+                KeySpec::EcP384,
+                KeyAlgorithm::EcP384,
+                SignatureAlgorithm::EcdsaSha384,
+                48,
+            ),
+            (
+                KeySpec::EcP521,
+                KeyAlgorithm::EcP521,
+                SignatureAlgorithm::EcdsaSha512,
+                66,
+            ),
+        ] {
+            let mut rng = ZeroThenOneRng {
+                remaining_zeros: scalar_bytes,
+                total_bytes: 0,
+            };
+            let key = PrivateKey::generate_with_rng(spec, &mut rng).unwrap();
+            assert_eq!(key.key_algorithm(), alg);
+            assert!(rng.total_bytes > scalar_bytes);
+
+            let pkcs8 = key.to_pkcs8_der().unwrap();
+            let reloaded = PrivateKey::from_pkcs8_der(&pkcs8).unwrap();
+            assert_eq!(reloaded.public_key(), key.public_key());
+
+            let msg = b"skip zero scalar";
+            let sig = sign(&reloaded, sig_alg, msg).unwrap();
+            assert!(verify(&reloaded.public_key(), sig_alg, msg, &sig).unwrap());
         }
     }
 }

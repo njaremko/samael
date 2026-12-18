@@ -228,6 +228,10 @@ impl ToXml for AuthnRequest {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         self.write_xml_with_signature(writer, self.signature.as_ref())
     }
+
+    fn xml_size_hint(&self) -> usize {
+        if self.signature.is_some() { 4096 } else { 512 }
+    }
 }
 
 #[cfg(test)]

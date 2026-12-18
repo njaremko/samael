@@ -339,36 +339,37 @@ fn scan_start_tag<'a>(
             }
             ControlFlow::Continue(())
         }
-        StartTagEvent::AttrValue { name, value } if parse_xmlns_prefix(name).is_some() => {
-            // With `allow_dtd: false`, every character/entity reference expands to `>= 1` char,
-            // so a raw attribute value expands to empty iff it is literally empty.
-            if let Some(XmlnsKey::Prefix(prefix)) = parse_xmlns_prefix(name)
-                && value.is_empty()
-            {
-                let prefix = String::from_utf8_lossy(prefix);
-                return ControlFlow::Break(CryptoError::InvalidXml(format!(
-                    "namespace prefix '{prefix}' must not be bound to an empty URI"
-                )));
+        StartTagEvent::AttrValue { name, value } => {
+            if let Some(xmlns_key) = parse_xmlns_prefix(name) {
+                // With `allow_dtd: false`, every character/entity reference expands to `>= 1` char,
+                // so a raw attribute value expands to empty iff it is literally empty.
+                if let XmlnsKey::Prefix(prefix) = xmlns_key
+                    && value.is_empty()
+                {
+                    let prefix = String::from_utf8_lossy(prefix);
+                    return ControlFlow::Break(CryptoError::InvalidXml(format!(
+                        "namespace prefix '{prefix}' must not be bound to an empty URI"
+                    )));
+                }
+                if value.len() > MAX_XMLNS_URI_BYTES {
+                    return ControlFlow::Break(CryptoError::InvalidXml(format!(
+                        "XML namespace URI length {} exceeds maximum {MAX_XMLNS_URI_BYTES}",
+                        value.len()
+                    )));
+                }
+                max_own_uri_len = max_own_uri_len.max(value.len());
+                let pair = (name, value);
+                if budget.distinct_xmlns.len() >= MAX_DISTINCT_XMLNS
+                    && !budget.distinct_xmlns.contains(&pair)
+                {
+                    return ControlFlow::Break(CryptoError::InvalidXml(format!(
+                        "XML distinct namespace declaration count exceeds maximum {MAX_DISTINCT_XMLNS}"
+                    )));
+                }
+                budget.distinct_xmlns.insert(pair);
             }
-            if value.len() > MAX_XMLNS_URI_BYTES {
-                return ControlFlow::Break(CryptoError::InvalidXml(format!(
-                    "XML namespace URI length {} exceeds maximum {MAX_XMLNS_URI_BYTES}",
-                    value.len()
-                )));
-            }
-            max_own_uri_len = max_own_uri_len.max(value.len());
-            let pair = (name, value);
-            if budget.distinct_xmlns.len() >= MAX_DISTINCT_XMLNS
-                && !budget.distinct_xmlns.contains(&pair)
-            {
-                return ControlFlow::Break(CryptoError::InvalidXml(format!(
-                    "XML distinct namespace declaration count exceeds maximum {MAX_DISTINCT_XMLNS}"
-                )));
-            }
-            budget.distinct_xmlns.insert(pair);
             ControlFlow::Continue(())
         }
-        StartTagEvent::AttrValue { .. } => ControlFlow::Continue(()),
     });
 
     match outcome {
