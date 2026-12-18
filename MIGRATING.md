@@ -203,7 +203,7 @@ let idp = IdentityProvider::new(SigningCredentials::new(idp_key, idp_cert)?);
 // Or: IdentityProvider::with_self_signed(key, &CertificateParams::new("idp", "idp", 365))?
 
 let sp = SpMetadata::from_xml(&sp_xml)?;
-let validated = UnverifiedAuthnRequest::from_post(&req_b64)? // or `from_xml(&req_xml)?`
+let validated = UnverifiedAuthnRequest::from_post(&req_b64)? // or `from_redirect_url(&url)?` / `from_redirect_query(&query)?` / `from_xml(&req_xml)?`
     .verify_with_sp(&sp, &SignaturePolicy::default())?       // or `verify_with_cert` / `verify_with_certs`
     .validate(&sp, sso_url, TimingPolicy::default())?;
 
@@ -216,8 +216,8 @@ let signed_xml = idp.sign_authn_response(&params)?;
 
 - `IdentityProvider::new` is infallible and accepts `SigningCredentials` (so `AuthnResponseParams` no longer carries `idp_x509_cert_der`). `PrivateKey::generate` + `IdentityProvider::with_self_signed{,_at}` (or `SigningCredentials::generate_self_signed{,_at}`) replace `generate_new` + `create_certificate`.
 - `AuthnResponseParams` (`#[non_exhaustive]`, `Copy`) is built via `new` or `for_request` and builder setters. `ResponseAttribute` is `Copy` with `new`, `many`, and `from_required`.
-- `UnverifiedAuthnRequest` adds `from_post{,_with_max_bytes}`, `into_owned`, and `unverified_issuer`. `try_verify_*` is renamed to `verify_*`; `verify_self_signed` returns `SelfSignedAuthnRequest`, promoted via `trust_with(|cert| ...)`.
-- `VerifiedAuthnRequest::validate` (and `validate_at`) consumes `self`, takes `&SpMetadata`, and takes a validated `TimingPolicy` (default `90s` issue delay, `180s` clock skew; accepts `[now - delay - skew, now + skew]`). `ValidatedAuthnRequest` exposes private fields through getters (`request()`, `into_request()`, `sp_entity_id()`, `acs_url()`, `acs_binding()`, `signing_cert()`, `signing_cert_index()`) and implements `Deref<Target = AuthnRequest>` and `ToXml`.
+- `UnverifiedAuthnRequest` adds `from_post{,_with_max_bytes}`, `from_redirect_{url,query}{,_with_max_bytes}` (with `IdpError::RedirectVerification`, `unverified_raw_relay_state()`, and `raw_relay_state()` on `VerifiedAuthnRequest` / `ValidatedAuthnRequest`; `idp` includes pure-Rust `flate2`/`miniz_oxide`), `into_owned`, and `unverified_issuer`. `try_verify_*` is renamed to `verify_*`; `verify_self_signed` returns `SelfSignedAuthnRequest`, promoted via `trust_with(|cert| ...)`.
+- `VerifiedAuthnRequest::validate` (and `validate_at`) consumes `self`, takes `&SpMetadata`, and takes a validated `TimingPolicy` (default `90s` issue delay, `180s` clock skew; accepts `[now - delay - skew, now + skew]`). `ValidatedAuthnRequest` exposes private fields through getters (`request()`, `into_request()`, `sp_entity_id()`, `acs_url()`, `acs_binding()`, `signing_cert()`, `signing_cert_index()`, `raw_relay_state()`, `is_redirect()`) and implements `Deref<Target = AuthnRequest>` and `ToXml`.
 - `SpMetadata` (`from_xml` bounded to `DEFAULT_MAX_XML_BYTES`, `from_descriptor`, `TryFrom<EntityDescriptor>`, `with_enforce_certificate_validity`) replaces `SPMetadataExtractor`: `entity_id()` is infallible, `acs()` returns `Result<&IndexedEndpoint, IdpError>`, `acs_for_request` takes `&AuthnRequest` (the 3-argument form is `acs_for_request_params`), and `required_attributes()` returns `Result<Vec<RequiredAttribute>, IdpError>` instead of swallowing `MetadataExpired`.
 
 ## 7. HTTP-Redirect URL signing and verification
@@ -278,7 +278,7 @@ let key_idx = verified.matched_key_index();
 | `idp::sp_extractor::SPMetadataExtractor` | `SpMetadata` |
 | `SPMetadataExtractor::{try_from_xml, issuer, verification_certs}` | `SpMetadata::{from_xml, entity_id, signing_certs}` |
 | `SPMetadataExtractor::acs_for_request(i, u, b)` | `SpMetadata::acs_for_request(&req)` / `acs_for_request_params(i, u, b)` |
-| `UnverifiedAuthnRequest::try_verify_*` | `verify_*` (plus `verify_with_sp{,_at}`, `from_post`) |
+| `UnverifiedAuthnRequest::try_verify_*` | `verify_*` (plus `verify_with_sp{,_at}`, `from_post`, `from_redirect_{url,query}`) |
 | `UrlVerifier::from_{x509, x509_cert_pem, rsa_*, ec_*}` | `UrlVerifier::{new, from_certificate, from_certificates, from_public_keys}` |
 | `UrlVerifier::verify_signed_{request,response}_url` | `verify_{request,response}_url` (returns `VerifiedRedirectQuery`) |
 | `UrlVerifier::verify_percent_encoded_*_uri_string` | `verify_{request,response}_url` / `verify_{request,response}_query` |

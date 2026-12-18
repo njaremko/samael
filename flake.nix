@@ -190,13 +190,20 @@
                 '^(samael-crypto|rsa|p256|p384|p521|aes|aes-gcm|cbc|sha1|sha2|x509-cert|pkcs1|pkcs8|sec1|spki|der|signature|zeroize|subtle|const-oid|roxmltree|getrandom|flate2|url|openssl|openssl-sys) v' \
                 "$meta_schema_tree"
 
-              idp_tree="$(cargo tree --locked --offline -e normal --prefix none -f '{p}' -p samael --no-default-features -F idp)"
+              idp_tree="$(cargo tree --locked --offline -e normal,build --prefix none -f '{p} [{f}]' -p samael --no-default-features -F idp)"
               assert_no_match "idp" \
-                '^(flate2|aes|aes-gcm|cbc|sha1) v' \
+                '^(aes|aes-gcm|cbc|sha1) v' \
                 "$idp_tree"
+              assert_no_match "idp (without native/url deps)" \
+                '^(libz-sys|zlib-rs|cc|url|openssl|openssl-sys) v' \
+                "$idp_tree"
+              assert_no_match "idp (without rsa-1-5)" '^samael-crypto v.*(\[|,)rsa-1-5(,|\])' "$idp_tree"
 
-              sp_tree="$(cargo tree --locked --offline -e normal --prefix none -f '{p} [{f}]' -p samael --no-default-features -F sp)"
+              sp_tree="$(cargo tree --locked --offline -e normal,build --prefix none -f '{p} [{f}]' -p samael --no-default-features -F sp)"
               assert_no_match "sp (without sha1)" '^sha1 v' "$sp_tree"
+              assert_no_match "sp (without native/url deps)" \
+                '^(libz-sys|zlib-rs|cc|url|openssl|openssl-sys) v' \
+                "$sp_tree"
               assert_no_match "sp (without cert-builder or rsa-1-5)" '^samael-crypto v.*(\[|,)(cert-builder|rsa-1-5)(,|\])' "$sp_tree"
 
               cargoWithProfile test --locked --offline -p samael --no-default-features --lib
