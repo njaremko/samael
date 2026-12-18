@@ -1,7 +1,10 @@
 //! FDB-inspired deterministic SAML 2.0 / SSO simulation test suite (`sso_dst`).
 
 mod attacker;
+#[path = "../common/mod.rs"]
+mod common;
 mod fixtures;
+mod hegel_dst;
 mod oracle;
 mod sim;
 mod world;
@@ -9,28 +12,42 @@ mod world;
 use std::collections::{BTreeMap, BTreeSet};
 
 use samael::crypto::{
-    Certificate, CertificateParams, ContentEncryptionAlgorithm, CryptoError, KeySpec,
-    KeyTransportParams, PrivateKey, SignatureAlgorithm, SignaturePolicy, SigningCredentials,
-    UrlVerifierError, XMLENC_RSA_OAEP_MGF1P, decrypt_assertion_key_info_with_rng,
-    decrypt_assertion_value_bytes_ct_with_rng, gen_saml_request_id_with_rng,
-    sign_url_with_alg_policy_and_rng, sign_xml_with_rng,
+    Certificate, CertificateParams, ContentEncryptionAlgorithm, CryptoError, DigestAlgorithm,
+    KeySpec, KeyTransportParams, PrivateKey, SignatureAlgorithm, SignaturePolicy,
+    SigningCredentials, UrlVerifierError, XMLENC_RSA_OAEP_MGF1P,
+    decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes_ct_with_rng,
+    gen_saml_request_id_with_rng, sign_url_with_alg_policy_and_rng, sign_xml_with_rng,
+    verify_and_extract_signed,
 };
-use samael::idp::{AuthnResponseParams, Error as IdpError, IdentityProvider, ResponseAttribute};
-use samael::metadata::HTTP_POST_BINDING;
-use samael::ns::{TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N, XML_DSIG_NS};
-use samael::schema::Assertion;
+use samael::idp::{
+    AuthnResponseParams, Error as IdpError, IdentityProvider, ResponseAttribute, SpMetadata,
+    UnverifiedAuthnRequest,
+};
+use samael::key_info::{KeyInfo, X509Data};
+use samael::metadata::{
+    EntityDescriptor, HTTP_POST_BINDING, KeyDescriptor, MAX_ROLE_DESCRIPTORS_PER_ENTITY,
+    SpSsoDescriptor,
+};
+use samael::ns::{
+    REMD_NAMESPACE, SAML_ASSERTION_NS, SAML_METADATA_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS,
+    SUBJECT_CONFIRMATION_METHOD_BEARER, TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N, XML_DSIG_NS,
+};
+use samael::schema::{
+    Assertion, AuthnRequest, MAX_ENCRYPTED_KEYS, MAX_SUBJECT_CONFIRMATIONS, Response,
+};
 use samael::service_provider::{
-    DecryptionConfig, Error as SpError, ExpectedRequest, ServiceProvider,
+    ConfigError, DecryptionConfig, Error as SpError, ExpectedRequest, ServiceProvider,
 };
 use samael::signature::Signature;
-use samael::timing::truncate_millis;
-use samael::traits::ToXml as _;
+use samael::timing::{TimingPolicy, truncate_millis};
+use samael::traits::{ParseError, ToXml as _};
 use samael::{SignedDuration, Timestamp};
 
 use crate::attacker::ResponseAttackKind;
 use crate::fixtures::{
-    EncOpts, KeyBank, KeyWrapSpec, ResponseBuildOpts, ResponseMode, build_idp_entity_descriptor,
-    build_response_at_with_rng, encrypt_content_with_rng, wrap_in_entities_descriptor,
+    EncOpts, KeyBank, KeyWrapSpec, ResponseBuildOpts, ResponseMode, build_encrypted_key_with_rng,
+    build_idp_entity_descriptor, build_response_at_with_rng, encrypt_content_with_rng,
+    make_sig_template, wrap_encrypted_assertion, wrap_in_entities_descriptor,
 };
 use crate::oracle::{
     DeliveryOrigin, IdpAcceptContext, IssuedAssertion, IssuedRequest, Oracle, SpAcceptContext,
@@ -262,6 +279,82 @@ fn sso_dst_clean_baseline() {
             "clean baseline seed {seed} dropped honest flows"
         );
     }
+}
+
+fn der_read_tlv(buf: &[u8], offset: usize) -> (u8, usize, usize) {
+    let tag = buf[offset];
+    let first = buf[offset + 1];
+    if first & 0x80 == 0 {
+        let len = usize::from(first);
+        let start = offset + 2;
+        (tag, start, start + len)
+    } else {
+        let n = usize::from(first & 0x7f);
+        assert!((1..=4).contains(&n), "unsupported DER length width {n}");
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | usize::from(buf[offset + 2 + i]);
+        }
+        let start = offset + 2 + n;
+        (tag, start, start + len)
+    }
+}
+
+fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+    let len = content.len();
+    let mut out = Vec::with_capacity(1 + 5 + len);
+    out.push(tag);
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    } else {
+        out.push(0x83);
+        out.push((len >> 16) as u8);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn replace_x509_validity(cert_der: &[u8], not_before: &[u8], not_after: &[u8]) -> Vec<u8> {
+    let (cert_tag, cert_start, cert_end) = der_read_tlv(cert_der, 0);
+    assert_eq!(cert_tag, 0x30);
+    let (tbs_tag, tbs_start, tbs_end) = der_read_tlv(cert_der, cert_start);
+    assert_eq!(tbs_tag, 0x30);
+    let mut cur = tbs_start;
+    let (first_tag, _, first_end) = der_read_tlv(cert_der, cur);
+    if first_tag == 0xa0 {
+        cur = first_end;
+    }
+    for _ in 0..3 {
+        let (_, _, next) = der_read_tlv(cert_der, cur);
+        cur = next;
+    }
+    let (val_tag, _, val_end) = der_read_tlv(cert_der, cur);
+    assert_eq!(val_tag, 0x30);
+
+    let mut new_val_body = Vec::with_capacity(not_before.len() + not_after.len());
+    new_val_body.extend_from_slice(not_before);
+    new_val_body.extend_from_slice(not_after);
+    let new_val = der_wrap(0x30, &new_val_body);
+
+    let mut new_tbs_body = Vec::new();
+    new_tbs_body.extend_from_slice(&cert_der[tbs_start..cur]);
+    new_tbs_body.extend_from_slice(&new_val);
+    new_tbs_body.extend_from_slice(&cert_der[val_end..tbs_end]);
+    let new_tbs = der_wrap(0x30, &new_tbs_body);
+
+    let mut new_cert_body = Vec::new();
+    new_cert_body.extend_from_slice(&new_tbs);
+    new_cert_body.extend_from_slice(&cert_der[tbs_end..cert_end]);
+    der_wrap(0x30, &new_cert_body)
 }
 
 fn sign_raw_assertion_in_response(
@@ -628,6 +721,89 @@ fn sso_dst_boundary_timestamps() {
             .is_err(),
         "saturated expiry == Timestamp::MAX must expire at Timestamp::MAX"
     );
+
+    // 9. Non-UTC `IssueInstant` / `NotOnOrAfter` formats rejected in signed `Response` and `AuthnRequest`.
+    let base_str = format!("{base}");
+    let base_stem = base_str.strip_suffix('Z').expect("UTC Z suffix");
+    let noa_str = format!(
+        "{}",
+        base.checked_add(SignedDuration::from_secs(600))
+            .expect("noa")
+    );
+    let noa_stem = noa_str.strip_suffix('Z').expect("UTC Z suffix");
+    let (sig_tmpl, _) = make_sig_template("_ts_resp", &ec.creds, false, false);
+    let sig_xml = sig_tmpl.to_xml().expect("sig xml");
+    let build_ts_resp = |resp_ii: &str, cond_noa: &str, rng: &mut SimRng| -> String {
+        let raw = format!(
+            r#"<saml2p:Response xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns:saml2="{SAML_ASSERTION_NS}" ID="_ts_resp" Version="2.0" IssueInstant="{resp_ii}" Destination="https://sp.example/acs"><saml2:Issuer>https://idp.example</saml2:Issuer>{sig_xml}<saml2p:Status><saml2p:StatusCode Value="{SAML_STATUS_SUCCESS}"/></saml2p:Status><saml2:Assertion ID="_ts_a" Version="2.0" IssueInstant="{base_str}"><saml2:Issuer>https://idp.example</saml2:Issuer><saml2:Subject><saml2:NameID>alice@example.com</saml2:NameID><saml2:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml2:SubjectConfirmationData NotOnOrAfter="{noa_str}" Recipient="https://sp.example/acs"/></saml2:SubjectConfirmation></saml2:Subject><saml2:Conditions NotOnOrAfter="{cond_noa}"><saml2:AudienceRestriction><saml2:Audience>https://sp.example</saml2:Audience></saml2:AudienceRestriction></saml2:Conditions><saml2:AuthnStatement AuthnInstant="{base_str}"/></saml2:Assertion></saml2p:Response>"#
+        );
+        sign_xml_with_rng(&raw, &ec.private_key, &SignaturePolicy::default(), rng)
+            .expect("sign timestamp response")
+    };
+    let ok_ts_resp = build_ts_resp(&base_str, &noa_str, &mut rng);
+    assert!(
+        sp_ii
+            .parse_xml_response_at(&ok_ts_resp, ExpectedRequest::IdpInitiated, base)
+            .is_ok(),
+        "valid UTC response baseline must succeed"
+    );
+    for bad_suffix in ["+00:00", "+02:00", "-05:00", "z", ",123Z"] {
+        let bad_ii = format!("{base_stem}{bad_suffix}");
+        let bad_noa = format!("{noa_stem}{bad_suffix}");
+        let signed_bad_ii = build_ts_resp(&bad_ii, &noa_str, &mut rng);
+        assert!(
+            matches!(
+                sp_ii.parse_xml_response_at(&signed_bad_ii, ExpectedRequest::IdpInitiated, base),
+                Err(SpError::ParseSamlResponse(_))
+            ),
+            "expected Response IssueInstant rejection for {bad_ii}"
+        );
+        let signed_bad_noa = build_ts_resp(&base_str, &bad_noa, &mut rng);
+        assert!(
+            matches!(
+                sp_ii.parse_xml_response_at(&signed_bad_noa, ExpectedRequest::IdpInitiated, base),
+                Err(SpError::ParseSamlResponse(_))
+            ),
+            "expected Response NotOnOrAfter rejection for {bad_noa}"
+        );
+        let bad_req = format!(
+            r#"<saml2p:AuthnRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns:saml2="{SAML_ASSERTION_NS}" ID="_ts_req" Version="2.0" IssueInstant="{bad_ii}"><saml2:Issuer>https://sp.example</saml2:Issuer></saml2p:AuthnRequest>"#
+        );
+        assert!(
+            bad_req.parse::<AuthnRequest>().is_err(),
+            "expected AuthnRequest parse rejection for {bad_ii}"
+        );
+        assert!(
+            UnverifiedAuthnRequest::from_xml(&bad_req).is_err(),
+            "expected UnverifiedAuthnRequest rejection for {bad_ii}"
+        );
+    }
+
+    // 10. Inverted X.509 `notBefore > notAfter` (normal UTCTime and both clamped above `Timestamp::MAX`).
+    let t_early = der_wrap(0x17, b"260601120000Z");
+    let t_late = der_wrap(0x17, b"260602120000Z");
+    assert!(
+        Certificate::from_der(replace_x509_validity(ec.cert.as_der(), &t_early, &t_late)).is_ok(),
+        "valid patched X.509 DER control must parse"
+    );
+    assert!(matches!(
+        Certificate::from_der(replace_x509_validity(ec.cert.as_der(), &t_late, &t_early)),
+        Err(CryptoError::InvalidCertificate {
+            reason: "certificate notBefore is after notAfter",
+        })
+    ));
+    let t_inf = der_wrap(0x18, b"99991231235959Z");
+    let t_after_max = der_wrap(0x18, b"99991231120000Z");
+    assert!(matches!(
+        Certificate::from_der(replace_x509_validity(
+            ec.cert.as_der(),
+            &t_inf,
+            &t_after_max
+        )),
+        Err(CryptoError::InvalidCertificate {
+            reason: "certificate notBefore is after notAfter",
+        })
+    ));
 }
 
 fn sweep_entropy<T, E, F, Check>(
@@ -1432,6 +1608,552 @@ fn sso_dst_oracle_mutation_check() {
         },
     );
     assert!(res.is_err() && p.count(Probe::NeverWrongVerifiedFlags) == 1);
+
+    let (res, p) = run_accept(
+        base_issued(),
+        false,
+        DeliveryOrigin::Honest {
+            assertion_id: built.assertion_id.clone(),
+        },
+        Some(&ec.cert),
+        &|c| {
+            c.max_clock_skew = SignedDuration::from_secs(3600);
+        },
+    );
+    assert!(res.is_err() && p.count(Probe::NeverWrongVerifiedFlags) == 1);
+}
+
+#[test]
+fn sso_dst_metadata_and_schema_limits() {
+    let keys = KeyBank::new(0x1111_0001);
+    let ec = keys.get(keys.ec_p256_gen[0]);
+
+    // 1. `MAX_METADATA_SIGNING_CERTS` (128 ok, 129 rejected) on IdP and SP metadata.
+    assert_eq!(samael::MAX_METADATA_SIGNING_CERTS, 128);
+    let sp_cfg = ServiceProvider::builder("https://sp.example", "https://sp.example/acs")
+        .build_config()
+        .expect("sp config");
+    let idp_128 = build_idp_entity_descriptor(
+        "https://idp.example",
+        "https://idp.example/post",
+        "https://idp.example/redirect",
+        &[vec![ec.cert.clone(); samael::MAX_METADATA_SIGNING_CERTS]],
+        None,
+        None,
+    );
+    assert!(ServiceProvider::from_config(sp_cfg.clone(), idp_128).is_ok());
+
+    let idp_129 = build_idp_entity_descriptor(
+        "https://idp.example",
+        "https://idp.example/post",
+        "https://idp.example/redirect",
+        &[vec![
+            ec.cert.clone();
+            samael::MAX_METADATA_SIGNING_CERTS + 1
+        ]],
+        None,
+        None,
+    );
+    assert!(matches!(
+        ServiceProvider::from_config(sp_cfg, idp_129),
+        Err(ConfigError::TooManyIdpSigningCertificates {
+            actual: 129,
+            max: 128,
+        })
+    ));
+
+    let make_sp_ed = |count: usize| EntityDescriptor {
+        entity_id: Some("https://sp.example".to_owned()),
+        sp_sso_descriptors: vec![SpSsoDescriptor {
+            protocol_support_enumeration: Some(SAML_PROTOCOL_NS.to_owned()),
+            key_descriptors: vec![KeyDescriptor {
+                key_use: Some("signing".to_owned()),
+                key_info: KeyInfo {
+                    id: None,
+                    x509_data: vec![X509Data {
+                        certificates: vec![ec.cert.to_base64(); count],
+                    }],
+                },
+                encryption_methods: Vec::new(),
+            }],
+            ..SpSsoDescriptor::default()
+        }],
+        ..EntityDescriptor::default()
+    };
+    assert!(SpMetadata::from_descriptor(make_sp_ed(samael::MAX_METADATA_SIGNING_CERTS)).is_ok());
+    let sp_err = SpMetadata::from_descriptor(make_sp_ed(samael::MAX_METADATA_SIGNING_CERTS + 1))
+        .expect_err("129 SP signing certs must be rejected");
+    assert!(matches!(
+        sp_err,
+        IdpError::TooManyCertificates {
+            actual: 129,
+            max: 128,
+        }
+    ));
+    assert_eq!(
+        sp_err.to_string(),
+        "contains 129 X.509 certificates, exceeding maximum 128"
+    );
+
+    // 2. `MAX_ROLE_DESCRIPTORS_PER_ENTITY` (64 ok, 65 rejected) for IDPSSODescriptor & SPSSODescriptor.
+    assert_eq!(MAX_ROLE_DESCRIPTORS_PER_ENTITY, 64);
+    for (tag, is_idp) in [("IDPSSODescriptor", true), ("SPSSODescriptor", false)] {
+        let mut at_cap = format!(r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}">"#);
+        for _ in 0..MAX_ROLE_DESCRIPTORS_PER_ENTITY {
+            at_cap.push_str(&format!("<md:{tag}/>"));
+        }
+        at_cap.push_str("</md:EntityDescriptor>");
+        let parsed: EntityDescriptor = at_cap
+            .parse()
+            .unwrap_or_else(|e| panic!("64 {tag} entries should parse: {e}"));
+        let count = if is_idp {
+            parsed.idp_sso_descriptors.len()
+        } else {
+            parsed.sp_sso_descriptors.len()
+        };
+        assert_eq!(count, MAX_ROLE_DESCRIPTORS_PER_ENTITY);
+
+        let over_cap = at_cap.replacen(
+            "</md:EntityDescriptor>",
+            &format!("<md:{tag}/></md:EntityDescriptor>"),
+            1,
+        );
+        assert!(
+            matches!(
+                over_cap.parse::<EntityDescriptor>(),
+                Err(ParseError::Xml(_))
+            ),
+            "65 {tag} entries must be rejected"
+        );
+    }
+
+    // 3. `MAX_SUBJECT_CONFIRMATIONS` (32 ok, 33 rejected).
+    assert_eq!(MAX_SUBJECT_CONFIRMATIONS, 32);
+    let build_sc_assertion = |count: usize| -> String {
+        let mut xml = format!(
+            r#"<saml2:Assertion xmlns:saml2="{SAML_ASSERTION_NS}" ID="_sc_lim" Version="2.0" IssueInstant="2026-06-01T12:00:00Z"><saml2:Issuer>https://idp.example</saml2:Issuer><saml2:Subject>"#
+        );
+        for _ in 0..count {
+            xml.push_str(&format!(
+                r#"<saml2:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"/>"#
+            ));
+        }
+        xml.push_str("</saml2:Subject></saml2:Assertion>");
+        xml
+    };
+    let ok_sc: Assertion = build_sc_assertion(MAX_SUBJECT_CONFIRMATIONS)
+        .parse()
+        .expect("32 SubjectConfirmations must parse");
+    assert_eq!(
+        ok_sc.subject.expect("subject").subject_confirmations.len(),
+        MAX_SUBJECT_CONFIRMATIONS
+    );
+    assert!(matches!(
+        build_sc_assertion(MAX_SUBJECT_CONFIRMATIONS + 1).parse::<Assertion>(),
+        Err(ParseError::Xml(_))
+    ));
+}
+
+#[test]
+fn sso_dst_case3_split_encrypted_keys_opaque() {
+    assert_eq!(MAX_ENCRYPTED_KEYS, 8);
+    let keys = KeyBank::new(0x2222_0001);
+    let ec = keys.get(keys.ec_p256_gen[0]);
+    let dec = keys.get(keys.rsa2048_1);
+    let dec_pub = dec.rsa_pub.as_ref().expect("rsa2048 pub");
+    let now = ts_from_ms(EPOCH_MS);
+    let policy = SignaturePolicy::default();
+    let mut enc_rng = SimRng::seed_from_u64(0x2222_0002);
+    let mut sign_rng = SimRng::seed_from_u64(0x2222_0003);
+
+    let idp = IdentityProvider::new(ec.creds.clone());
+    let params = AuthnResponseParams::new(
+        "https://idp.example",
+        "https://sp.example",
+        "https://sp.example/acs",
+        "alice@example.com",
+    );
+    let mut opts = ResponseBuildOpts::new(ResponseMode::Case3, &ec.creds);
+    opts.enc = Some(EncOpts {
+        target_pub: dec_pub,
+        decoy_pubs: Vec::new(),
+        sibling_mode: false,
+        key_wrap: KeyWrapSpec::Oaep11Sha256Mgf256,
+        content_alg: ContentEncryptionAlgorithm::Aes128Gcm,
+        used_fallback_key: false,
+    });
+    let built = build_response_at_with_rng(
+        &idp,
+        &params,
+        &opts,
+        now,
+        &policy,
+        &mut enc_rng,
+        &mut sign_rng,
+    )
+    .expect("build Case 3");
+
+    let cek = [0x77u8; 16];
+    let combined = encrypt_content_with_rng(
+        ContentEncryptionAlgorithm::Aes128Gcm,
+        &cek,
+        built.inner_assertion_xml.as_bytes(),
+        &mut enc_rng,
+    );
+    let make_keys = |n: usize, rng: &mut SimRng| {
+        (0..n)
+            .map(|_| {
+                build_encrypted_key_with_rng(dec_pub, KeyWrapSpec::Oaep11Sha256Mgf256, &cek, rng)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let sp = ServiceProvider::builder("https://sp.example", "https://sp.example/acs")
+        .decryption(DecryptionConfig::new(dec.private_key.clone()).expect("dec"))
+        .build_with_idp(build_idp_entity_descriptor(
+            "https://idp.example",
+            "https://idp.example/post",
+            "https://idp.example/redirect",
+            &[vec![ec.cert.clone()]],
+            None,
+            None,
+        ))
+        .expect("sp");
+
+    let wrap_resp = |nested: Vec<_>, sibling: Vec<_>| -> String {
+        let ea = wrap_encrypted_assertion(
+            ContentEncryptionAlgorithm::Aes128Gcm,
+            nested,
+            sibling,
+            &combined,
+        );
+        format!(
+            r#"<saml2p:Response xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns:saml2="{SAML_ASSERTION_NS}" ID="_r_split" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><saml2:Issuer>https://idp.example</saml2:Issuer><saml2p:Status><saml2p:StatusCode Value="{SAML_STATUS_SUCCESS}"/></saml2p:Status>{}</saml2p:Response>"#,
+            ea.to_xml().expect("ea xml")
+        )
+    };
+
+    // 4 nested + 4 sibling = 8 (allowed).
+    let ok_xml = wrap_resp(make_keys(4, &mut enc_rng), make_keys(4, &mut enc_rng));
+    assert!(ok_xml.parse::<Response>().is_ok());
+    let va = sp
+        .parse_xml_response_at_with_rng(&ok_xml, ExpectedRequest::IdpInitiated, now, &mut enc_rng)
+        .expect("4 nested + 4 sibling = 8 must succeed");
+    assert_eq!(va.assertion_id(), built.assertion_id);
+
+    // 5 nested + 4 sibling = 9 passes both per-list parse caps (8) and hits the combined cap (8),
+    // collapsing to opaque `SpError::DecryptionFailed` in Case 3.
+    let bad_xml = wrap_resp(make_keys(5, &mut enc_rng), make_keys(4, &mut enc_rng));
+    assert!(
+        bad_xml.parse::<Response>().is_ok(),
+        "5 nested + 4 sibling must pass per-list XML parse caps"
+    );
+    assert!(matches!(
+        sp.parse_xml_response_at_with_rng(
+            &bad_xml,
+            ExpectedRequest::IdpInitiated,
+            now,
+            &mut enc_rng
+        ),
+        Err(SpError::DecryptionFailed)
+    ));
+}
+
+#[test]
+fn sso_dst_namespace_and_c14n_resurrection() {
+    let keys = KeyBank::new(0x3333_0001);
+    let ec = keys.get(keys.ec_p256_gen[0]);
+    let dec = keys.get(keys.rsa2048_1);
+    let dec_pub = dec.rsa_pub.as_ref().expect("rsa2048 pub");
+    let now = ts_from_ms(EPOCH_MS);
+    let noa = now
+        .checked_add(SignedDuration::from_secs(300))
+        .expect("noa");
+    let policy = SignaturePolicy::default();
+    let timing = TimingPolicy::default();
+    let mut rng = SimRng::seed_from_u64(0x3333_0002);
+
+    let idp_ed = build_idp_entity_descriptor(
+        "https://idp.example",
+        "https://idp.example/post",
+        "https://idp.example/redirect",
+        &[vec![ec.cert.clone()]],
+        None,
+        None,
+    );
+    let sp = ServiceProvider::builder("https://sp.example", "https://sp.example/acs")
+        .signing_credentials(ec.creds.clone())
+        .decryption(DecryptionConfig::new(dec.private_key.clone()).expect("dec"))
+        .build_with_idp(idp_ed.clone())
+        .expect("sp");
+    let sp_req_signed = ServiceProvider::builder("https://sp.example", "https://sp.example/acs")
+        .require_assertions_signed(true)
+        .build_with_idp(idp_ed)
+        .expect("sp_req_signed");
+    let sp_meta =
+        SpMetadata::from_descriptor(sp.config().metadata_at(now).expect("sp md")).expect("meta");
+
+    let sig_for = |id: &str| {
+        Signature::template(
+            id,
+            ec.cert.as_der(),
+            SignatureAlgorithm::EcdsaSha256,
+            DigestAlgorithm::Sha256,
+        )
+        .to_xml()
+        .expect("sig xml")
+    };
+    let sign = |xml: &str, rng: &mut SimRng| {
+        sign_xml_with_rng(xml, &ec.private_key, &policy, rng).expect("sign")
+    };
+
+    // Valid control AuthnRequest (including `into_owned()` on `from_xml`).
+    let ctrl_req = format!(
+        r#"<samlp:AuthnRequest xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_ctrl_req" Version="2.0" IssueInstant="{now}" Destination="https://idp.example/post" AssertionConsumerServiceURL="https://sp.example/acs"><saml:Issuer>https://sp.example</saml:Issuer>{}</samlp:AuthnRequest>"#,
+        sig_for("_ctrl_req")
+    );
+    let ctrl_req_signed = sign(&ctrl_req, &mut rng);
+    let owned_req = {
+        let local = ctrl_req_signed.clone();
+        let borrowed = UnverifiedAuthnRequest::from_xml(&local).expect("ctrl req parse");
+        assert!(!borrowed.is_redirect());
+        assert!(borrowed.has_signature());
+        assert_eq!(borrowed.unverified_issuer(), Some("https://sp.example"));
+        assert_eq!(borrowed.unverified_raw_relay_state(), None);
+        borrowed.into_owned()
+    };
+    assert!(owned_req.has_signature());
+    assert_eq!(owned_req.unverified_issuer(), Some("https://sp.example"));
+    assert!(
+        owned_req
+            .verify_with_sp_at(&sp_meta, &policy, now)
+            .expect("ctrl req verify")
+            .validate_at(&sp_meta, "https://idp.example/post", timing, now)
+            .is_ok()
+    );
+
+    // 1. Round-14 M1: C14N `xmlns=""` resurrection under prefixed bound root with default xmlns.
+    let m1_req = format!(
+        r#"<samlp:AuthnRequest xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns="{SAML_ASSERTION_NS}" ID="_m1_req" Version="2.0" IssueInstant="{now}" Destination="https://idp.example/post" AssertionConsumerServiceURL="https://sp.example/acs"><Issuer xmlns="">https://sp.example</Issuer>{}</samlp:AuthnRequest>"#,
+        sig_for("_m1_req")
+    );
+    let m1_req_signed = sign(&m1_req, &mut rng);
+    let m1_unv = UnverifiedAuthnRequest::from_xml(&m1_req_signed).expect("m1 req parse");
+    assert_eq!(m1_unv.unverified_issuer(), None);
+    let m1_verified =
+        verify_and_extract_signed(&m1_req_signed, std::slice::from_ref(&ec.cert), &policy)
+            .expect("m1 req sig");
+    if let Ok(parsed) = m1_verified.xml().parse::<AuthnRequest>() {
+        assert!(
+            parsed.issuer.is_none(),
+            "C14N must not resurrect <Issuer xmlns=\"\"> into AuthnRequest.issuer"
+        );
+    }
+    let m1_res = m1_unv
+        .verify_with_sp_at(&sp_meta, &policy, now)
+        .and_then(|v| v.validate_at(&sp_meta, "https://idp.example/post", timing, now));
+    assert!(matches!(
+        m1_res,
+        Err(IdpError::IssuerMismatch | IdpError::ParseAuthnRequest(_))
+    ));
+
+    // `<Signature xmlns=""/>` must not count as a signature.
+    let empty_ns_sig_req = format!(
+        r#"<samlp:AuthnRequest xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns="{XML_DSIG_NS}" ID="_m1_sig" Version="2.0" IssueInstant="{now}" Destination="https://idp.example/post"><saml:Issuer xmlns:saml="{SAML_ASSERTION_NS}">https://sp.example</saml:Issuer><Signature xmlns=""/></samlp:AuthnRequest>"#
+    );
+    let empty_ns_sig_unv =
+        UnverifiedAuthnRequest::from_xml(&empty_ns_sig_req).expect("empty ns sig parse");
+    assert!(!empty_ns_sig_unv.has_signature());
+
+    // `<Assertion xmlns="">` under `<samlp:Response>` (with and without default assertion xmlns).
+    for extra_ns in ["", r#" xmlns="urn:oasis:names:tc:SAML:2.0:assertion""#] {
+        let m1_resp = format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}"{extra_ns} ID="_m1_resp" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><saml:Issuer>https://idp.example</saml:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status><Assertion xmlns="" ID="_m1_a" Version="2.0" IssueInstant="{now}"><saml:Issuer>https://idp.example</saml:Issuer></Assertion></samlp:Response>"#,
+            sig_for("_m1_resp")
+        );
+        let m1_resp_signed = sign(&m1_resp, &mut rng);
+        assert!(
+            sp.parse_xml_response_at(&m1_resp_signed, ExpectedRequest::IdpInitiated, now)
+                .is_err(),
+            "<Assertion xmlns=\"\"> must be rejected (extra_ns={extra_ns:?})"
+        );
+    }
+
+    // `<Conditions xmlns="">` inside `<saml:Assertion>` is treated as foreign -> missing Conditions.
+    let empty_cond_resp = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_m1_cond" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><saml:Issuer>https://idp.example</saml:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status><saml:Assertion ID="_m1_ca" Version="2.0" IssueInstant="{now}"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject><saml:NameID>alice@example.com</saml:NameID><saml:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml:SubjectConfirmationData NotOnOrAfter="{noa}" Recipient="https://sp.example/acs"/></saml:SubjectConfirmation></saml:Subject><Conditions xmlns="" NotOnOrAfter="{noa}"><saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction></Conditions><saml:AuthnStatement AuthnInstant="{now}"/></saml:Assertion></samlp:Response>"#,
+        sig_for("_m1_cond")
+    );
+    let empty_cond_signed = sign(&empty_cond_resp, &mut rng);
+    assert!(matches!(
+        sp.parse_xml_response_at(&empty_cond_signed, ExpectedRequest::IdpInitiated, now),
+        Err(SpError::AssertionMissingConditions | SpError::ParseSamlResponse(_))
+    ));
+
+    // `<Signature xmlns=""/>` inside `<saml:Assertion>` must not satisfy `require_assertions_signed`.
+    let empty_asig_resp = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_m1_asig" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><saml:Issuer>https://idp.example</saml:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status><saml:Assertion ID="_m1_asa" Version="2.0" IssueInstant="{now}"><saml:Issuer>https://idp.example</saml:Issuer><Signature xmlns=""/><saml:Subject><saml:NameID>alice@example.com</saml:NameID><saml:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml:SubjectConfirmationData NotOnOrAfter="{noa}" Recipient="https://sp.example/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotOnOrAfter="{noa}"><saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{now}"/></saml:Assertion></samlp:Response>"#,
+        sig_for("_m1_asig")
+    );
+    let empty_asig_signed = sign(&empty_asig_resp, &mut rng);
+    assert!(matches!(
+        sp_req_signed.parse_xml_response_at(&empty_asig_signed, ExpectedRequest::IdpInitiated, now),
+        Err(SpError::AssertionNotSigned)
+    ));
+    let va_asig = sp
+        .parse_xml_response_at(&empty_asig_signed, ExpectedRequest::IdpInitiated, now)
+        .expect("outer-signed Case 1a with foreign <Signature xmlns=\"\"/> accepted when inner sig not required");
+    assert!(!va_asig.assertion_was_signed());
+    assert!(va_asig.assertion().signature.is_none());
+
+    // 2. Round-14 M2: cross-namespace `<md:Issuer>`, `<remd:Issuer>`, and `<ds:Assertion>`.
+    for (prefix, uri) in [("md", SAML_METADATA_NS), ("remd", REMD_NAMESPACE)] {
+        let xns_resp = format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" xmlns:{prefix}="{uri}" xmlns:ds="{XML_DSIG_NS}" ID="_m2_resp" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><{prefix}:Issuer>https://evil-idp.example</{prefix}:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status><ds:Assertion ID="_m2_a" Version="2.0" IssueInstant="{now}"><saml:Issuer>https://idp.example</saml:Issuer></ds:Assertion></samlp:Response>"#,
+            sig_for("_m2_resp")
+        );
+        let xns_resp_signed = sign(&xns_resp, &mut rng);
+        if let Ok(parsed) = xns_resp_signed.parse::<Response>() {
+            assert!(
+                parsed.issuer.is_none(),
+                "<{prefix}:Issuer> must not populate Response.issuer"
+            );
+            assert!(
+                parsed.assertion.is_none(),
+                "<ds:Assertion> must not populate Response.assertion"
+            );
+        }
+        assert!(
+            sp.parse_xml_response_at(&xns_resp_signed, ExpectedRequest::IdpInitiated, now)
+                .is_err(),
+            "signed Response with <{prefix}:Issuer> / <ds:Assertion> must be rejected"
+        );
+
+        let xns_inner_issuer = format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" xmlns:{prefix}="{uri}" ID="_m2_ri" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><saml:Issuer>https://idp.example</saml:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status><saml:Assertion ID="_m2_ia" Version="2.0" IssueInstant="{now}"><{prefix}:Issuer>https://idp.example</{prefix}:Issuer><saml:Subject><saml:NameID>alice@example.com</saml:NameID><saml:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml:SubjectConfirmationData NotOnOrAfter="{noa}" Recipient="https://sp.example/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotOnOrAfter="{noa}"><saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{now}"/></saml:Assertion></samlp:Response>"#,
+            sig_for("_m2_ri")
+        );
+        let xns_inner_signed = sign(&xns_inner_issuer, &mut rng);
+        assert!(
+            sp.parse_xml_response_at(&xns_inner_signed, ExpectedRequest::IdpInitiated, now)
+                .is_err(),
+            "Assertion with <{prefix}:Issuer> must be rejected"
+        );
+
+        let xns_req = format!(
+            r#"<samlp:AuthnRequest xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:{prefix}="{uri}" ID="_m2_req" Version="2.0" IssueInstant="{now}" Destination="https://idp.example/post" AssertionConsumerServiceURL="https://sp.example/acs"><{prefix}:Issuer>https://sp.example</{prefix}:Issuer>{}</samlp:AuthnRequest>"#,
+            sig_for("_m2_req")
+        );
+        let xns_req_signed = sign(&xns_req, &mut rng);
+        let unv = UnverifiedAuthnRequest::from_xml(&xns_req_signed).expect("xns req parse");
+        assert_eq!(unv.unverified_issuer(), None);
+        let res = unv
+            .verify_with_sp_at(&sp_meta, &policy, now)
+            .and_then(|v| v.validate_at(&sp_meta, "https://idp.example/post", timing, now));
+        assert!(matches!(
+            res,
+            Err(IdpError::IssuerMismatch | IdpError::ParseAuthnRequest(_))
+        ));
+    }
+
+    // 3. Case 1b unsigned inner assertion with unbound attribute/element prefix.
+    for (label, inner_assertion) in [
+        (
+            "unbound attr on Issuer",
+            format!(
+                r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}" ID="_ub_a1" Version="2.0" IssueInstant="{now}"><saml:Issuer unbound:attr="1">https://idp.example</saml:Issuer><saml:Subject><saml:NameID>alice@example.com</saml:NameID><saml:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml:SubjectConfirmationData NotOnOrAfter="{noa}" Recipient="https://sp.example/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotOnOrAfter="{noa}"><saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{now}"/></saml:Assertion>"#
+            ),
+        ),
+        (
+            "unbound child element",
+            format!(
+                r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}" ID="_ub_a2" Version="2.0" IssueInstant="{now}"><saml:Issuer>https://idp.example</saml:Issuer><unbound:X/><saml:Subject><saml:NameID>alice@example.com</saml:NameID><saml:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml:SubjectConfirmationData NotOnOrAfter="{noa}" Recipient="https://sp.example/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotOnOrAfter="{noa}"><saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{now}"/></saml:Assertion>"#
+            ),
+        ),
+    ] {
+        let ea = common::build_encrypted_assertion_with_rng(
+            dec_pub,
+            &[],
+            false,
+            KeyWrapSpec::Oaep11Sha256Mgf256,
+            ContentEncryptionAlgorithm::Aes128Gcm,
+            inner_assertion.as_bytes(),
+            &mut rng,
+        );
+        let resp = format!(
+            r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_ub_r" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><saml:Issuer>https://idp.example</saml:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status>{}</samlp:Response>"#,
+            sig_for("_ub_r"),
+            ea.to_xml().expect("ea xml")
+        );
+        let signed = sign(&resp, &mut rng);
+        assert!(
+            sp.parse_xml_response_at_with_rng(
+                &signed,
+                ExpectedRequest::IdpInitiated,
+                now,
+                &mut rng
+            )
+            .is_err(),
+            "Case 1b inner assertion with {label} must be rejected"
+        );
+    }
+
+    // 4. Re-signed `U+00A0`-padded `Issuer` and `Destination` rejected (not stripped by `trim_xml_ws`).
+    let nbsp_resp_issuer = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_nb_ri" Version="2.0" IssueInstant="{now}" Destination="https://sp.example/acs"><saml:Issuer>{nbsp}https://idp.example{nbsp}</saml:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status><saml:Assertion ID="_nb_a" Version="2.0" IssueInstant="{now}"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject><saml:NameID>alice@example.com</saml:NameID><saml:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml:SubjectConfirmationData NotOnOrAfter="{noa}" Recipient="https://sp.example/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotOnOrAfter="{noa}"><saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{now}"/></saml:Assertion></samlp:Response>"#,
+        sig_for("_nb_ri"),
+        nbsp = '\u{00A0}'
+    );
+    assert!(matches!(
+        sp.parse_xml_response_at(
+            &sign(&nbsp_resp_issuer, &mut rng),
+            ExpectedRequest::IdpInitiated,
+            now
+        ),
+        Err(SpError::ResponseIssuerMismatch { .. })
+    ));
+
+    let nbsp_resp_dest = format!(
+        r#"<samlp:Response xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_nb_rd" Version="2.0" IssueInstant="{now}" Destination="{nbsp}https://sp.example/acs{nbsp}"><saml:Issuer>https://idp.example</saml:Issuer>{}<samlp:Status><samlp:StatusCode Value="{SAML_STATUS_SUCCESS}"/></samlp:Status><saml:Assertion ID="_nb_a2" Version="2.0" IssueInstant="{now}"><saml:Issuer>https://idp.example</saml:Issuer><saml:Subject><saml:NameID>alice@example.com</saml:NameID><saml:SubjectConfirmation Method="{SUBJECT_CONFIRMATION_METHOD_BEARER}"><saml:SubjectConfirmationData NotOnOrAfter="{noa}" Recipient="https://sp.example/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotOnOrAfter="{noa}"><saml:AudienceRestriction><saml:Audience>https://sp.example</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{now}"/></saml:Assertion></samlp:Response>"#,
+        sig_for("_nb_rd"),
+        nbsp = '\u{00A0}'
+    );
+    assert!(matches!(
+        sp.parse_xml_response_at(
+            &sign(&nbsp_resp_dest, &mut rng),
+            ExpectedRequest::IdpInitiated,
+            now
+        ),
+        Err(SpError::DestinationValidationError { .. })
+    ));
+
+    let nbsp_req_issuer = format!(
+        r#"<samlp:AuthnRequest xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_nb_qi" Version="2.0" IssueInstant="{now}" Destination="https://idp.example/post" AssertionConsumerServiceURL="https://sp.example/acs"><saml:Issuer>{nbsp}https://sp.example{nbsp}</saml:Issuer>{}</samlp:AuthnRequest>"#,
+        sig_for("_nb_qi"),
+        nbsp = '\u{00A0}'
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_xml(&sign(&nbsp_req_issuer, &mut rng))
+            .expect("parse")
+            .verify_with_sp_at(&sp_meta, &policy, now)
+            .expect("sig")
+            .validate_at(&sp_meta, "https://idp.example/post", timing, now),
+        Err(IdpError::IssuerMismatch)
+    ));
+
+    let nbsp_req_dest = format!(
+        r#"<samlp:AuthnRequest xmlns:samlp="{SAML_PROTOCOL_NS}" xmlns:saml="{SAML_ASSERTION_NS}" ID="_nb_qd" Version="2.0" IssueInstant="{now}" Destination="{nbsp}https://idp.example/post{nbsp}" AssertionConsumerServiceURL="https://sp.example/acs"><saml:Issuer>https://sp.example</saml:Issuer>{}</samlp:AuthnRequest>"#,
+        sig_for("_nb_qd"),
+        nbsp = '\u{00A0}'
+    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_xml(&sign(&nbsp_req_dest, &mut rng))
+            .expect("parse")
+            .verify_with_sp_at(&sp_meta, &policy, now)
+            .expect("sig")
+            .validate_at(&sp_meta, "https://idp.example/post", timing, now),
+        Err(IdpError::DestinationMismatch)
+    ));
 }
 
 #[ignore = "long 1000-seed DST campaign"]

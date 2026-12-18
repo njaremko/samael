@@ -1,15 +1,31 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use samael::idp::UnverifiedAuthnRequest;
+use samael::SignaturePolicy;
+use samael::idp::{Error as IdpError, UnverifiedAuthnRequest};
 
 const MAX_BYTES: usize = 64 * 1024;
 
 fn exercise(req: UnverifiedAuthnRequest<'_>) {
-    let _ = req.unverified_issuer();
-    let _ = req.unverified_raw_relay_state();
-    let _ = req.is_redirect();
-    let _ = req.into_owned();
+    let parsed = req.unverified_request().clone();
+    let issuer = req.unverified_issuer().map(str::to_owned);
+    let relay_state = req.unverified_raw_relay_state().map(str::to_owned);
+    let is_redirect = req.is_redirect();
+    let has_signature = req.has_signature();
+
+    let owned = req.into_owned();
+    assert_eq!(owned.unverified_request(), &parsed);
+    assert_eq!(owned.unverified_issuer(), issuer.as_deref());
+    assert_eq!(owned.unverified_raw_relay_state(), relay_state.as_deref());
+    assert_eq!(owned.is_redirect(), is_redirect);
+    assert_eq!(owned.has_signature(), has_signature);
+
+    if is_redirect {
+        assert!(matches!(
+            owned.verify_self_signed(&SignaturePolicy::default()),
+            Err(IdpError::NoSignature)
+        ));
+    }
 }
 
 fuzz_target!(|s: &str| {
@@ -20,6 +36,9 @@ fuzz_target!(|s: &str| {
         exercise(req);
     }
     if let Ok(req) = UnverifiedAuthnRequest::from_post_with_max_bytes(s, MAX_BYTES) {
+        exercise(req);
+    }
+    if let Ok(req) = UnverifiedAuthnRequest::from_xml_with_max_bytes(s, MAX_BYTES) {
         exercise(req);
     }
 });

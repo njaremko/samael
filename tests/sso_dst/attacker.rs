@@ -10,14 +10,10 @@ use flate2::bufread::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use samael::crypto::{
     ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, SignatureAlgorithm, SignaturePolicy,
-    SigningCredentials, XMLENC_ELEMENT_TYPE, percent_decode_form_strict, rfc3986_percent_encode,
-    sign_xml_with_rng,
+    SigningCredentials, percent_decode_form_strict, rfc3986_percent_encode, sign_xml_with_rng,
 };
 use samael::ns::SAML_STATUS_SUCCESS;
-use samael::schema::{
-    AuthnRequest, CipherData, CipherValue, EncryptedAssertion, EncryptedData, EncryptedKeyInfo,
-    EncryptionMethod, Response,
-};
+use samael::schema::{AuthnRequest, Response};
 use samael::signature::{DigestValue, Signature};
 use samael::traits::ToXml as _;
 
@@ -25,7 +21,7 @@ use crate::fixtures::{
     ANCESTOR_ATTACK_XML, BuiltResponse, KeyBank, KeyWrapSpec, LOGOUT_REQUEST_XML,
     OBJECT_ATTACK_XML, ResponseMode, XPATH_ATTACK_XML, XPOINTER_ATTACK_XML,
     build_encrypted_assertion_with_rng, build_encrypted_key_with_rng, encrypt_content_with_rng,
-    make_sig_template, pick_oaep_spec,
+    extract_id_after, make_sig_template, pick_oaep_spec, wrap_encrypted_assertion,
 };
 use crate::sim::SimRng;
 
@@ -64,6 +60,8 @@ pub enum ResponseAttackKind {
     FlipSignatureValueByte,
     /// Inject non-XMLDSig `<evil:Signature xmlns:evil="urn:evil"/>` inside Case 1b inner assertion.
     Case1bNonXmldsigSignature,
+    /// Inject an unbound element or attribute prefix inside a Case 1b unsigned inner assertion.
+    Case1bUnboundPrefix,
     /// Swap `InResponseTo` attribute value.
     SwapInResponseTo,
     /// Swap `Recipient` attribute value.
@@ -82,6 +80,10 @@ pub enum ResponseAttackKind {
     RemoveAuthnInstant,
     /// Add forbidden `NotBefore` attribute to bearer `SubjectConfirmationData`.
     AddNotBeforeOnBearer,
+    /// Pad `<saml2:Issuer>` with non-XML-1.0 whitespace (`U+00A0`).
+    NbspPadIssuer,
+    /// Pad `Destination` with non-XML-1.0 whitespace (`U+00A0`).
+    NbspPadDestination,
     /// Re-encrypt a Case 3 assertion with `rsa-1_5` (must always fail with opaque `DecryptionFailed`).
     #[cfg(feature = "rsa-1-5")]
     XmlEncRsa15InCase3,
@@ -135,6 +137,27 @@ impl ResponseAttackKind {
         }
     }
 
+    /// Whether this attack mutates a semantic SAML protocol field and is re-signed (when
+    /// credentials are provided) so the SP's semantic validator is exercised rather than only
+    /// signature verification.
+    #[must_use]
+    pub const fn is_semantic_field_swap(self) -> bool {
+        matches!(
+            self,
+            Self::SwapInResponseTo
+                | Self::SwapRecipient
+                | Self::SwapDestination
+                | Self::SwapAudience
+                | Self::SwapIssuer
+                | Self::SwapIssuerFormat
+                | Self::NonSuccessStatusCode
+                | Self::RemoveAuthnInstant
+                | Self::AddNotBeforeOnBearer
+                | Self::NbspPadIssuer
+                | Self::NbspPadDestination
+        )
+    }
+
     /// Whether a Case 3 rejection caused by this attack must yield opaque `SpError::DecryptionFailed`
     /// (assuming the outer structural gate, active IdP certs, and SP decryption config are valid).
     #[must_use]
@@ -169,6 +192,9 @@ pub struct MutatedResponse {
     /// Whether this payload is a Case 3 unsigned outer encrypted response whose outer wrapper
     /// stayed valid and expects opaque `DecryptionFailed`.
     pub opaque_case3: bool,
+    /// Whether the mutated element was freshly re-signed with honest credentials (or is an
+    /// unsigned Case 3 outer wrapper), so semantic validation runs past signature verification.
+    pub was_resigned: bool,
 }
 
 /// Context needed by response mutation operators.
@@ -317,6 +343,70 @@ fn rebuild_signed_case1b_with_ea(
     sign_xml_with_rng(&unsigned, creds.private_key(), policy, rng).ok()
 }
 
+fn replace_signature_with_template(
+    xml: &str,
+    from_offset: usize,
+    reference_id: &str,
+    creds: &SigningCredentials,
+) -> Option<String> {
+    let tail = &xml[from_offset..];
+    let rel_start = tail.find("<ds:Signature")?;
+    let rel_end = tail[rel_start..].find("</ds:Signature>")? + "</ds:Signature>".len();
+    let (sig, _) = make_sig_template(reference_id, creds, false, false);
+    let sig_xml = sig.to_xml().ok()?;
+    let abs_start = from_offset + rel_start;
+    let mut out = String::with_capacity(xml.len() + sig_xml.len());
+    out.push_str(&xml[..abs_start]);
+    out.push_str(&sig_xml);
+    out.push_str(&tail[rel_start + rel_end..]);
+    Some(out)
+}
+
+fn resign_mutated_response(
+    mutated: &str,
+    base: &BuiltResponse,
+    creds: &SigningCredentials,
+    policy: &SignaturePolicy,
+    rng: &mut SimRng,
+) -> Option<String> {
+    match base.mode {
+        ResponseMode::Case1a | ResponseMode::Case1b | ResponseMode::Case1bInnerSigned => {
+            let with_tmpl = replace_signature_with_template(mutated, 0, &base.response_id, creds)?;
+            sign_xml_with_rng(&with_tmpl, creds.private_key(), policy, rng).ok()
+        }
+        ResponseMode::Case2 => {
+            let a_pos = mutated.find("<saml2:Assertion")?;
+            let with_tmpl =
+                replace_signature_with_template(mutated, a_pos, &base.assertion_id, creds)?;
+            sign_xml_with_rng(&with_tmpl, creds.private_key(), policy, rng).ok()
+        }
+        ResponseMode::Case1aInnerSigned => {
+            let orig_a_pos = mutated.find("<saml2:Assertion")?;
+            let outer_start = mutated.find("<ds:Signature")?;
+            let outer_end = outer_start
+                + mutated[outer_start..].find("</ds:Signature>")?
+                + "</ds:Signature>".len();
+            if outer_end > orig_a_pos {
+                return None;
+            }
+            let without_outer = format!("{}{}", &mutated[..outer_start], &mutated[outer_end..]);
+            let a_pos = without_outer.find("<saml2:Assertion")?;
+            let with_inner_tmpl =
+                replace_signature_with_template(&without_outer, a_pos, &base.assertion_id, creds)?;
+            let inner_signed =
+                sign_xml_with_rng(&with_inner_tmpl, creds.private_key(), policy, rng).ok()?;
+            let (outer_sig, _) = make_sig_template(&base.response_id, creds, false, false);
+            let outer_tmpl = outer_sig.to_xml().ok()?;
+            let mut with_outer_tmpl = String::with_capacity(inner_signed.len() + outer_tmpl.len());
+            with_outer_tmpl.push_str(&inner_signed[..outer_start]);
+            with_outer_tmpl.push_str(&outer_tmpl);
+            with_outer_tmpl.push_str(&inner_signed[outer_start..]);
+            sign_xml_with_rng(&with_outer_tmpl, creds.private_key(), policy, rng).ok()
+        }
+        ResponseMode::Case3 => Some(mutated.to_owned()),
+    }
+}
+
 /// Applies `kind` to `base`, returning `None` if `kind` does not apply to `base.mode` or XML shape.
 pub fn mutate_response(
     base: &BuiltResponse,
@@ -380,6 +470,7 @@ pub fn mutate_response(
                     class: MutationClass::MustPreserveOrReject,
                     effective_mode: Some(ResponseMode::Case2),
                     opaque_case3: false,
+                    was_resigned: false,
                 });
             }
             if base.mode == ResponseMode::Case1bInnerSigned {
@@ -397,6 +488,7 @@ pub fn mutate_response(
                     class,
                     effective_mode: Some(ResponseMode::Case3),
                     opaque_case3: opaque,
+                    was_resigned: false,
                 });
             }
             stripped
@@ -447,6 +539,7 @@ pub fn mutate_response(
                     class: MutationClass::Invalidating,
                     effective_mode: None,
                     opaque_case3: true,
+                    was_resigned: false,
                 });
             }
             flip_base64_element_byte(
@@ -476,12 +569,20 @@ pub fn mutate_response(
             );
             rebuild_signed_case1b_with_ea(xml, ea, creds, ctx.permissive_policy, rng)?
         }
+        // Constructed directly by targeted scenario arm 0 (injects unbound prefix into Case 1b).
+        ResponseAttackKind::Case1bUnboundPrefix => return None,
         ResponseAttackKind::SwapInResponseTo => {
             if base.mode.is_encrypted() && !is_case3 {
                 return None;
             }
+            let search_from = if base.mode == ResponseMode::Case2 {
+                // Case 2 ignores the unsigned outer wrapper, so target the inner Assertion.
+                xml.find("<saml2:Assertion")?
+            } else {
+                0
+            };
             let needle = "InResponseTo=\"";
-            let pos = xml.find(needle)? + needle.len();
+            let pos = search_from + xml[search_from..].find(needle)? + needle.len();
             let end = pos + xml[pos..].find('"')?;
             format!("{}_tampered_irt{}", &xml[..pos], &xml[end..])
         }
@@ -585,6 +686,37 @@ pub fn mutate_response(
                 needle,
                 r#"<saml2:SubjectConfirmationData NotBefore="2026-06-01T11:59:00Z" "#,
                 1,
+            )
+        }
+        ResponseAttackKind::NbspPadIssuer => {
+            let search_from = if base.mode == ResponseMode::Case2 {
+                xml.find("<saml2:Assertion")?
+            } else {
+                0
+            };
+            let open = "<saml2:Issuer>";
+            let close = "</saml2:Issuer>";
+            let pos = search_from + xml[search_from..].find(open)? + open.len();
+            let end = pos + xml[pos..].find(close)?;
+            format!(
+                "{}\u{00A0}{}\u{00A0}{}",
+                &xml[..pos],
+                &xml[pos..end],
+                &xml[end..]
+            )
+        }
+        ResponseAttackKind::NbspPadDestination => {
+            if base.mode == ResponseMode::Case2 {
+                return None;
+            }
+            let needle = "Destination=\"";
+            let pos = xml.find(needle)? + needle.len();
+            let end = pos + xml[pos..].find('"')?;
+            format!(
+                "{}\u{00A0}{}\u{00A0}{}",
+                &xml[..pos],
+                &xml[pos..end],
+                &xml[end..]
             )
         }
         #[cfg(feature = "rsa-1-5")]
@@ -737,29 +869,7 @@ pub fn mutate_response(
                 ));
             }
             let ct = encrypt_content_with_rng(alg, &cek, base.inner_assertion_xml.as_bytes(), rng);
-            let ea = EncryptedAssertion {
-                data: Some(EncryptedData {
-                    id: None,
-                    ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-                    encryption_method: Some(EncryptionMethod {
-                        algorithm: Some(alg.uri().to_owned()),
-                        digest_method: None,
-                        oaep_params: None,
-                        mgf: None,
-                    }),
-                    key_info: Some(EncryptedKeyInfo {
-                        id: None,
-                        encrypted_key: keys,
-                        retrieval_methods: Vec::new(),
-                    }),
-                    cipher_data: Some(CipherData {
-                        cipher_value: Some(CipherValue {
-                            value: general_purpose::STANDARD.encode(ct),
-                        }),
-                    }),
-                }),
-                encrypted_key: Vec::new(),
-            };
+            let ea = wrap_encrypted_assertion(alg, keys, Vec::new(), &ct);
             rebuild_unsigned_case3_with_ea(xml, ea)?
         }
         ResponseAttackKind::DtdInjection => {
@@ -849,12 +959,28 @@ pub fn mutate_response(
         }
     };
 
+    let (mutated, was_resigned) = if kind.is_semantic_field_swap() {
+        if is_case3 {
+            (mutated, true)
+        } else if let Some(creds) = ctx.honest_outer_creds
+            && let Some(resigned) =
+                resign_mutated_response(&mutated, base, creds, ctx.permissive_policy, rng)
+        {
+            (resigned, true)
+        } else {
+            (mutated, false)
+        }
+    } else {
+        (mutated, false)
+    };
+
     Some(MutatedResponse {
         xml: mutated,
         kind,
         class: kind.class(),
         effective_mode: None,
         opaque_case3,
+        was_resigned,
     })
 }
 
@@ -916,8 +1042,8 @@ impl RedirectAttackKind {
         Self::EquivBenignExtraParam,
     ];
 
-    /// Selection weights parallel to [`Self::ALL`], boosting body-level attacks so
-    /// [`crate::sim::Probe::SometimesRejectedRedirectBodyAttack`] fires reliably in 24-seed campaigns.
+    /// Selection weights parallel to [`Self::ALL`], boosting body-level attacks so all four
+    /// `SometimesRejectedRedirectBody*` probes fire reliably in 24-seed campaigns.
     pub const WEIGHTS: &'static [u32] = &[
         1, // HppDuplicateParam
         1, // PercentEncodedKey
@@ -930,12 +1056,22 @@ impl RedirectAttackKind {
         1, // BothRequestAndResponse
         2, // RawPlusInPayload
         2, // Percent20InPayload
-        2, // EmbeddedSignature
-        2, // DeflateZipBomb
-        2, // TrailingDeflateBytes
+        4, // EmbeddedSignature
+        4, // DeflateZipBomb
+        4, // TrailingDeflateBytes
         1, // EquivTrailingFragment
         1, // EquivBenignExtraParam
     ];
+
+    /// Whether this attack targets a signed HTTP-Redirect URL specifically (and would be a no-op
+    /// or non-invalidating on an unsigned redirect URL).
+    #[must_use]
+    pub const fn requires_signed_redirect(self) -> bool {
+        matches!(
+            self,
+            Self::HashBeforeSignature | Self::SigAlgDowngrade | Self::FlipRelayState
+        )
+    }
 
     /// Whether this attack targets the decoded/inflated `SAMLRequest` body rather than URL framing
     /// or the detached query signature.
@@ -1135,6 +1271,12 @@ pub enum AuthnRequestAttackKind {
     FlipSignatureByte,
     /// Sign a forged `AuthnRequest` with the CA cert (`cert.pem` / `private.der`).
     SignWithCaCert,
+    /// Replace `<saml2:Issuer>` with `<Issuer xmlns="">` (and re-sign when signed).
+    XmlnsEmptyIssuer,
+    /// Pad `Issuer` with non-XML-1.0 whitespace (`U+00A0`).
+    NbspPadIssuer,
+    /// Pad `Destination` with non-XML-1.0 whitespace (`U+00A0`).
+    NbspPadDestination,
 }
 
 impl AuthnRequestAttackKind {
@@ -1150,6 +1292,9 @@ impl AuthnRequestAttackKind {
         Self::DtdInjection,
         Self::FlipSignatureByte,
         Self::SignWithCaCert,
+        Self::XmlnsEmptyIssuer,
+        Self::NbspPadIssuer,
+        Self::NbspPadDestination,
     ];
 }
 
@@ -1227,6 +1372,46 @@ pub fn mutate_authn_request_xml(
             req.signature = Some(sig);
             let raw = req.to_xml_document().ok()?;
             sign_xml_with_rng(&raw, ca_creds.private_key(), policy, rng).ok()
+        }
+        AuthnRequestAttackKind::XmlnsEmptyIssuer => {
+            let open_pos = xml.find("<saml2:Issuer")?;
+            let open_end = open_pos + xml[open_pos..].find('>')? + 1;
+            let close_tag = "</saml2:Issuer>";
+            let close_pos = open_end + xml[open_end..].find(close_tag)?;
+            let issuer_text = &xml[open_end..close_pos];
+            let mut raw = format!(
+                "{}<Issuer xmlns=\"\">{issuer_text}</Issuer>{}",
+                &xml[..open_pos],
+                &xml[close_pos + close_tag.len()..]
+            );
+            if let Some(stripped) = strip_signature_occurrence(&raw, 0) {
+                raw = stripped;
+            }
+            if let Some(creds) = resign_with {
+                let id = extract_id_after(&raw, "<saml2p:AuthnRequest")?;
+                let (sig, _) = make_sig_template(id, creds, false, false);
+                let sig_xml = sig.to_xml().ok()?;
+                let close_req = raw.rfind("</saml2p:AuthnRequest>")?;
+                let mut with_sig = String::with_capacity(raw.len() + sig_xml.len());
+                with_sig.push_str(&raw[..close_req]);
+                with_sig.push_str(&sig_xml);
+                with_sig.push_str(&raw[close_req..]);
+                sign_xml_with_rng(&with_sig, creds.private_key(), policy, rng).ok()
+            } else {
+                Some(raw)
+            }
+        }
+        AuthnRequestAttackKind::NbspPadIssuer => {
+            let mut req: AuthnRequest = xml.parse().ok()?;
+            let val = req.issuer.as_mut()?.value.as_mut()?;
+            *val = format!("\u{00A0}{val}\u{00A0}");
+            resign(&mut req, rng)
+        }
+        AuthnRequestAttackKind::NbspPadDestination => {
+            let mut req: AuthnRequest = xml.parse().ok()?;
+            let dest = req.destination.as_mut()?;
+            *dest = format!("\u{00A0}{dest}\u{00A0}");
+            resign(&mut req, rng)
         }
     }
 }

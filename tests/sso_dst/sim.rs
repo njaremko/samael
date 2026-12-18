@@ -360,11 +360,13 @@ pub enum BuggifySite {
     AllowSha1Policy = 15,
     /// Encrypt assertions to a fallback decryption key instead of the primary key.
     PreferFallbackDecryptionKey = 16,
+    /// Convert parsed `UnverifiedAuthnRequest`s via `into_owned()` before verification.
+    UseIntoOwnedAuthnRequest = 17,
 }
 
 impl BuggifySite {
     /// All sites in canonical activation order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::ExtraXmlComments,
         Self::XmlWhitespaceInBase64,
         Self::BenignExtraQueryParams,
@@ -382,6 +384,7 @@ impl BuggifySite {
         Self::MultiValuedAttributes,
         Self::AllowSha1Policy,
         Self::PreferFallbackDecryptionKey,
+        Self::UseIntoOwnedAuthnRequest,
     ];
 
     /// Stable human-readable label for diagnostics.
@@ -405,6 +408,7 @@ impl BuggifySite {
             Self::MultiValuedAttributes => "MultiValuedAttributes",
             Self::AllowSha1Policy => "AllowSha1Policy",
             Self::PreferFallbackDecryptionKey => "PreferFallbackDecryptionKey",
+            Self::UseIntoOwnedAuthnRequest => "UseIntoOwnedAuthnRequest",
         }
     }
 }
@@ -745,8 +749,14 @@ define_probes! {
         SometimesRejectedNonXmldsigSigInCase1b,
         /// Rejected an HTTP-Redirect URL attack (HPP, encoding, casing, semicolon, downgrade, etc.).
         SometimesRejectedRedirectUrlAttack,
-        /// Rejected an HTTP-Redirect `SAMLRequest` body attack (whitespace/`+`, embedded signature, zip bomb, trailing DEFLATE data).
-        SometimesRejectedRedirectBodyAttack,
+        /// Rejected an HTTP-Redirect `SAMLRequest` containing raw `+` or `%20` whitespace.
+        SometimesRejectedRedirectBodyWhitespace,
+        /// Rejected an HTTP-Redirect `SAMLRequest` containing an embedded `<ds:Signature>`.
+        SometimesRejectedRedirectBodyEmbeddedSig,
+        /// Rejected an HTTP-Redirect `SAMLRequest` inflating past `DEFAULT_MAX_XML_BYTES`.
+        SometimesRejectedRedirectBodyZipBomb,
+        /// Rejected an HTTP-Redirect `SAMLRequest` with trailing bytes after the DEFLATE stream.
+        SometimesRejectedRedirectBodyTrailingDeflate,
         /// Rejected a raw HTTP-Redirect query containing `#` via `UnverifiedAuthnRequest::from_redirect_query`.
         SometimesRejectedRedirectQueryHash,
         /// Rejected a mutated `AuthnRequest`.

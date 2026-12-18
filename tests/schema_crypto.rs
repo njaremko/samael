@@ -1,35 +1,25 @@
 //! Integration tests covering schema parsing, signing, encryption, and SP/IdP flows.
 
+mod common;
+
 use std::io::Read as _;
 
-use aes::{Aes128, Aes192, Aes256};
-use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::inout::InOutBuf;
-use aes_gcm::aead::{AeadInOut, KeyInit, Nonce};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
 use base64::{Engine as _, engine::general_purpose};
-use cbc::cipher::block_padding::NoPadding;
-use cbc::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
 use flate2::bufread::DeflateDecoder;
 use getrandom::SysRng;
-use rsa::pkcs8::DecodePublicKey as _;
-use rsa::traits::RandomizedEncryptor as _;
-use sha1::Sha1;
-use sha2::{Sha256, Sha384, Sha512};
 
 use samael::crypto::{
-    AlgorithmUri, ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, MgfAlgorithm,
-    XMLENC_ELEMENT_TYPE, XMLENC_RSA_1_5, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
-    percent_decode_form_strict, sign_url_with,
+    ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, MgfAlgorithm, XMLENC_ELEMENT_TYPE,
+    XMLENC_RSA_OAEP_MGF1P, percent_decode_form_strict, sign_url_with,
 };
 use samael::prelude::*;
 use samael::schema::{
     CipherData, CipherValue, EncryptedData, EncryptedKey, EncryptedKeyInfo, EncryptionMethod,
     MAX_ENCRYPTED_KEYS, Mgf, Response, RetrievalMethod,
 };
-use samael::signature::{DigestMethod, Signature};
+use samael::signature::Signature;
 
-type Aes192Gcm = AesGcm<Aes192, U12>;
+use common::{KeyWrapSpec, encrypt_content, extract_hidden_input, rsa_pub_from_private};
 
 const IDP_RSA_KEY_DER: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -127,204 +117,8 @@ fn load_sp_rsa() -> PrivateKey {
     PrivateKey::from_pem(SP_RSA_KEY_PEM).unwrap()
 }
 
-fn rsa_pub_from_private(key: &PrivateKey) -> rsa::PublicKey {
-    let spki = key.public_key().to_spki_der().unwrap();
-    rsa::PublicKey::from_public_key_der(&spki).unwrap()
-}
-
-fn extract_hidden_input<'a>(html: &'a str, name: &str) -> Option<&'a str> {
-    let marker = format!(r#"name="{name}" value=""#);
-    let start = html.find(&marker)? + marker.len();
-    let end = html[start..].find('"')?;
-    Some(&html[start..start + end])
-}
-
-fn pad_iso10126(plaintext: &[u8]) -> Vec<u8> {
-    const BLOCK_SIZE: usize = 16;
-    let pad_len = BLOCK_SIZE - (plaintext.len() % BLOCK_SIZE);
-    let mut padded = Vec::with_capacity(plaintext.len() + pad_len);
-    padded.extend_from_slice(plaintext);
-    // Non-PKCS#7 pad bytes exercise XML-Enc §5.2 ISO 10126 unpadding.
-    for i in 0..(pad_len - 1) {
-        padded.push(0xa0u8.wrapping_add(i as u8));
-    }
-    padded.push(pad_len as u8);
-    padded
-}
-
-fn encrypt_gcm<C>(key: &[u8], iv: &[u8; 12], plaintext: &[u8]) -> Vec<u8>
-where
-    C: AeadInOut + KeyInit,
-    for<'a> Nonce<C>: TryFrom<&'a [u8]>,
-{
-    let cipher = C::new_from_slice(key).unwrap();
-    let nonce = Nonce::<C>::try_from(iv.as_slice()).ok().unwrap();
-    let mut ct = vec![0u8; plaintext.len()];
-    let buf = InOutBuf::new(plaintext, &mut ct[..]).unwrap();
-    let tag = cipher.encrypt_inout_detached(&nonce, b"", buf).unwrap();
-    let mut out = Vec::with_capacity(iv.len() + ct.len() + tag.len());
-    out.extend_from_slice(iv);
-    out.extend_from_slice(&ct);
-    out.extend_from_slice(&tag);
-    out
-}
-
-fn encrypt_cbc<C>(key: &[u8], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8>
-where
-    C: aes::cipher::BlockCipherEncrypt,
-    cbc::Encryptor<C>: cbc::cipher::KeyIvInit + cbc::cipher::BlockModeEncrypt,
-{
-    let padded = pad_iso10126(plaintext);
-    let encryptor = cbc::Encryptor::<C>::new_from_slices(key, iv).unwrap();
-    let mut ct = vec![0u8; padded.len()];
-    encryptor
-        .encrypt_padded_b2b::<NoPadding>(&padded, &mut ct)
-        .unwrap();
-    let mut out = Vec::with_capacity(iv.len() + ct.len());
-    out.extend_from_slice(iv);
-    out.extend_from_slice(&ct);
-    out
-}
-
-fn encrypt_content(alg: ContentEncryptionAlgorithm, cek: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    let gcm_iv = [0x22u8; 12];
-    let cbc_iv = [0x11u8; 16];
-    match alg {
-        ContentEncryptionAlgorithm::Aes128Gcm => encrypt_gcm::<Aes128Gcm>(cek, &gcm_iv, plaintext),
-        ContentEncryptionAlgorithm::Aes192Gcm => encrypt_gcm::<Aes192Gcm>(cek, &gcm_iv, plaintext),
-        ContentEncryptionAlgorithm::Aes256Gcm => encrypt_gcm::<Aes256Gcm>(cek, &gcm_iv, plaintext),
-        ContentEncryptionAlgorithm::Aes128Cbc => encrypt_cbc::<Aes128>(cek, &cbc_iv, plaintext),
-        ContentEncryptionAlgorithm::Aes192Cbc => encrypt_cbc::<Aes192>(cek, &cbc_iv, plaintext),
-        ContentEncryptionAlgorithm::Aes256Cbc => encrypt_cbc::<Aes256>(cek, &cbc_iv, plaintext),
-        other => panic!("unexpected content encryption algorithm: {other}"),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum KeyWrapSpec {
-    OaepMgf1pDefaultSha1,
-    OaepMgf1pSha1,
-    OaepMgf1pSha256,
-    OaepMgf1pSha512,
-    Oaep11DefaultSha1,
-    Oaep11Sha256Mgf256,
-    Oaep11Sha384Mgf384,
-    Oaep11Sha512Mgf512,
-    Oaep11Sha256Mgf1,
-    Oaep11Sha512Mgf256,
-    Pkcs1v15,
-}
-
 fn build_encrypted_key(rsa_pub: &rsa::PublicKey, spec: KeyWrapSpec, cek: &[u8]) -> EncryptedKey {
-    let (wrapped, method, digest, mgf) = match spec {
-        KeyWrapSpec::OaepMgf1pDefaultSha1 => (
-            rsa::oaep::EncryptingKey::<Sha1, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP_MGF1P,
-            None,
-            None,
-        ),
-        KeyWrapSpec::OaepMgf1pSha1 => (
-            rsa::oaep::EncryptingKey::<Sha1, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP_MGF1P,
-            Some(DigestAlgorithm::Sha1),
-            None,
-        ),
-        KeyWrapSpec::OaepMgf1pSha256 => (
-            rsa::oaep::EncryptingKey::<Sha256, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP_MGF1P,
-            Some(DigestAlgorithm::Sha256),
-            None,
-        ),
-        KeyWrapSpec::OaepMgf1pSha512 => (
-            rsa::oaep::EncryptingKey::<Sha512, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP_MGF1P,
-            Some(DigestAlgorithm::Sha512),
-            None,
-        ),
-        KeyWrapSpec::Oaep11DefaultSha1 => (
-            rsa::oaep::EncryptingKey::<Sha1, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP,
-            None,
-            None,
-        ),
-        KeyWrapSpec::Oaep11Sha256Mgf256 => (
-            rsa::oaep::EncryptingKey::<Sha256, Sha256>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP,
-            Some(DigestAlgorithm::Sha256),
-            Some(MgfAlgorithm::Mgf1Sha256),
-        ),
-        KeyWrapSpec::Oaep11Sha384Mgf384 => (
-            rsa::oaep::EncryptingKey::<Sha384, Sha384>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP,
-            Some(DigestAlgorithm::Sha384),
-            Some(MgfAlgorithm::Mgf1Sha384),
-        ),
-        KeyWrapSpec::Oaep11Sha512Mgf512 => (
-            rsa::oaep::EncryptingKey::<Sha512, Sha512>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP,
-            Some(DigestAlgorithm::Sha512),
-            Some(MgfAlgorithm::Mgf1Sha512),
-        ),
-        KeyWrapSpec::Oaep11Sha256Mgf1 => (
-            rsa::oaep::EncryptingKey::<Sha256, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP,
-            Some(DigestAlgorithm::Sha256),
-            Some(MgfAlgorithm::Mgf1Sha1),
-        ),
-        KeyWrapSpec::Oaep11Sha512Mgf256 => (
-            rsa::oaep::EncryptingKey::<Sha512, Sha256>::new(rsa_pub.clone())
-                .encrypt_with_rng(&mut SysRng, cek)
-                .unwrap(),
-            XMLENC_RSA_OAEP,
-            Some(DigestAlgorithm::Sha512),
-            Some(MgfAlgorithm::Mgf1Sha256),
-        ),
-        KeyWrapSpec::Pkcs1v15 => (
-            rsa_pub.pkcs1v15_encrypt_with_rng(&mut SysRng, cek).unwrap(),
-            XMLENC_RSA_1_5,
-            None,
-            None,
-        ),
-    };
-
-    EncryptedKey {
-        id: None,
-        recipient: None,
-        encryption_method: Some(EncryptionMethod {
-            algorithm: Some(method.to_owned()),
-            digest_method: digest.map(|alg| DigestMethod {
-                algorithm: AlgorithmUri::Known(alg),
-            }),
-            oaep_params: None,
-            mgf: mgf.map(|alg| Mgf {
-                algorithm: alg.uri().to_owned(),
-            }),
-        }),
-        key_info: None,
-        cipher_data: Some(CipherData {
-            cipher_value: Some(CipherValue {
-                value: general_purpose::STANDARD.encode(&wrapped),
-            }),
-        }),
-    }
+    common::build_encrypted_key_with_rng(rsa_pub, spec, cek, &mut SysRng)
 }
 
 fn build_encrypted_assertion(
@@ -337,30 +131,7 @@ fn build_encrypted_assertion(
     let rsa_pub = rsa_pub_from_private(key);
     let encrypted_key = build_encrypted_key(&rsa_pub, key_spec, &cek);
     let combined = encrypt_content(content_alg, &cek, plaintext);
-
-    EncryptedAssertion {
-        data: Some(EncryptedData {
-            id: None,
-            ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-            encryption_method: Some(EncryptionMethod {
-                algorithm: Some(content_alg.uri().to_owned()),
-                digest_method: None,
-                oaep_params: None,
-                mgf: None,
-            }),
-            key_info: Some(EncryptedKeyInfo {
-                id: None,
-                encrypted_key: vec![encrypted_key],
-                retrieval_methods: Vec::new(),
-            }),
-            cipher_data: Some(CipherData {
-                cipher_value: Some(CipherValue {
-                    value: general_purpose::STANDARD.encode(&combined),
-                }),
-            }),
-        }),
-        encrypted_key: Vec::new(),
-    }
+    common::wrap_encrypted_assertion(content_alg, vec![encrypted_key], Vec::new(), &combined)
 }
 
 #[test]

@@ -7,6 +7,7 @@ use samael::crypto::Certificate;
 use samael::metadata::HTTP_POST_BINDING;
 use samael::ns::SUBJECT_CONFIRMATION_METHOD_BEARER;
 use samael::service_provider::{Error as SpError, VerifiedAssertion};
+use samael::traits::trim_xml_ws;
 use samael::{SignedDuration, Timestamp};
 
 use crate::attacker::ResponseAttackKind;
@@ -312,7 +313,8 @@ impl Oracle {
             ));
         }
 
-        if va.assertion().issuer.value.as_deref().map(str::trim) != Some(ctx.expected_idp_entity_id)
+        if va.assertion().issuer.value.as_deref().map(trim_xml_ws)
+            != Some(ctx.expected_idp_entity_id)
         {
             probes.record(Probe::NeverAcceptedWrongIdp);
             return Err(format!(
@@ -408,6 +410,26 @@ impl Oracle {
             ));
         }
 
+        if va.signing_cert().not_before() > va.signing_cert().not_after() {
+            probes.record(Probe::NeverAcceptedExpiredCertWhenEnforced);
+            return Err(format!(
+                "SP {} accepted cert with inverted validity window [{}..={}]",
+                ctx.sp_idx,
+                va.signing_cert().not_before(),
+                va.signing_cert().not_after(),
+            ));
+        }
+        if let Some(ic) = &issued.inner_cert
+            && ic.not_before() > ic.not_after()
+        {
+            probes.record(Probe::NeverAcceptedExpiredCertWhenEnforced);
+            return Err(format!(
+                "SP {} accepted inner cert with inverted validity window [{}..={}]",
+                ctx.sp_idx,
+                ic.not_before(),
+                ic.not_after(),
+            ));
+        }
         if ctx.enforce_certificate_validity {
             let c = va.signing_cert();
             if c.not_before() > ctx.sp_now || ctx.sp_now > c.not_after() {
@@ -499,6 +521,9 @@ impl Oracle {
             .and_then(|c| c.not_on_or_after);
         let min_not_on_or_after = conditions_not_on_or_after
             .map_or(va.not_on_or_after(), |c| va.not_on_or_after().min(c));
+        let lower_bound = min_not_on_or_after
+            .checked_add(ctx.max_clock_skew)
+            .unwrap_or(Timestamp::MAX);
         let max_bearer_noa = va
             .assertion()
             .subject
@@ -506,14 +531,12 @@ impl Oracle {
             .into_iter()
             .flat_map(|s| &s.subject_confirmations)
             .filter(|sc| {
-                sc.method.as_deref().map(samael::traits::trim_xml_ws)
-                    == Some(SUBJECT_CONFIRMATION_METHOD_BEARER)
+                sc.method.as_deref().map(trim_xml_ws) == Some(SUBJECT_CONFIRMATION_METHOD_BEARER)
             })
             .filter_map(|sc| sc.subject_confirmation_data.as_ref())
             .filter(|d| {
                 d.not_before.is_none()
-                    && d.recipient.as_deref().map(samael::traits::trim_xml_ws)
-                        == Some(ctx.expected_acs_url)
+                    && d.recipient.as_deref().map(trim_xml_ws) == Some(ctx.expected_acs_url)
             })
             .filter_map(|d| d.not_on_or_after)
             .max()
@@ -523,13 +546,13 @@ impl Oracle {
         let upper_bound = clamped_max
             .checked_add(ctx.max_clock_skew)
             .unwrap_or(Timestamp::MAX);
-        if va.replay_until() < min_not_on_or_after
+        if va.replay_until() < lower_bound
             || va.replay_until() <= ctx.sp_now
-            || va.replay_until() > upper_bound
+            || va.replay_until() != upper_bound
         {
             probes.record(Probe::NeverWrongVerifiedFlags);
             return Err(format!(
-                "SP {} accepted assertion {expected_id} with inconsistent replay_until={} (not_on_or_after={}, sp_now={}, upper_bound={upper_bound})",
+                "SP {} accepted assertion {expected_id} with inconsistent replay_until={} (not_on_or_after={}, sp_now={}, lower_bound={lower_bound}, upper_bound={upper_bound})",
                 ctx.sp_idx,
                 va.replay_until(),
                 va.not_on_or_after(),
@@ -689,6 +712,15 @@ impl Oracle {
                 return Err(format!(
                     "IdP {} verified AuthnRequest {} with unexpected SP cert",
                     ctx.idp_idx, ctx.request_id
+                ));
+            }
+            if cert.not_before() > cert.not_after() {
+                probes.record(Probe::NeverIdpAcceptedInvalidCertWhenEnforced);
+                return Err(format!(
+                    "IdP {} accepted SP cert with inverted validity [{}..={}]",
+                    ctx.idp_idx,
+                    cert.not_before(),
+                    cert.not_after(),
                 ));
             }
             if ctx.enforce_certificate_validity

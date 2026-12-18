@@ -22,7 +22,7 @@ use samael::service_provider::{
     ServiceProvider, SpConfig,
 };
 use samael::timing::{IssueInstantStatus, TimingPolicy, truncate_millis};
-use samael::traits::ParseError;
+use samael::traits::{ParseError, trim_xml_ws};
 use samael::{SignedDuration, Timestamp};
 
 use crate::attacker::{
@@ -290,7 +290,8 @@ enum RequestOriginTag {
     EquivTrailingFragment,
     EquivBenignExtraParam,
     InvalidatingRedirect,
-    InvalidatingRedirectBody,
+    InvalidatingRedirectBody(RedirectAttackKind),
+    InvalidatingHashBeforeSignature,
     InvalidatingQueryHash,
     InvalidatingAuthn,
     InvalidatingWrongRoot,
@@ -342,6 +343,7 @@ struct DeliveredResponse {
     signed_with_ca_cert: bool,
     signed_with_expired_cert: bool,
     expect_non_xmldsig_case1b: bool,
+    was_resigned: bool,
 }
 
 impl DeliveredResponse {
@@ -374,6 +376,7 @@ impl DeliveredResponse {
             signed_with_ca_cert: false,
             signed_with_expired_cert: false,
             expect_non_xmldsig_case1b: false,
+            was_resigned: false,
         }
     }
 
@@ -400,6 +403,7 @@ impl DeliveredResponse {
             signed_with_ca_cert: false,
             signed_with_expired_cert: false,
             expect_non_xmldsig_case1b: false,
+            was_resigned: false,
         }
     }
 }
@@ -467,7 +471,7 @@ struct CapturedResponse {
 struct CapturedRequest {
     sp_idx: usize,
     idp_idx: usize,
-    signed_redirect_url: Option<String>,
+    redirect_url: Option<String>,
     post_xml: Option<String>,
     signed: bool,
     expected_raw_relay_state: Option<String>,
@@ -1156,7 +1160,7 @@ impl SimWorld {
                 p,
                 origin_tag,
                 false,
-                signed.then_some(raw_url),
+                Some(raw_url),
                 None,
             );
             return Ok(());
@@ -1307,7 +1311,7 @@ impl SimWorld {
             self.captured_requests.push(CapturedRequest {
                 sp_idx,
                 idp_idx,
-                signed_redirect_url: captured_redirect,
+                redirect_url: captured_redirect,
                 post_xml: captured_post_xml,
                 signed,
                 expected_raw_relay_state: expected_raw_relay_state.clone(),
@@ -1963,6 +1967,8 @@ impl SimWorld {
             ResponseAttackKind::NonSuccessStatusCode,
             ResponseAttackKind::RemoveAuthnInstant,
             ResponseAttackKind::AddNotBeforeOnBearer,
+            ResponseAttackKind::NbspPadIssuer,
+            ResponseAttackKind::NbspPadDestination,
             ResponseAttackKind::XmlEncFlipCiphertextByte,
             ResponseAttackKind::XmlEncFlipIvByte,
             ResponseAttackKind::XmlEncFlipTagByte,
@@ -2049,6 +2055,7 @@ impl SimWorld {
         delivery.signed_with_ca_cert = mutated.kind == ResponseAttackKind::SignWithCaCert;
         delivery.expect_non_xmldsig_case1b =
             mutated.kind == ResponseAttackKind::Case1bNonXmldsigSignature;
+        delivery.was_resigned = mutated.was_resigned;
         self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
     }
 
@@ -2073,13 +2080,13 @@ impl SimWorld {
         if resp.encrypted_assertion.is_none() || resp.assertion.is_some() {
             return false;
         }
-        if resp.version.trim() != "2.0" || resp.id.trim().is_empty() {
+        if trim_xml_ws(&resp.version) != "2.0" || trim_xml_ws(&resp.id).is_empty() {
             return false;
         }
         if resp
             .destination
             .as_deref()
-            .is_some_and(|d| d.trim() != sp.acs_url)
+            .is_some_and(|d| trim_xml_ws(d) != sp.acs_url)
         {
             return false;
         }
@@ -2098,8 +2105,8 @@ impl SimWorld {
             && (iss
                 .format
                 .as_deref()
-                .is_some_and(|f| f.trim() != NAMEID_FORMAT_ENTITY)
-                || iss.value.as_deref().map(str::trim)
+                .is_some_and(|f| trim_xml_ws(f) != NAMEID_FORMAT_ENTITY)
+                || iss.value.as_deref().map(trim_xml_ws)
                     != Some(self.idps[idp_idx].entity_id.as_str()))
         {
             return false;
@@ -2107,7 +2114,7 @@ impl SimWorld {
         resp.status
             .as_ref()
             .and_then(|s| s.status_code.value.as_deref())
-            .map(str::trim)
+            .map(trim_xml_ws)
             == Some(SAML_STATUS_SUCCESS)
     }
 
@@ -2119,12 +2126,23 @@ impl SimWorld {
         let sp_idx = cap.sp_idx;
         let idp_idx = cap.idp_idx;
 
-        if let Some(ref url) = cap.signed_redirect_url {
-            let kind_idx = self
+        if let Some(url) = cap.redirect_url.clone() {
+            let cap_signed = cap.signed;
+            let expected_raw_relay_state = cap.expected_raw_relay_state.clone();
+            let mut kind = RedirectAttackKind::ALL[self
                 .attacker_rng
-                .choose_weighted(RedirectAttackKind::WEIGHTS);
-            let kind = RedirectAttackKind::ALL[kind_idx];
-            if let Some((mutated, is_raw_query)) = mutate_redirect_url(url, kind) {
+                .choose_weighted(RedirectAttackKind::WEIGHTS)];
+            if !cap_signed && kind.requires_signed_redirect() {
+                let unsigned_only: Vec<(RedirectAttackKind, u32)> = RedirectAttackKind::ALL
+                    .iter()
+                    .copied()
+                    .zip(RedirectAttackKind::WEIGHTS.iter().copied())
+                    .filter(|(k, _)| !k.requires_signed_redirect())
+                    .collect();
+                let weights: Vec<u32> = unsigned_only.iter().map(|(_, w)| *w).collect();
+                kind = unsigned_only[self.attacker_rng.choose_weighted(&weights)].0;
+            }
+            if let Some((mutated, is_raw_query)) = mutate_redirect_url(&url, kind) {
                 let origin = match kind {
                     RedirectAttackKind::EquivTrailingFragment => {
                         RequestOriginTag::EquivTrailingFragment
@@ -2133,7 +2151,10 @@ impl SimWorld {
                         RequestOriginTag::EquivBenignExtraParam
                     }
                     RedirectAttackKind::QueryHash => RequestOriginTag::InvalidatingQueryHash,
-                    k if k.is_body_attack() => RequestOriginTag::InvalidatingRedirectBody,
+                    RedirectAttackKind::HashBeforeSignature => {
+                        RequestOriginTag::InvalidatingHashBeforeSignature
+                    }
+                    k if k.is_body_attack() => RequestOriginTag::InvalidatingRedirectBody(k),
                     _ => RequestOriginTag::InvalidatingRedirect,
                 };
                 let mut delivery = DeliveredRequest::new(
@@ -2141,11 +2162,11 @@ impl SimWorld {
                     RequestPayload::Redirect {
                         url_or_query: mutated,
                         is_raw_query,
-                        signed: true,
+                        signed: cap_signed,
                     },
                     origin,
                 );
-                delivery.expected_raw_relay_state = cap.expected_raw_relay_state.clone();
+                delivery.expected_raw_relay_state = expected_raw_relay_state;
                 self.schedule(0, EventKind::DeliverRequest(Box::new(delivery)));
                 return;
             }
@@ -2300,6 +2321,59 @@ impl SimWorld {
                     delivery.expect_non_xmldsig_case1b =
                         self.sps[target_sp].require_assertions_signed;
                     self.schedule(0, EventKind::DeliverResponse(Box::new(delivery)));
+                }
+                // Also exercise Case 1b unsigned inner assertion with unbound element/attribute prefixes.
+                if self.attacker_rng.chance_bps(5_000) {
+                    let sp_pub = self
+                        .keys
+                        .get(self.sps[target_sp].decryption_key_ids[0])
+                        .rsa_pub
+                        .as_ref()
+                        .expect("rsa pub");
+                    let inject = if self.attacker_rng.chance_bps(5_000) {
+                        "<unbound:X/>"
+                    } else {
+                        r#"<saml2:Advice unbound:attr="1"/>"#
+                    };
+                    let mut opts = ResponseBuildOpts::new(ResponseMode::Case1b, &creds);
+                    opts.enc = Some(EncOpts {
+                        target_pub: sp_pub,
+                        decoy_pubs: Vec::new(),
+                        sibling_mode: false,
+                        key_wrap: KeyWrapSpec::OaepMgf1pDefaultSha1,
+                        content_alg: ContentEncryptionAlgorithm::Aes128Gcm,
+                        used_fallback_key: false,
+                    });
+                    opts.inject_inner_xml_after_issuer = Some(inject);
+                    let p2 = AuthnResponseParams::new(
+                        &idp_entity,
+                        &self.sps[target_sp].entity_id,
+                        &self.sps[target_sp].acs_url,
+                        "alice@example.com",
+                    )
+                    .validity(SignedDuration::from_secs(120));
+                    if let Ok(built) = build_response_at_with_rng(
+                        &self.idps[idp_idx].idp,
+                        &p2,
+                        &opts,
+                        target_now,
+                        &policy,
+                        &mut self.encrypt_rng,
+                        &mut self.attacker_rng,
+                    ) {
+                        self.schedule(
+                            0,
+                            EventKind::DeliverResponse(Box::new(DeliveredResponse::new(
+                                target_sp,
+                                idp_idx,
+                                built.xml,
+                                DeliveryOrigin::Invalidating {
+                                    attack: ResponseAttackKind::Case1bUnboundPrefix,
+                                },
+                                ResponseMode::Case1b,
+                            ))),
+                        );
+                    }
                 }
             }
             1 => {
@@ -2619,21 +2693,45 @@ impl SimWorld {
                         &policy,
                         &mut self.attacker_rng,
                     )
-                    && let Some((mutated_query, true)) =
-                        mutate_redirect_url(&url, RedirectAttackKind::QueryHash)
                 {
-                    self.schedule(
-                        0,
-                        EventKind::DeliverRequest(Box::new(DeliveredRequest::new(
-                            idp_idx,
-                            RequestPayload::Redirect {
-                                url_or_query: mutated_query,
-                                is_raw_query: true,
-                                signed: true,
-                            },
-                            RequestOriginTag::InvalidatingQueryHash,
-                        ))),
-                    );
+                    if let Some((mutated_query, true)) =
+                        mutate_redirect_url(&url, RedirectAttackKind::QueryHash)
+                    {
+                        self.schedule(
+                            0,
+                            EventKind::DeliverRequest(Box::new(DeliveredRequest::new(
+                                idp_idx,
+                                RequestPayload::Redirect {
+                                    url_or_query: mutated_query,
+                                    is_raw_query: true,
+                                    signed: true,
+                                },
+                                RequestOriginTag::InvalidatingQueryHash,
+                            ))),
+                        );
+                    }
+                    let body_kind = *self.attacker_rng.choose(&[
+                        RedirectAttackKind::RawPlusInPayload,
+                        RedirectAttackKind::Percent20InPayload,
+                        RedirectAttackKind::EmbeddedSignature,
+                        RedirectAttackKind::DeflateZipBomb,
+                        RedirectAttackKind::TrailingDeflateBytes,
+                    ]);
+                    if let Some((mutated_url, is_raw_query)) = mutate_redirect_url(&url, body_kind)
+                    {
+                        self.schedule(
+                            0,
+                            EventKind::DeliverRequest(Box::new(DeliveredRequest::new(
+                                idp_idx,
+                                RequestPayload::Redirect {
+                                    url_or_query: mutated_url,
+                                    is_raw_query,
+                                    signed: true,
+                                },
+                                RequestOriginTag::InvalidatingRedirectBody(body_kind),
+                            ))),
+                        );
+                    }
                 }
             }
             _ => {
@@ -2826,20 +2924,116 @@ impl SimWorld {
             ),
         };
 
+        let convert_owned = self.buggify.fire(BuggifySite::UseIntoOwnedAuthnRequest)
+            || (!self.healed_phase && self.workload_rng.chance_bps(2_500));
+        let mut resolved_sp_idx: Option<usize> = None;
+        let mut sp_meta_expired = false;
+
         let outcome = match parsed {
             Err(err) => VerifiedReqOutcome::Rejected(classify_idp_req_err(&err)),
             Ok(unverified) => {
+                let unverified: UnverifiedAuthnRequest<'_> = if convert_owned {
+                    let (owned, orig_is_redirect, orig_has_sig, orig_issuer, orig_relay) =
+                        match &req.payload {
+                            RequestPayload::Post {
+                                saml_request_b64, ..
+                            } => {
+                                let cloned = saml_request_b64.clone();
+                                let borrowed =
+                                    UnverifiedAuthnRequest::from_post(&cloned).map_err(|e| {
+                                        format!(
+                                            "IdP {idp_idx} POST re-parse for into_owned failed: {e:?}"
+                                        )
+                                    })?;
+                                let snap = (
+                                    borrowed.is_redirect(),
+                                    borrowed.has_signature(),
+                                    borrowed.unverified_issuer().map(str::to_owned),
+                                    borrowed.unverified_raw_relay_state().map(str::to_owned),
+                                );
+                                (borrowed.into_owned(), snap.0, snap.1, snap.2, snap.3)
+                            }
+                            RequestPayload::Redirect {
+                                url_or_query,
+                                is_raw_query,
+                                ..
+                            } => {
+                                let cloned = url_or_query.clone();
+                                let borrowed = if *is_raw_query {
+                                    UnverifiedAuthnRequest::from_redirect_query(&cloned)
+                                } else {
+                                    UnverifiedAuthnRequest::from_redirect_url(&cloned)
+                                }
+                                .map_err(|e| {
+                                    format!(
+                                        "IdP {idp_idx} redirect re-parse for into_owned failed: {e:?}"
+                                    )
+                                })?;
+                                let snap = (
+                                    borrowed.is_redirect(),
+                                    borrowed.has_signature(),
+                                    borrowed.unverified_issuer().map(str::to_owned),
+                                    borrowed.unverified_raw_relay_state().map(str::to_owned),
+                                );
+                                (borrowed.into_owned(), snap.0, snap.1, snap.2, snap.3)
+                            }
+                        };
+                    if owned.is_redirect() != orig_is_redirect
+                        || owned.has_signature() != orig_has_sig
+                        || owned.unverified_issuer() != orig_issuer.as_deref()
+                        || owned.unverified_raw_relay_state() != orig_relay.as_deref()
+                    {
+                        return Err(format!(
+                            "IdP {idp_idx} UnverifiedAuthnRequest::into_owned() field mismatch"
+                        ));
+                    }
+                    owned
+                } else {
+                    unverified
+                };
+                if let RequestPayload::Redirect {
+                    url_or_query,
+                    is_raw_query,
+                    ..
+                } = &req.payload
+                {
+                    let reparsed = if *is_raw_query {
+                        UnverifiedAuthnRequest::from_redirect_query(url_or_query)
+                    } else {
+                        UnverifiedAuthnRequest::from_redirect_url(url_or_query)
+                    }
+                    .map_err(|e| {
+                        format!(
+                            "IdP {idp_idx} redirect re-parse for verify_self_signed failed: {e:?}"
+                        )
+                    })?;
+                    if !matches!(
+                        reparsed.verify_self_signed(&policy),
+                        Err(IdpError::NoSignature)
+                    ) {
+                        return Err(format!(
+                            "IdP {idp_idx} verify_self_signed() on redirect did not return Err(NoSignature)"
+                        ));
+                    }
+                }
                 if unverified.is_redirect() != is_redirect {
                     return Err(format!(
                         "IdP {idp_idx} UnverifiedAuthnRequest::is_redirect()={} != expected {is_redirect}",
                         unverified.is_redirect()
                     ));
                 }
-                if is_redirect && !is_invalidating && unverified.has_signature() != signed {
+                if !is_invalidating && unverified.has_signature() != signed {
                     return Err(format!(
                         "IdP {idp_idx} UnverifiedAuthnRequest::has_signature()={} != expected {signed} (origin={:?})",
                         unverified.has_signature(),
                         req.origin
+                    ));
+                }
+                if req.origin == RequestOriginTag::InvalidatingHashBeforeSignature
+                    && !unverified.has_signature()
+                {
+                    return Err(format!(
+                        "IdP {idp_idx} HashBeforeSignature request reported has_signature() == false"
                     ));
                 }
                 if !is_invalidating
@@ -2857,10 +3051,13 @@ impl SimWorld {
                 let matched_sp = issuer_opt
                     .as_deref()
                     .and_then(|iss| self.sps.iter().position(|s| s.entity_id == iss));
+                resolved_sp_idx = matched_sp;
                 match matched_sp {
                     None => VerifiedReqOutcome::Rejected(ReqRejectKind::UnknownSp),
                     Some(sp_idx) => {
-                        let view = self.idps[idp_idx].sp_views[&sp_idx].clone();
+                        let view = &self.idps[idp_idx].sp_views[&sp_idx];
+                        sp_meta_expired = view.effective_valid_until.is_some_and(|v| v <= idp_now)
+                            || view.desc_valid_until.is_some_and(|v| v <= idp_now);
                         if signed {
                             let self_signed = !is_redirect && req.use_self_signed_path;
                             let ver_res = if self_signed {
@@ -3107,19 +3304,50 @@ impl SimWorld {
                                 .record(Probe::SometimesRejectedRedirectUrlAttack);
                         }
                     }
-                    RequestOriginTag::InvalidatingRedirectBody => {
-                        if matches!(
-                            kind,
-                            ReqRejectKind::ParseInputTooLarge
-                                | ReqRejectKind::ParseWhitespace
-                                | ReqRejectKind::ParseEmbeddedSignature
-                                | ReqRejectKind::ParseTrailingDeflate
-                        ) {
+                    RequestOriginTag::InvalidatingHashBeforeSignature => {
+                        if !sp_meta_expired && kind != ReqRejectKind::Redirect {
+                            return Err(format!(
+                                "IdP {idp_idx} HashBeforeSignature rejected with {kind:?}, expected Redirect"
+                            ));
+                        }
+                        if kind == ReqRejectKind::Redirect {
                             self.probes
                                 .record(Probe::SometimesRejectedRedirectUrlAttack);
-                            self.probes
-                                .record(Probe::SometimesRejectedRedirectBodyAttack);
                         }
+                    }
+                    RequestOriginTag::InvalidatingRedirectBody(attack) => {
+                        let (expected_kind, probe) = match attack {
+                            RedirectAttackKind::RawPlusInPayload
+                            | RedirectAttackKind::Percent20InPayload => (
+                                ReqRejectKind::ParseWhitespace,
+                                Probe::SometimesRejectedRedirectBodyWhitespace,
+                            ),
+                            RedirectAttackKind::EmbeddedSignature => (
+                                ReqRejectKind::ParseEmbeddedSignature,
+                                Probe::SometimesRejectedRedirectBodyEmbeddedSig,
+                            ),
+                            RedirectAttackKind::DeflateZipBomb => (
+                                ReqRejectKind::ParseInputTooLarge,
+                                Probe::SometimesRejectedRedirectBodyZipBomb,
+                            ),
+                            RedirectAttackKind::TrailingDeflateBytes => (
+                                ReqRejectKind::ParseTrailingDeflate,
+                                Probe::SometimesRejectedRedirectBodyTrailingDeflate,
+                            ),
+                            other => {
+                                return Err(format!(
+                                    "unexpected non-body RedirectAttackKind in InvalidatingRedirectBody: {other:?}"
+                                ));
+                            }
+                        };
+                        if kind != expected_kind {
+                            return Err(format!(
+                                "IdP {idp_idx} redirect body attack {attack:?} rejected with {kind:?}, expected {expected_kind:?}"
+                            ));
+                        }
+                        self.probes
+                            .record(Probe::SometimesRejectedRedirectUrlAttack);
+                        self.probes.record(probe);
                     }
                     RequestOriginTag::InvalidatingQueryHash => {
                         if matches!(kind, ReqRejectKind::Redirect) {
@@ -3152,7 +3380,14 @@ impl SimWorld {
                         }
                     }
                     RequestOriginTag::InvalidatingCaCert => {
+                        let rsa1024_ca_cert = &self.keys.get(self.keys.rsa1024_ca).cert;
+                        let idp_dropped_ca = resolved_sp_idx.is_some_and(|sp_idx| {
+                            self.idps[idp_idx].sp_views.get(&sp_idx).is_some_and(|v| {
+                                v.ca_certs_dropped.iter().any(|c| c == rsa1024_ca_cert)
+                            })
+                        });
                         if self.idps[idp_idx].allow_rsa1024
+                            && idp_dropped_ca
                             && matches!(kind, ReqRejectKind::Crypto | ReqRejectKind::NoCert)
                         {
                             self.probes
@@ -3445,8 +3680,14 @@ impl SimWorld {
             self.probes
                 .record(Probe::SometimesRejectedUnsignedWhenRequired);
         }
+        let rsa1024_ca_cert = &self.keys.get(self.keys.rsa1024_ca).cert;
+        let sp_dropped_ca = self.sps[resp.sp_idx]
+            .idp_views
+            .get(&resp.idp_idx)
+            .is_some_and(|v| v.ca_certs_dropped.iter().any(|c| c == rsa1024_ca_cert));
         if resp.signed_with_ca_cert
             && self.sps[resp.sp_idx].allow_rsa1024
+            && sp_dropped_ca
             && !matches!(
                 err,
                 SpError::SignatureValidation(CryptoError::KeyTooSmall { .. })
@@ -3582,20 +3823,10 @@ impl SimWorld {
                             .record(Probe::SometimesRejectedTamperedSignature);
                     }
                 }
-                ResponseAttackKind::SwapInResponseTo
-                | ResponseAttackKind::SwapRecipient
-                | ResponseAttackKind::SwapDestination
-                | ResponseAttackKind::SwapAudience
-                | ResponseAttackKind::SwapIssuer
-                | ResponseAttackKind::SwapIssuerFormat
-                | ResponseAttackKind::NonSuccessStatusCode
-                | ResponseAttackKind::RemoveAuthnInstant
-                | ResponseAttackKind::AddNotBeforeOnBearer => {
-                    if matches!(
+                kind if kind.is_semantic_field_swap() => {
+                    let semantic_err = matches!(
                         err,
-                        SpError::SignatureValidation(_)
-                            | SpError::DecryptionFailed
-                            | SpError::ResponseInResponseToInvalid { .. }
+                        SpError::ResponseInResponseToInvalid { .. }
                             | SpError::AssertionInResponseToInvalid { .. }
                             | SpError::AssertionRecipientMismatch { .. }
                             | SpError::DestinationValidationError { .. }
@@ -3608,7 +3839,13 @@ impl SimWorld {
                             | SpError::AssertionInvalidValidityWindow
                             | SpError::ParseSamlResponse(_)
                             | SpError::ParseSamlAssertion(_)
-                    ) {
+                    );
+                    let fallback_err = !resp.was_resigned
+                        && matches!(
+                            err,
+                            SpError::SignatureValidation(_) | SpError::DecryptionFailed
+                        );
+                    if semantic_err || fallback_err {
                         self.probes.record(Probe::SometimesRejectedFieldSwap);
                     }
                 }
@@ -3974,34 +4211,34 @@ fn is_xmlenc_tamper(attack: ResponseAttackKind) -> bool {
     )
 }
 
-fn validate_unsigned_authn_request(
+pub(crate) fn validate_unsigned_authn_request(
     req: &AuthnRequest,
     sp_meta: &SpMetadata,
     expected_dest: &str,
     timing: TimingPolicy,
     now: Timestamp,
 ) -> Result<(String, String), &'static str> {
-    if req.version.trim() != "2.0" {
+    if trim_xml_ws(&req.version) != "2.0" {
         return Err("req_version");
     }
-    if req.id.trim().is_empty() {
+    if trim_xml_ws(&req.id).is_empty() {
         return Err("req_empty_id");
     }
     if timing.check_issue_instant(req.issue_instant, now) != IssueInstantStatus::Valid {
         return Err("req_issue_instant");
     }
-    if req.destination.as_deref().map(str::trim) != Some(expected_dest) {
+    if req.destination.as_deref().map(trim_xml_ws) != Some(expected_dest) {
         return Err("req_dest");
     }
     let Some(issuer) = req.issuer.as_ref() else {
         return Err("req_issuer_missing");
     };
     if let Some(fmt) = issuer.format.as_deref()
-        && fmt.trim() != NAMEID_FORMAT_ENTITY
+        && trim_xml_ws(fmt) != NAMEID_FORMAT_ENTITY
     {
         return Err("req_issuer_fmt");
     }
-    if issuer.value.as_deref().map(str::trim) != Some(sp_meta.entity_id()) {
+    if issuer.value.as_deref().map(trim_xml_ws) != Some(sp_meta.entity_id()) {
         return Err("req_issuer_mismatch");
     }
     let acs = sp_meta

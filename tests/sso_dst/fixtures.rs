@@ -3,24 +3,10 @@
 
 use std::sync::OnceLock;
 
-use aes::cipher::BlockCipherEncrypt;
-use aes::{Aes128, Aes192, Aes256};
-use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::inout::InOutBuf;
-use aes_gcm::aead::{AeadInOut, KeyInit, Nonce};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
-use base64::{Engine as _, engine::general_purpose};
-use cbc::cipher::block_padding::NoPadding;
-use cbc::cipher::{BlockModeEncrypt as _, KeyIvInit as _};
-use rsa::pkcs8::DecodePublicKey as _;
-use rsa::traits::RandomizedEncryptor as _;
 use samael::Timestamp;
-#[cfg(feature = "rsa-1-5")]
-use samael::crypto::XMLENC_RSA_1_5;
 use samael::crypto::{
-    AlgorithmUri, Certificate, CertificateParams, ContentEncryptionAlgorithm, DigestAlgorithm,
-    EntropySource, KeySpec, MgfAlgorithm, PrivateKey, SignatureAlgorithm, SignaturePolicy,
-    SigningCredentials, XMLENC_ELEMENT_TYPE, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
+    Certificate, CertificateParams, ContentEncryptionAlgorithm, DigestAlgorithm, EntropySource,
+    KeySpec, PrivateKey, SignatureAlgorithm, SignaturePolicy, SigningCredentials,
     sign_xml_with_rng,
 };
 use samael::idp::{AuthnResponseParams, Error as IdpError, IdentityProvider};
@@ -30,18 +16,14 @@ use samael::metadata::{
     IdpSsoDescriptor, KeyDescriptor,
 };
 use samael::ns::SAML_PROTOCOL_NS;
-use samael::schema::{
-    CipherData, CipherValue, EncryptedAssertion, EncryptedData, EncryptedKey, EncryptedKeyInfo,
-    EncryptionMethod, Mgf,
-};
-use samael::signature::{DigestMethod, Signature};
+use samael::signature::Signature;
 use samael::traits::ToXml as _;
-use sha1::Sha1;
-use sha2::Sha256;
 
+pub use crate::common::{
+    KeyWrapSpec, build_encrypted_assertion_with_rng, build_encrypted_key_with_rng,
+    encrypt_content_with_rng, extract_hidden_input, wrap_encrypted_assertion,
+};
 use crate::sim::{EPOCH_MS, SimRng, StreamTag, ts_from_ms};
-
-type Aes192Gcm = AesGcm<Aes192, U12>;
 
 const DST_RSA2048_1_DER: &[u8] = include_bytes!("../../test_vectors/dst_rsa2048_1.der");
 const DST_RSA2048_2_DER: &[u8] = include_bytes!("../../test_vectors/dst_rsa2048_2.der");
@@ -140,13 +122,7 @@ pub struct KeyBank {
     pub ec_p256_future: usize,
 }
 
-fn rsa_pub_from_private(key: &PrivateKey) -> Option<rsa::PublicKey> {
-    key.rsa_bits()?;
-    let spki = key.public_key().to_spki_der().expect("SPKI encode");
-    Some(rsa::PublicKey::from_public_key_der(&spki).expect("RSA SPKI decode"))
-}
-
-fn shared_key_bank_base() -> &'static KeyBank {
+pub(crate) fn shared_key_bank_base() -> &'static KeyBank {
     static BASE: OnceLock<KeyBank> = OnceLock::new();
     BASE.get_or_init(|| KeyBank::build_fresh(0x5A4D_4145_4C5F_4453))
 }
@@ -186,7 +162,9 @@ impl KeyBank {
 
         let mut push = |kind: KeyKind, private_key: PrivateKey, cert: Certificate| -> usize {
             let id = entries.len();
-            let rsa_pub = rsa_pub_from_private(&private_key);
+            let rsa_pub = private_key
+                .rsa_bits()
+                .map(|_| crate::common::rsa_pub_from_private(&private_key));
             let creds = SigningCredentials::new(private_key.clone(), cert.clone())
                 .expect("key matches cert");
             entries.push(KeyEntry {
@@ -384,35 +362,6 @@ impl KeyBank {
     }
 }
 
-/// Supported XML-Enc key-transport algorithms exercised by the harness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyWrapSpec {
-    /// `xmlenc#rsa-oaep-mgf1p` with default SHA-1 digest.
-    OaepMgf1pDefaultSha1,
-    /// `xmlenc#rsa-oaep-mgf1p` with explicit SHA-256 digest.
-    OaepMgf1pSha256,
-    /// `xmlenc11#rsa-oaep` with SHA-256 digest and MGF1-SHA256.
-    Oaep11Sha256Mgf256,
-    /// Deprecated `xmlenc#rsa-1_5` (enabled only with `--features rsa-1-5`).
-    #[cfg(feature = "rsa-1-5")]
-    Pkcs1v15,
-}
-
-impl KeyWrapSpec {
-    /// Returns `true` when this spec is `rsa-1_5`.
-    #[must_use]
-    pub const fn is_rsa_1_5(self) -> bool {
-        #[cfg(feature = "rsa-1-5")]
-        {
-            matches!(self, Self::Pkcs1v15)
-        }
-        #[cfg(not(feature = "rsa-1-5"))]
-        {
-            false
-        }
-    }
-}
-
 /// Picks an OAEP key wrap spec compatible with `rsa_bits` (all 3 fit 1024-bit+ keys for <=32B CEK).
 pub fn pick_oaep_spec(rng: &mut SimRng) -> KeyWrapSpec {
     let specs = [
@@ -421,218 +370,6 @@ pub fn pick_oaep_spec(rng: &mut SimRng) -> KeyWrapSpec {
         KeyWrapSpec::Oaep11Sha256Mgf256,
     ];
     *rng.choose(&specs)
-}
-
-/// Deterministic ISO 10126 padding filled from `rng`.
-#[must_use]
-pub fn pad_iso10126_with_rng(plaintext: &[u8], rng: &mut SimRng) -> Vec<u8> {
-    const BLOCK_SIZE: usize = 16;
-    let pad_len = BLOCK_SIZE - (plaintext.len() % BLOCK_SIZE);
-    let mut padded = Vec::with_capacity(plaintext.len() + pad_len);
-    padded.extend_from_slice(plaintext);
-    if pad_len > 1 {
-        let start = padded.len();
-        padded.resize(start + pad_len - 1, 0);
-        rng.fill(&mut padded[start..]);
-    }
-    padded.push(pad_len as u8);
-    padded
-}
-
-fn encrypt_gcm<C>(key: &[u8], iv: &[u8; 12], plaintext: &[u8]) -> Vec<u8>
-where
-    C: AeadInOut + KeyInit,
-    for<'a> Nonce<C>: TryFrom<&'a [u8]>,
-{
-    let cipher = C::new_from_slice(key).expect("AES-GCM key");
-    let nonce = Nonce::<C>::try_from(iv.as_slice())
-        .ok()
-        .expect("AES-GCM nonce");
-    let mut ct = vec![0u8; plaintext.len()];
-    let buf = InOutBuf::new(plaintext, &mut ct[..]).expect("GCM InOutBuf");
-    let tag = cipher
-        .encrypt_inout_detached(&nonce, b"", buf)
-        .expect("GCM encrypt");
-    let mut out = Vec::with_capacity(iv.len() + ct.len() + tag.len());
-    out.extend_from_slice(iv);
-    out.extend_from_slice(&ct);
-    out.extend_from_slice(&tag);
-    out
-}
-
-fn encrypt_cbc<C>(key: &[u8], iv: &[u8; 16], plaintext: &[u8], rng: &mut SimRng) -> Vec<u8>
-where
-    C: BlockCipherEncrypt,
-    cbc::Encryptor<C>: cbc::cipher::KeyIvInit + cbc::cipher::BlockModeEncrypt,
-{
-    let padded = pad_iso10126_with_rng(plaintext, rng);
-    let encryptor = cbc::Encryptor::<C>::new_from_slices(key, iv).expect("AES-CBC key/iv");
-    let mut ct = vec![0u8; padded.len()];
-    encryptor
-        .encrypt_padded_b2b::<NoPadding>(&padded, &mut ct)
-        .expect("AES-CBC encrypt");
-    let mut out = Vec::with_capacity(iv.len() + ct.len());
-    out.extend_from_slice(iv);
-    out.extend_from_slice(&ct);
-    out
-}
-
-/// Encrypts `plaintext` with `alg` using deterministic IVs (and ISO 10126 padding) from `rng`.
-#[must_use]
-pub fn encrypt_content_with_rng(
-    alg: ContentEncryptionAlgorithm,
-    cek: &[u8],
-    plaintext: &[u8],
-    rng: &mut SimRng,
-) -> Vec<u8> {
-    if alg.is_aead() {
-        let mut iv = [0u8; 12];
-        rng.fill(&mut iv);
-        match alg {
-            ContentEncryptionAlgorithm::Aes128Gcm => encrypt_gcm::<Aes128Gcm>(cek, &iv, plaintext),
-            ContentEncryptionAlgorithm::Aes192Gcm => encrypt_gcm::<Aes192Gcm>(cek, &iv, plaintext),
-            ContentEncryptionAlgorithm::Aes256Gcm => encrypt_gcm::<Aes256Gcm>(cek, &iv, plaintext),
-            other => panic!("unexpected AEAD algorithm: {other}"),
-        }
-    } else {
-        let mut iv = [0u8; 16];
-        rng.fill(&mut iv);
-        match alg {
-            ContentEncryptionAlgorithm::Aes128Cbc => {
-                encrypt_cbc::<Aes128>(cek, &iv, plaintext, rng)
-            }
-            ContentEncryptionAlgorithm::Aes192Cbc => {
-                encrypt_cbc::<Aes192>(cek, &iv, plaintext, rng)
-            }
-            ContentEncryptionAlgorithm::Aes256Cbc => {
-                encrypt_cbc::<Aes256>(cek, &iv, plaintext, rng)
-            }
-            other => panic!("unexpected CBC algorithm: {other}"),
-        }
-    }
-}
-
-/// Wraps `cek` under `rsa_pub` using `spec` and deterministic randomness from `rng`.
-#[must_use]
-pub fn build_encrypted_key_with_rng(
-    rsa_pub: &rsa::PublicKey,
-    spec: KeyWrapSpec,
-    cek: &[u8],
-    rng: &mut SimRng,
-) -> EncryptedKey {
-    let (wrapped, method, digest, mgf) = match spec {
-        KeyWrapSpec::OaepMgf1pDefaultSha1 => (
-            rsa::oaep::EncryptingKey::<Sha1, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(rng, cek)
-                .expect("OAEP-SHA1 encrypt"),
-            XMLENC_RSA_OAEP_MGF1P,
-            None,
-            None,
-        ),
-        KeyWrapSpec::OaepMgf1pSha256 => (
-            rsa::oaep::EncryptingKey::<Sha256, Sha1>::new(rsa_pub.clone())
-                .encrypt_with_rng(rng, cek)
-                .expect("OAEP-SHA256 encrypt"),
-            XMLENC_RSA_OAEP_MGF1P,
-            Some(DigestAlgorithm::Sha256),
-            None,
-        ),
-        KeyWrapSpec::Oaep11Sha256Mgf256 => (
-            rsa::oaep::EncryptingKey::<Sha256, Sha256>::new(rsa_pub.clone())
-                .encrypt_with_rng(rng, cek)
-                .expect("OAEP11-SHA256 encrypt"),
-            XMLENC_RSA_OAEP,
-            Some(DigestAlgorithm::Sha256),
-            Some(MgfAlgorithm::Mgf1Sha256),
-        ),
-        #[cfg(feature = "rsa-1-5")]
-        KeyWrapSpec::Pkcs1v15 => (
-            rsa_pub
-                .pkcs1v15_encrypt_with_rng(rng, cek)
-                .expect("PKCS1v15 encrypt"),
-            XMLENC_RSA_1_5,
-            None,
-            None,
-        ),
-    };
-
-    EncryptedKey {
-        id: None,
-        recipient: None,
-        encryption_method: Some(EncryptionMethod {
-            algorithm: Some(method.to_owned()),
-            digest_method: digest.map(|alg| DigestMethod {
-                algorithm: AlgorithmUri::Known(alg),
-            }),
-            oaep_params: None,
-            mgf: mgf.map(|alg| Mgf {
-                algorithm: alg.uri().to_owned(),
-            }),
-        }),
-        key_info: None,
-        cipher_data: Some(CipherData {
-            cipher_value: Some(CipherValue {
-                value: general_purpose::STANDARD.encode(&wrapped),
-            }),
-        }),
-    }
-}
-
-/// Builds a deterministic [`EncryptedAssertion`] with optional decoy and sibling `<EncryptedKey>`s.
-#[must_use]
-pub fn build_encrypted_assertion_with_rng(
-    target_pub: &rsa::PublicKey,
-    decoy_pubs: &[&rsa::PublicKey],
-    sibling_mode: bool,
-    spec: KeyWrapSpec,
-    content_alg: ContentEncryptionAlgorithm,
-    plaintext: &[u8],
-    rng: &mut SimRng,
-) -> EncryptedAssertion {
-    let mut cek = vec![0u8; content_alg.key_len()];
-    rng.fill(&mut cek);
-
-    let mut keys = Vec::with_capacity(1 + decoy_pubs.len());
-    keys.push(build_encrypted_key_with_rng(target_pub, spec, &cek, rng));
-    for &decoy_pub in decoy_pubs {
-        let mut fake_cek = vec![0u8; content_alg.key_len()];
-        rng.fill(&mut fake_cek);
-        keys.push(build_encrypted_key_with_rng(
-            decoy_pub, spec, &fake_cek, rng,
-        ));
-    }
-    rng.shuffle(&mut keys);
-
-    let combined = encrypt_content_with_rng(content_alg, &cek, plaintext, rng);
-    let (nested, sibling) = if sibling_mode {
-        (Vec::new(), keys)
-    } else {
-        (keys, Vec::new())
-    };
-
-    EncryptedAssertion {
-        data: Some(EncryptedData {
-            id: None,
-            ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-            encryption_method: Some(EncryptionMethod {
-                algorithm: Some(content_alg.uri().to_owned()),
-                digest_method: None,
-                oaep_params: None,
-                mgf: None,
-            }),
-            key_info: (!nested.is_empty()).then(|| EncryptedKeyInfo {
-                id: None,
-                encrypted_key: nested,
-                retrieval_methods: Vec::new(),
-            }),
-            cipher_data: Some(CipherData {
-                cipher_value: Some(CipherValue {
-                    value: general_purpose::STANDARD.encode(&combined),
-                }),
-            }),
-        }),
-        encrypted_key: sibling,
-    }
 }
 
 /// The 6 SAML 2.0 `Response` signing/encryption topologies.
@@ -1040,15 +777,6 @@ pub fn add_mixed_ca_cert_to_sp_ed(ed: &mut EntityDescriptor, ca_cert: &Certifica
     {
         x509.certificates.push(ca_cert.to_base64());
     }
-}
-
-/// Extracts `value="..."` from a hidden `<input>` element in an HTML POST form.
-#[must_use]
-pub fn extract_hidden_input<'a>(html: &'a str, name: &str) -> Option<&'a str> {
-    let marker = format!(r#"name="{name}" value=""#);
-    let start = html.find(&marker)? + marker.len();
-    let end = html[start..].find('"')?;
-    Some(&html[start..start + end])
 }
 
 /// Inserts deterministic XML 1.0 whitespace into a Base64 string.
