@@ -65,13 +65,35 @@
         "type": "github"
       }
     },
+    "python3-saml": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795838696,
+        "narHash": "sha256-kkTqJ1IAiFIvysmvPT99ZT2ocz8853PrIP3hbOTCenY=",
+        "owner": "SAML-Toolkits",
+        "repo": "python3-saml",
+        "rev": "b1cdd1c2a8a1165a9af1a0fbcb44ed0f448b3652",
+        "type": "github"
+      },
+      "original": {
+        "owner": "SAML-Toolkits",
+        "repo": "python3-saml",
+        "rev": "b1cdd1c2a8a1165a9af1a0fbcb44ed0f448b3652",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "advisory-db": "advisory-db",
         "crane": "crane",
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay"
+        "python3-saml": "python3-saml",
+        "rust-overlay": "rust-overlay",
+        "wycheproof": "wycheproof",
+        "xml-roundtrip-validator": "xml-roundtrip-validator",
+        "xmlconf": "xmlconf",
+        "xmlsec-tests": "xmlsec-tests"
       }
     },
     "rust-overlay": {
@@ -106,6 +128,70 @@
       "original": {
         "owner": "nix-systems",
         "repo": "default",
+        "type": "github"
+      }
+    },
+    "wycheproof": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797257344,
+        "narHash": "sha256-7YxURwKRpytkjcmRbFTT2Fxn9gwSb2BaLC3xtTlMXa0=",
+        "owner": "C2SP",
+        "repo": "wycheproof",
+        "rev": "cb2308fa39a7451e03405ef4796d62dc9924d82d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "C2SP",
+        "repo": "wycheproof",
+        "rev": "cb2308fa39a7451e03405ef4796d62dc9924d82d",
+        "type": "github"
+      }
+    },
+    "xml-roundtrip-validator": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1683046101,
+        "narHash": "sha256-ZZvEIFMTL2FDKg1gwTBNnt3QWepu88hZdmGr2DxLCFw=",
+        "owner": "mattermost",
+        "repo": "xml-roundtrip-validator",
+        "rev": "3079e7b80fcab1eae8b64108e9157061b0cb4f35",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mattermost",
+        "repo": "xml-roundtrip-validator",
+        "rev": "3079e7b80fcab1eae8b64108e9157061b0cb4f35",
+        "type": "github"
+      }
+    },
+    "xmlconf": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1379929784,
+        "narHash": "sha256-ryzoKs0z5s0wPqAljrJ2uJtLnR8XitmpYZ6evLajDYo=",
+        "type": "tarball",
+        "url": "https://www.w3.org/XML/Test/xmlts20130923.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://www.w3.org/XML/Test/xmlts20130923.tar.gz"
+      }
+    },
+    "xmlsec-tests": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797563202,
+        "narHash": "sha256-YSe8eU6yLVTxTrOEaZLja7Qnbxi5osmtgUSytLYxfeo=",
+        "owner": "lsh123",
+        "repo": "xmlsec",
+        "rev": "899c4b047c145a9d73a9052066c3cb41b199b8f8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "lsh123",
+        "repo": "xmlsec",
+        "rev": "899c4b047c145a9d73a9052066c3cb41b199b8f8",
         "type": "github"
       }
     }

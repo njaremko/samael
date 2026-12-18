@@ -15,9 +15,29 @@
       url = "github:rustsec/advisory-db";
       flake = false;
     };
+    xmlsec-tests = {
+      url = "github:lsh123/xmlsec/899c4b047c145a9d73a9052066c3cb41b199b8f8";
+      flake = false;
+    };
+    xmlconf = {
+      url = "https://www.w3.org/XML/Test/xmlts20130923.tar.gz";
+      flake = false;
+    };
+    wycheproof = {
+      url = "github:C2SP/wycheproof/cb2308fa39a7451e03405ef4796d62dc9924d82d";
+      flake = false;
+    };
+    python3-saml = {
+      url = "github:SAML-Toolkits/python3-saml/b1cdd1c2a8a1165a9af1a0fbcb44ed0f448b3652";
+      flake = false;
+    };
+    xml-roundtrip-validator = {
+      url = "github:mattermost/xml-roundtrip-validator/3079e7b80fcab1eae8b64108e9157061b0cb4f35";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, rust-overlay, crane, advisory-db }:
+  outputs = { self, nixpkgs, flake-utils, rust-overlay, crane, advisory-db, xmlsec-tests, xmlconf, wycheproof, python3-saml, xml-roundtrip-validator }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [
@@ -112,7 +132,8 @@
           packages = with pkgs; [
             cargo-audit
             cargo-nextest
-            # Only used by fixture generation scripts and the `#[ignore]` `xmlsec_interop` differential test.
+            # Only used by fixture generation scripts, conformance checks, and `#[ignore]` interop tests.
+            libxml2
             openssl
             xmlsec
           ];
@@ -217,8 +238,8 @@
               assert_no_match "sp (without cert-builder or rsa-1-5)" '^samael-crypto v.*(\[|,)(cert-builder|rsa-1-5)(,|\])' "$sp_tree"
 
               all_normal_tree="$(cargo tree --locked --offline -e normal,build --prefix none -f '{p}' -p samael --all-features)"
-              assert_no_match "all-features (without PBT dev-deps)" \
-                '^(hegeltest|hegeltest-c|hegeltest-macros|proptest) v' \
+              assert_no_match "all-features (without dev-only PBT/JSON deps)" \
+                '^(hegeltest|hegeltest-c|hegeltest-macros|proptest|serde_json) v' \
                 "$all_normal_tree"
 
               cargoWithProfile test --locked --offline -p samael --no-default-features --lib
@@ -230,6 +251,7 @@
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,sha1 --test schema_crypto
               cargoWithProfile test --locked --offline --no-run -p samael --no-default-features -F idp,xmlenc --test xmlsec_interop
               cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,idp,sha1 --test sso_dst
+              cargoWithProfile test --locked --offline -p samael --no-default-features -F sp,idp,sha1,rsa-1-5 --test third_party_saml
               getrandom_hits="$(grep -rnE '\b(getrandom|SysRng)\b' crates/*/src src tests/sso_dst tests/common | grep -v '^crates/samael-crypto/src/rng\.rs:' | grep -v '^[^:]*:[0-9]*:[[:space:]]*//' | grep -Ev '^[^:]+/(tests\.rs):' || true)"
               assert_no_match "non-test getrandom outside samael-crypto/src/rng.rs" '.' "$getrandom_hits"
               cargoWithProfile test --locked --offline --workspace --all-features --doc
@@ -247,18 +269,45 @@
             '';
           });
 
-          # Run the `#[ignore]` xmlsec1/openssl CLI differential interoperability test
+          # Run the `#[ignore]` xmlsec1/openssl/xmllint CLI differential interoperability tests
           samael-xmlsec-diff = craneLib.mkCargoDerivation (commonArgs // {
             src = testSrc;
             inherit cargoArtifacts;
             pnameSuffix = "-xmlsec-diff";
+            HEGEL_DATABASE = "disabled";
+            HEGEL_DERANDOMIZE = "true";
+            HEGEL_SUPPRESS_HEALTH_CHECK = "too_slow";
             nativeBuildInputs = with pkgs; [
+              libxml2
               openssl
               xmlsec
             ];
             doCheck = false;
             doInstallCargoArtifacts = false;
             buildPhaseCargoCommand = "cargoWithProfile test --locked --offline -p samael --all-features --test xmlsec_interop -- --ignored";
+          });
+
+          # Run external conformance suites (lsh123/xmlsec, W3C xmlconf, Wycheproof, OASIS XSDs, xml-roundtrip-validator)
+          samael-conformance = craneLib.mkCargoDerivation (commonArgs // {
+            src = testSrc;
+            inherit cargoArtifacts;
+            pnameSuffix = "-conformance";
+            HEGEL_DATABASE = "disabled";
+            HEGEL_DERANDOMIZE = "true";
+            HEGEL_SUPPRESS_HEALTH_CHECK = "too_slow";
+            SAMAEL_XMLSEC_TESTS = "${xmlsec-tests}";
+            SAMAEL_XMLCONF = "${xmlconf}";
+            SAMAEL_WYCHEPROOF = "${wycheproof}";
+            SAMAEL_PYTHON3_SAML = "${python3-saml}";
+            SAMAEL_XML_ROUNDTRIP_VALIDATOR = "${xml-roundtrip-validator}";
+            nativeBuildInputs = with pkgs; [
+              libxml2
+              openssl
+              xmlsec
+            ];
+            doCheck = false;
+            doInstallCargoArtifacts = false;
+            buildPhaseCargoCommand = "cargoWithProfile test --locked --offline -p samael --all-features --test conformance_suites -- --ignored";
           });
 
           # Verify compilation against the declared MSRV

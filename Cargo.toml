@@ -121,6 +121,16 @@ name = "sso_dst"
 path = "tests/sso_dst/main.rs"
 required-features = ["sp", "idp", "sha1"]
 
+[[test]]
+name = "third_party_saml"
+path = "tests/third_party_saml.rs"
+required-features = ["sp", "idp", "sha1", "rsa-1-5"]
+
+[[test]]
+name = "conformance_suites"
+path = "tests/conformance_suites.rs"
+required-features = ["sp", "idp", "sha1", "rsa-1-5"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
@@ -168,6 +178,7 @@ cbc = { workspace = true }
 getrandom = { workspace = true }
 hegeltest = { workspace = true }
 rsa = { workspace = true }
+serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 
