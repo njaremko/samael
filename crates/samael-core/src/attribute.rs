@@ -42,16 +42,15 @@ pub struct AttributeValue {
     /// preserved in Clark notation (`{namespace-uri}LocalName`) so serialization can re-emit
     /// their namespace declaration losslessly. Unbound prefixes on `xsi:type` are preserved
     /// as written because Exclusive C14N strips namespace declarations that are not visibly
-    /// utilized in element or attribute names (such as `xmlns:xs` on `xsi:type="xs:string"`),
-    /// except unbound `xs:QName`/`xsd:QName`, which are rejected so QName text resolution and
-    /// serialization stay consistent.
+    /// utilized in element or attribute names (such as `xmlns:xs` on `xsi:type="xs:string"` or
+    /// `xsi:type="xs:QName"`).
     pub attribute_type: Option<String>,
     /// Text content (`Some("")` for empty), or `None` for explicit `xsi:nil="true"`.
     ///
-    /// For `xsi:type="xs:QName"` (with a bound XML Schema namespace), deserialization resolves
-    /// text like [`Self::attribute_type`]: `xs:`, `xsi:`, `saml2:`, or `xml:` for known
-    /// namespaces and `{namespace-uri}LocalName` for custom ones, rejecting unbound nonempty
-    /// prefixes. Serialization re-emits the namespace binding losslessly.
+    /// For `xsi:type="xs:QName"` (or `xsd:QName`), deserialization resolves text like
+    /// [`Self::attribute_type`]: `xs:`, `xsi:`, `saml2:`, or `xml:` for known namespaces and
+    /// `{namespace-uri}LocalName` for custom ones, rejecting unbound nonempty prefixes.
+    /// Serialization re-emits the namespace binding losslessly.
     pub value: Option<String>,
 }
 
@@ -536,20 +535,62 @@ mod test {
         let parsed: AttributeValue = deserialize_xml(&c14n_xml).unwrap();
         assert_eq!(parsed.attribute_type.as_deref(), Some("xs:string"));
         assert_eq!(parsed.value.as_deref(), Some("alice"));
-        // Unbound `xsi:type="xs:QName"` / `xsd:QName` is rejected so serialization cannot
-        // rebind element text prefixes (such as `xsd:Role`) to XML Schema.
+        // Exclusive C14N strips `xmlns:xs` from signed `xs:QName` attributes too; unprefixed text,
+        // `xsi:nil="true"`, and text prefixes still in scope all parse and round-trip losslessly.
+        let c14n_qname_unprefixed = format!(
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xsi:type="xs:QName">Employee</AttributeValue>"#
+        );
+        let parsed_unprefixed: AttributeValue = deserialize_xml(&c14n_qname_unprefixed).unwrap();
+        assert_eq!(
+            parsed_unprefixed.attribute_type.as_deref(),
+            Some("xs:QName")
+        );
+        assert_eq!(parsed_unprefixed.value.as_deref(), Some("Employee"));
+        assert_eq!(
+            deserialize_xml::<AttributeValue>(&parsed_unprefixed.to_xml().unwrap()).unwrap(),
+            parsed_unprefixed
+        );
+
+        let c14n_qname_nil = format!(
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xsi:type="xs:QName" xsi:nil="true"/>"#
+        );
+        let parsed_nil: AttributeValue = deserialize_xml(&c14n_qname_nil).unwrap();
+        assert_eq!(parsed_nil.attribute_type.as_deref(), Some("xs:QName"));
+        assert_eq!(parsed_nil.value, None);
+        assert_eq!(
+            deserialize_xml::<AttributeValue>(&parsed_nil.to_xml().unwrap()).unwrap(),
+            parsed_nil
+        );
+
+        // Unbound `xsi:type="xs:QName"` / `xsd:QName` resolves text in scope so `xsd:Role` bound
+        // to `urn:staff` keeps its custom namespace rather than being rebound to XML Schema,
+        // while unbound text prefixes fail closed.
         for (decl, typ, text) in [
             (r#"xmlns:xsd="urn:staff""#, "xs:QName", "xsd:Role"),
             (r#"xmlns:xs="urn:staff""#, "xsd:QName", "xs:Role"),
         ] {
-            let unbound_qname_type = format!(
+            let xml = format!(
                 r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" {decl} xsi:type="{typ}">{text}</AttributeValue>"#
             );
-            assert!(matches!(
-                deserialize_xml::<AttributeValue>(&unbound_qname_type),
-                Err(ParseError::InvalidValue(msg)) if msg == "unbound namespace prefix in xsi:type"
-            ));
+            let parsed: AttributeValue = deserialize_xml(&xml).unwrap();
+            assert_eq!(parsed.attribute_type.as_deref(), Some(typ));
+            assert_eq!(parsed.value.as_deref(), Some("{urn:staff}Role"));
+            let wire = parsed.to_xml().unwrap();
+            assert!(wire.contains(r#"xmlns:v="urn:staff""#));
+            assert!(wire.contains(">v:Role<"));
+            assert_strict_namespaces(&wire);
+            let reparsed: AttributeValue = deserialize_xml(&wire).unwrap();
+            assert_eq!(reparsed.attribute_type.as_deref(), Some("xs:QName"));
+            assert_eq!(reparsed.value.as_deref(), Some("{urn:staff}Role"));
         }
+        let unbound_both = format!(
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xsi:type="xs:QName">xsd:Role</AttributeValue>"#
+        );
+        assert!(matches!(
+            deserialize_xml::<AttributeValue>(&unbound_both),
+            Err(ParseError::InvalidValue(msg))
+                if msg == "unbound namespace prefix in AttributeValue QName"
+        ));
         // When `xsd` is explicitly bound to a custom namespace, `xsi:type="xsd:QName"` resolves
         // to Clark notation rather than XML Schema QName and preserves text verbatim.
         let custom_qname_type = format!(
