@@ -323,13 +323,14 @@ pub fn build_encrypted_key_with_rng<R: TryCryptoRng + ?Sized>(
         id: None,
         recipient: None,
         encryption_method: Some(EncryptionMethod {
-            algorithm: Some(method.to_owned()),
+            algorithm: method.to_owned(),
+            key_size: None,
             digest_method: digest.map(|alg| DigestMethod {
                 algorithm: AlgorithmUri::Known(alg),
             }),
             oaep_params: None,
             mgf: mgf.map(|alg| Mgf {
-                algorithm: alg.uri().to_owned(),
+                algorithm: AlgorithmUri::Known(alg),
             }),
         }),
         key_info: None,
@@ -338,6 +339,7 @@ pub fn build_encrypted_key_with_rng<R: TryCryptoRng + ?Sized>(
                 value: general_purpose::STANDARD.encode(&wrapped),
             }),
         }),
+        reference_list: None,
     }
 }
 
@@ -355,14 +357,15 @@ pub fn wrap_encrypted_assertion(
             id: None,
             ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
             encryption_method: Some(EncryptionMethod {
-                algorithm: Some(content_alg.uri().to_owned()),
+                algorithm: content_alg.uri().to_owned(),
+                key_size: None,
                 digest_method: None,
                 oaep_params: None,
                 mgf: None,
             }),
             key_info: (!nested.is_empty()).then(|| EncryptedKeyInfo {
                 id: None,
-                encrypted_key: nested,
+                encrypted_keys: nested,
                 retrieval_methods: Vec::new(),
             }),
             cipher_data: Some(CipherData {
@@ -371,7 +374,7 @@ pub fn wrap_encrypted_assertion(
                 }),
             }),
         }),
-        encrypted_key: sibling,
+        encrypted_keys: sibling,
     }
 }
 

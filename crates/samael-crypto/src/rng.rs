@@ -64,9 +64,8 @@ impl From<EntropyError> for CryptoError {
 /// XML-Enc dummy keys.
 ///
 /// Fault-injection implementations **MUST** return `Err(_)` rather than an infinite stream of
-/// all-zero (or otherwise degenerate) bytes with `Ok(())`, because RSA blinding, RSA key
-/// generation, and ECDSA key generation perform rejection sampling and can loop indefinitely on
-/// degenerate streams such as all-`0x00` or all-`0xFF`.
+/// degenerate bytes with `Ok(())`. The 64-attempt limit on zero ECDSA scalars does not bound
+/// rejection sampling inside the underlying RSA or elliptic-curve libraries.
 pub trait EntropySource {
     /// Fills `dest` completely with random bytes.
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), EntropyError>;
@@ -289,7 +288,7 @@ mod tests {
             use crate::x509::{Certificate, CertificateParams};
 
             let now: jiff::Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
-            let params = CertificateParams::new("idp.example.com", "idp.example.com", 30);
+            let params = CertificateParams::new("idp.example.com", 30);
             let cert1 = Certificate::self_signed_at_with_rng(&key1, &params, now, &mut r1).unwrap();
             let cert2 = Certificate::self_signed_at_with_rng(&key2, &params, now, &mut r2).unwrap();
             assert_eq!(cert1.as_der(), cert2.as_der());
@@ -339,7 +338,7 @@ mod tests {
             use crate::x509::{Certificate, CertificateParams};
 
             let now: jiff::Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
-            let params = CertificateParams::new("idp.example.com", "idp.example.com", 30);
+            let params = CertificateParams::new("idp.example.com", 30);
             // Serial number fill fails on the first RNG call.
             assert!(matches!(
                 Certificate::self_signed_at_with_rng(
@@ -412,7 +411,7 @@ mod tests {
             use crate::KeyTransportParams;
             use crate::keys::PublicKeyInner;
             use crate::xmlenc::{
-                decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes_ct_with_rng,
+                decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes_with_rng,
             };
 
             let pub_key = rsa_key.public_key();
@@ -458,15 +457,17 @@ mod tests {
                 ));
             }
 
-            assert!(matches!(
-                decrypt_assertion_value_bytes_ct_with_rng(
-                    &[0u8; 28],
-                    ContentEncryptionAlgorithm::Aes128Gcm,
-                    &[0x11u8; 16],
-                    &mut FailingRng::immediately("boom"),
-                ),
-                Err(CryptoError::DecryptionFailed)
-            ));
+            for len in [15, 16, 17] {
+                assert!(matches!(
+                    decrypt_assertion_value_bytes_with_rng(
+                        &[0u8; 28],
+                        ContentEncryptionAlgorithm::Aes128Gcm,
+                        &[0x11u8; 17][..len],
+                        &mut FailingRng::immediately("boom"),
+                    ),
+                    Err(CryptoError::RandomGenerationFailed(msg)) if msg == "boom"
+                ));
+            }
         }
     }
 }

@@ -1,7 +1,11 @@
 use super::*;
 
 use jiff::{SignedDuration, Timestamp};
-use samael_core::ns::{DEFAULT_MAX_XML_BYTES, SAML_PROTOCOL_NS};
+use samael_core::ns::{
+    DEFAULT_MAX_XML_BYTES, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_PERSISTENT,
+    NAMEID_FORMAT_TRANSIENT, SAML_PROTOCOL_NS,
+};
+use samael_core::timing::now_millis;
 use samael_core::traits::ParseError;
 use samael_crypto::{
     Certificate, CryptoError, KeySpec, PrivateKey, SignaturePolicy, SigningCredentials,
@@ -29,7 +33,7 @@ fn test_idp_from_fixtures() -> IdentityProvider {
 }
 
 fn self_signed_params(cn: &str) -> CertificateParams<'_> {
-    CertificateParams::new(cn, cn, 365)
+    CertificateParams::new(cn, 365)
 }
 
 #[test]
@@ -89,10 +93,7 @@ fn test_sp_metadata_multiple_descriptors_and_key_uses() {
 
     let sp = SpMetadata::from_xml(&xml).expect("valid SP metadata");
     assert_eq!(sp.entity_id(), "https://sp.example.com");
-    assert_eq!(
-        sp.entity_descriptor().entity_id.as_deref(),
-        Some("https://sp.example.com")
-    );
+    assert_eq!(sp.entity_descriptor().entity_id, "https://sp.example.com");
 
     let certs = sp.signing_certs().unwrap();
     assert_eq!(certs, vec![sig_cert_1.clone(), sig_cert_2.clone()]);
@@ -203,6 +204,7 @@ fn test_sp_metadata_multiple_descriptors_and_key_uses() {
     assert_eq!(
         req_attrs,
         vec![RequiredAttribute {
+            friendly_name: None,
             name: "email".to_owned(),
             format: Some("urn:oasis:names:tc:SAML:2.0:attrname-format:basic".to_owned()),
         }]
@@ -220,7 +222,7 @@ fn test_sp_metadata_acs_fallback_and_errors() {
     );
     assert!(matches!(
         SpMetadata::from_xml(&missing_id_xml),
-        Err(Error::MissingEntityId)
+        Err(Error::ParseMetadata(ParseError::Xml(_)))
     ));
 
     let blank_id_xml = format!(
@@ -263,24 +265,35 @@ fn test_sp_metadata_acs_fallback_and_errors() {
     ));
 
     let no_acs = SpMetadata::try_from(EntityDescriptor {
-        entity_id: Some("https://sp.example.com".to_owned()),
-        sp_sso_descriptors: vec![SpSsoDescriptor::default()],
+        entity_id: "https://sp.example.com".to_owned(),
+        sp_sso_descriptors: vec![SpSsoDescriptor {
+            protocol_support_enumeration: Some(SAML_PROTOCOL_NS.to_owned()),
+            ..SpSsoDescriptor::default()
+        }],
         ..EntityDescriptor::default()
     })
     .unwrap();
     assert!(matches!(no_acs.acs(), Err(Error::MissingAcsUrl)));
     assert!(matches!(no_acs.signing_certs(), Err(Error::NoCertificate)));
 
-    let no_sp = SpMetadata::from_descriptor(EntityDescriptor {
-        entity_id: Some("https://sp.example.com".to_owned()),
-        ..EntityDescriptor::default()
-    })
-    .unwrap();
-    assert!(matches!(
-        no_sp.signing_certs(),
-        Err(Error::NoSpSsoDescriptors)
-    ));
-    assert!(no_sp.validate_not_expired().is_ok());
+    for sp_sso_descriptors in [
+        vec![],
+        vec![SpSsoDescriptor::default()],
+        vec![SpSsoDescriptor {
+            protocol_support_enumeration: Some("urn:oasis:names:tc:SAML:1.1:protocol".to_owned()),
+            ..SpSsoDescriptor::default()
+        }],
+    ] {
+        let descriptor = EntityDescriptor {
+            entity_id: "https://sp.example.com".to_owned(),
+            sp_sso_descriptors,
+            ..EntityDescriptor::default()
+        };
+        assert!(matches!(
+            SpMetadata::from_descriptor(descriptor),
+            Err(Error::NoSpSsoDescriptors)
+        ));
+    }
 }
 
 #[test]
@@ -298,7 +311,9 @@ fn test_sp_metadata_parse_error_and_valid_until() {
         Err(Error::ParseMetadata(ParseError::DtdNotAllowed))
     ));
 
-    let bounded_xml = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.com"/>"#;
+    let bounded_xml = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.com">
+      <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+    </md:EntityDescriptor>"#;
     assert!(SpMetadata::from_xml_with_max_bytes(bounded_xml, bounded_xml.len()).is_ok());
     assert!(matches!(
         SpMetadata::from_xml_with_max_bytes(bounded_xml, bounded_xml.len() - 1),
@@ -352,6 +367,7 @@ fn test_sp_metadata_parse_error_and_valid_until() {
     assert_eq!(
         sp.required_attributes_at(mid).unwrap(),
         vec![RequiredAttribute {
+            friendly_name: None,
             name: "mail".to_owned(),
             format: None,
         }]
@@ -590,6 +606,7 @@ fn test_with_self_signed_all_key_specs_and_validity() {
 #[test]
 fn test_response_attribute_many_and_custom_params() {
     let required = RequiredAttribute {
+        friendly_name: None,
         name: "email".to_owned(),
         format: Some("urn:oasis:names:tc:SAML:2.0:attrname-format:basic".to_owned()),
     };
@@ -664,10 +681,7 @@ fn test_response_attribute_many_and_custom_params() {
             .authn_context
             .as_ref()
             .unwrap()
-            .value
-            .as_ref()
-            .unwrap()
-            .value
+            .authn_context_class_ref
             .as_deref(),
         Some(custom_ctx)
     );
@@ -700,7 +714,7 @@ fn test_signed_response_fingerprint_and_template() {
     let template_sig = template.signature.as_ref().unwrap();
     assert!(template_sig.signature_value.base64_content.is_none());
     assert!(
-        template_sig.signed_info.reference[0]
+        template_sig.signed_info.references[0]
             .digest_value
             .as_ref()
             .unwrap()
@@ -778,8 +792,11 @@ fn test_legacy_1024_bit_rsa_policy_gate() {
     ));
 
     let legacy_policy = SignaturePolicy::default().with_min_rsa_bits(1024);
+    assert_eq!(idp.signature_policy(), &SignaturePolicy::default());
+    let idp = idp.with_signature_policy(legacy_policy.clone());
+    assert_eq!(idp.signature_policy(), &legacy_policy);
     let signed_xml = idp
-        .sign_authn_response_with_policy_at(&params, &legacy_policy, now)
+        .sign_authn_response_at(&params, now)
         .expect("1024-bit signing should succeed with explicit policy override");
 
     assert!(matches!(
@@ -907,7 +924,11 @@ fn test_verify_missing_signature_empty_certs_and_self_signed_roundtrip() {
     assert_eq!(self_signed.signing_cert(), &cert);
     assert_eq!(self_signed.request().id, "req-self-1");
     let trusted = self_signed
-        .trust_with(|c| (c == &cert).then_some(()).ok_or(()))
+        .trust_with(|req, c| {
+            (req.id == "req-self-1" && c == &cert)
+                .then_some(())
+                .ok_or(())
+        })
         .unwrap();
     assert_eq!(trusted.signing_cert(), &cert);
     assert_eq!(trusted.signing_cert_index(), None);
@@ -1040,9 +1061,7 @@ fn test_response_params_validation_and_equality() {
         );
     }
 
-    let signed = idp
-        .sign_authn_response_with_policy(&valid, &SignaturePolicy::default())
-        .unwrap();
+    let signed = idp.sign_authn_response(&valid).unwrap();
     assert!(
         verify_and_extract_signed(
             &signed,
@@ -1131,6 +1150,7 @@ fn test_sp_metadata_three_tier_is_default_and_invalid_acs_scheme() {
     assert_eq!(
         sp.required_attributes().unwrap(),
         vec![RequiredAttribute {
+            friendly_name: None,
             name: "omittedAttr".to_owned(),
             format: None,
         }]
@@ -1157,6 +1177,7 @@ fn test_sp_metadata_three_tier_is_default_and_invalid_acs_scheme() {
     assert_eq!(
         all_false.required_attributes().unwrap(),
         vec![RequiredAttribute {
+            friendly_name: None,
             name: "false0".to_owned(),
             format: None,
         }]
@@ -1239,7 +1260,7 @@ fn test_validated_request_cert_index_traits_and_self_signed_into_parts() {
             now,
         )
         .unwrap();
-    assert_eq!(validated.signing_cert(), &ec_cert);
+    assert_eq!(validated.signing_cert(), Some(&ec_cert));
     assert_eq!(validated.signing_cert_index(), Some(1));
     assert_eq!(validated.id, "req-validated-traits");
     assert_eq!(
@@ -1293,7 +1314,11 @@ fn test_trust_with_preserves_cert_and_none_index_through_validate() {
         .unwrap()
         .verify_self_signed(&SignaturePolicy::default())
         .unwrap()
-        .trust_with(|c| (c == &expected_cert).then_some(()).ok_or("untrusted"))
+        .trust_with(|req, c| {
+            (req.issuer_value() == Some(sp.entity_id()) && c == &expected_cert)
+                .then_some(())
+                .ok_or("untrusted")
+        })
         .unwrap();
     assert_eq!(verified.signing_cert(), &expected_cert);
     assert_eq!(verified.signing_cert_index(), None);
@@ -1306,7 +1331,7 @@ fn test_trust_with_preserves_cert_and_none_index_through_validate() {
             now,
         )
         .unwrap();
-    assert_eq!(validated.signing_cert(), &expected_cert);
+    assert_eq!(validated.signing_cert(), Some(&expected_cert));
     assert_eq!(validated.signing_cert_index(), None);
 }
 
@@ -1367,18 +1392,14 @@ fn test_sp_metadata_from_xml_bounds_and_cert_validity_flag() {
         Err(Error::ParseMetadata(ParseError::InputTooLarge { .. }))
     ));
 
-    // Entity-level expiry takes precedence over NoSpSsoDescriptors when no descriptors exist.
+    // Descriptor presence is checked before time-dependent metadata access.
     let expired_at: Timestamp = "2027-01-15T12:00:00Z".parse().unwrap();
     let empty_expired = SpMetadata::from_descriptor(EntityDescriptor {
-        entity_id: Some("https://sp.example.com".to_owned()),
+        entity_id: "https://sp.example.com".to_owned(),
         valid_until: Some(expired_at),
         ..EntityDescriptor::default()
-    })
-    .unwrap();
-    assert!(matches!(
-        empty_expired.signing_certs_at(expired_at),
-        Err(Error::MetadataExpired { valid_until }) if valid_until == expired_at
-    ));
+    });
+    assert!(matches!(empty_expired, Err(Error::NoSpSsoDescriptors)));
 
     // Certificate validity enforcement defaults to false (SAML2Int) and isolates clones.
     let issued: Timestamp = "2027-06-01T00:00:00Z".parse().unwrap();
@@ -1386,8 +1407,7 @@ fn test_sp_metadata_from_xml_bounds_and_cert_validity_flag() {
     let during = issued.checked_add(SignedDuration::from_hours(1)).unwrap();
     let after = issued.checked_add(SignedDuration::from_hours(48)).unwrap();
     let key = PrivateKey::generate(KeySpec::EcP256).unwrap();
-    let cert =
-        Certificate::self_signed_at(&key, &CertificateParams::new("sp", "sp", 1), issued).unwrap();
+    let cert = Certificate::self_signed_at(&key, &CertificateParams::new("sp", 1), issued).unwrap();
     let xml = format!(
         r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.com">
   <md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}">
@@ -1405,9 +1425,17 @@ fn test_sp_metadata_from_xml_bounds_and_cert_validity_flag() {
     assert_eq!(sp.signing_certs_at(before).unwrap(), vec![cert.clone()]);
     assert_eq!(sp.signing_certs_at(after).unwrap(), vec![cert.clone()]);
 
-    let sp_strict = sp.clone().with_enforce_certificate_validity(true);
+    let sp_strict = sp.clone().with_certificate_validity_enforced(true);
     assert!(!sp.enforces_certificate_validity());
     assert!(sp_strict.enforces_certificate_validity());
+    assert!(std::ptr::eq(
+        sp.entity_descriptor(),
+        sp_strict.entity_descriptor()
+    ));
+    assert!(std::ptr::eq(
+        sp.signing_cert(0).unwrap(),
+        sp_strict.signing_cert(0).unwrap()
+    ));
     assert_eq!(
         sp_strict.signing_certs_at(during).unwrap(),
         vec![cert.clone()]
@@ -1423,7 +1451,7 @@ fn test_sp_metadata_from_xml_bounds_and_cert_validity_flag() {
 
     // Unique handle mutates in place.
     drop(sp_strict);
-    let sp_unique_strict = sp.with_enforce_certificate_validity(true);
+    let sp_unique_strict = sp.with_certificate_validity_enforced(true);
     assert!(sp_unique_strict.enforces_certificate_validity());
 }
 
@@ -1465,7 +1493,7 @@ fn test_unverified_authn_request_from_post() {
         .expect("POST-decoded signed request should verify");
     assert_eq!(verified.id, "req-post-1");
     assert_eq!(verified.signing_cert(), &cert);
-    assert_eq!(verified.signing_cert_index(), Some(0));
+    assert_eq!(verified.signing_cert_index(), None);
 
     let wrapped = mime_encode_x509_cert(signed_xml.as_bytes());
     let parsed_wrapped =
@@ -1618,8 +1646,6 @@ fn test_unverified_authn_request_into_owned() {
 
 #[test]
 fn test_build_response_template_uses_current_millis() {
-    use samael_core::timing::now_millis;
-
     let idp = test_idp_from_fixtures();
     let params = AuthnResponseParams::new(
         "https://idp.example.com",
@@ -1855,11 +1881,11 @@ mod sha1_tests {
             "pfxe33e94d1-ae1f-a607-5c5d-f0fd9d1bd963"
         );
 
-        let rejected = self_signed.clone().trust_with(|_| Err("untrusted"));
+        let rejected = self_signed.clone().trust_with(|_, _| Err("untrusted"));
         assert_eq!(rejected, Err("untrusted"));
 
         let trusted = self_signed
-            .trust_with(|cert| {
+            .trust_with(|_, cert| {
                 if cert == &expected_cert {
                     Ok(())
                 } else {
@@ -1993,6 +2019,10 @@ mod sha1_tests {
             "https://idp.example.com",
             &validated,
             "testuser@example.com",
+        )
+        .name_id_format("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
+        .authn_context_class_ref(
+            "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport",
         )
         .attributes(&attrs);
         let out_xml = idp
@@ -2146,7 +2176,7 @@ mod sha1_tests {
         ));
 
         let mut wrong_issuer_desc = sp_descriptor.clone();
-        wrong_issuer_desc.entity_id = Some("https://other-sp.example".to_owned());
+        wrong_issuer_desc.entity_id = "https://other-sp.example".to_owned();
         let wrong_issuer_sp = SpMetadata::from_descriptor(wrong_issuer_desc).unwrap();
         assert!(matches!(
             verified
@@ -2264,12 +2294,12 @@ mod sp_tests {
 
         let returned_attrs = &assertion.attribute_statements[0].attributes;
         assert_eq!(returned_attrs.len(), 2);
-        assert_eq!(returned_attrs[0].name.as_deref(), Some("email"));
+        assert_eq!(returned_attrs[0].name, "email");
         assert_eq!(
             returned_attrs[0].values[0].value.as_deref(),
             Some("alice@example.com")
         );
-        assert_eq!(returned_attrs[1].name.as_deref(), Some("role"));
+        assert_eq!(returned_attrs[1].name, "role");
         assert_eq!(
             assertion.attribute_values("role").collect::<Vec<_>>(),
             vec!["engineer", "reviewer"]
@@ -2327,10 +2357,7 @@ mod sp_tests {
         let statements = &verified.assertion().attribute_statements;
         assert_eq!(statements.len(), 1);
         assert_eq!(statements[0].attributes.len(), 1);
-        assert_eq!(
-            statements[0].attributes[0].name.as_deref(),
-            Some("firstName")
-        );
+        assert_eq!(statements[0].attributes[0].name, "firstName");
         assert_eq!(statements[0].attributes[0].values.len(), 1);
         assert_eq!(
             statements[0].attributes[0].values[0].value.as_deref(),
@@ -2529,7 +2556,7 @@ fn test_redirect_url_and_query_round_trip_and_relay_state() {
         .verify_with_certs(&[other_cert, ec_cert.clone()], &policy)
         .unwrap();
     assert_eq!(verified_q.signing_cert(), &ec_cert);
-    assert_eq!(verified_q.signing_cert_index(), Some(1));
+    assert_eq!(verified_q.signing_cert_index(), None);
     assert_eq!(verified_q.raw_relay_state(), Some("next%2Fpage"));
 
     // Without RelayState.
@@ -2544,7 +2571,7 @@ fn test_redirect_url_and_query_round_trip_and_relay_state() {
         .unwrap();
     assert_eq!(validated_no_relay.raw_relay_state(), None);
 
-    // Unsigned redirect returns NoSignature on verify_with_sp_at; signed returns NoSignature on verify_self_signed.
+    // Only unsigned redirects lack a signature. Neither kind embeds KeyInfo.
     let err_unsigned = UnverifiedAuthnRequest::from_redirect_url(&unsigned_no_relay)
         .unwrap()
         .verify_with_sp_at(&sp, &policy, now);
@@ -2553,7 +2580,16 @@ fn test_redirect_url_and_query_round_trip_and_relay_state() {
     let err_self = UnverifiedAuthnRequest::from_redirect_url(&signed_no_relay)
         .unwrap()
         .verify_self_signed(&policy);
-    assert!(matches!(err_self, Err(Error::NoSignature)));
+    assert!(matches!(
+        err_self,
+        Err(Error::SelfSignedVerificationRequiresXml)
+    ));
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_redirect_url(&unsigned_no_relay)
+            .unwrap()
+            .verify_self_signed(&policy),
+        Err(Error::NoSignature)
+    ));
 
     // Empty certs returns NoCertificate.
     let err_no_cert = UnverifiedAuthnRequest::from_redirect_url(&signed_no_relay)
@@ -2837,7 +2873,7 @@ fn test_redirect_edge_cases_and_bounds() {
         ))
     ));
 
-    // Non-NCName `ID` on signed redirect rejected with `InvalidIdAttribute`.
+    // Non-NCName `ID` on signed redirect rejected with `InvalidRequestId`.
     for bad_id in ["123", "bad id", " _req1 "] {
         let bad_xml = xml.replacen("_req_redirect_1", bad_id, 1);
         let bad_signed = samael_crypto::sign_url(
@@ -2853,9 +2889,9 @@ fn test_redirect_edge_cases_and_bounds() {
                 UnverifiedAuthnRequest::from_redirect_url(&bad_signed)
                     .unwrap()
                     .verify_with_cert(&ec_cert, &policy),
-                Err(Error::Crypto(CryptoError::InvalidIdAttribute { id })) if id == bad_id
+                Err(Error::InvalidRequestId)
             ),
-            "expected InvalidIdAttribute for {bad_id:?}"
+            "expected InvalidRequestId for {bad_id:?}"
         );
     }
 
@@ -3049,23 +3085,17 @@ fn test_redirect_edge_cases_and_bounds() {
         Err(Error::ParseAuthnRequest(_))
     ));
 
-    // Namespace contrast: `from_xml`/`from_post` accept un-namespaced root (rejected on verify),
-    // while `from_redirect_*` rejects it immediately, rejects `xmlns=""` and wrong `xmlns:saml2p`,
-    // accepts default `xmlns="{SAML_PROTOCOL_NS}"`, and accepts relative URI `/sso?SAMLRequest=...`.
+    // All bindings require a SAML protocol namespace on the root element.
     let no_ns_xml = format!(r#"<AuthnRequest ID="_r1" Version="2.0" IssueInstant="{now}"/>"#);
-    assert!(
-        UnverifiedAuthnRequest::from_xml(&no_ns_xml)
-            .unwrap()
-            .verify_with_cert(&ec_cert, &policy)
-            .is_err()
-    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_xml(&no_ns_xml),
+        Err(Error::ParseAuthnRequest(_))
+    ));
     let no_ns_b64 = samael_core::cert_encoding::encode_base64_compact(no_ns_xml.as_bytes());
-    assert!(
-        UnverifiedAuthnRequest::from_post(&no_ns_b64)
-            .unwrap()
-            .verify_with_cert(&ec_cert, &policy)
-            .is_err()
-    );
+    assert!(matches!(
+        UnverifiedAuthnRequest::from_post(&no_ns_b64),
+        Err(Error::ParseAuthnRequest(_))
+    ));
     let no_ns_param = encode_redirect_param(no_ns_xml.as_bytes());
     assert!(matches!(
         UnverifiedAuthnRequest::from_redirect_query(&format!("SAMLRequest={no_ns_param}")),
@@ -3111,19 +3141,19 @@ fn test_redirect_edge_cases_and_bounds() {
     let expired_start: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
     let expired_cert = Certificate::self_signed_at(
         &ec_key,
-        &CertificateParams::new("expired-sp", "expired-sp", 30),
+        &CertificateParams::new("expired-sp", 30),
         expired_start,
     )
     .unwrap();
     let active_start: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
     let active_cert = Certificate::self_signed_at(
         &ec_key,
-        &CertificateParams::new("active-sp", "active-sp", 365),
+        &CertificateParams::new("active-sp", 365),
         active_start,
     )
     .unwrap();
     let sp_enforced = sp_metadata_with_certs(&[&expired_cert, &active_cert])
-        .with_enforce_certificate_validity(true);
+        .with_certificate_validity_enforced(true);
     let verified_idx = UnverifiedAuthnRequest::from_redirect_url(&signed)
         .unwrap()
         .verify_with_sp_at(&sp_enforced, &policy, now)
@@ -3218,7 +3248,9 @@ fn test_r13_redirect_limits_ed25519_has_signature_cert_cap_and_hash() {
     let signed_url = samael_crypto::sign_url(&unsigned_url, &ec_key).unwrap();
 
     // Verify-time raw_payload + raw_relay_state > policy.max_xml_bytes while xml_len <= max_xml_bytes.
-    let relay = "r".repeat(xml.len().saturating_sub(encoded_req.len()) + 1);
+    // Use escaped octets to exceed the raw byte budget without exceeding 80 decoded bytes.
+    let raw_len = xml.len().saturating_sub(encoded_req.len()) + 1;
+    let relay = "%2F".repeat(raw_len / 3) + &"r".repeat(raw_len % 3);
     assert!(encoded_req.len() + relay.len() > xml.len());
     let signed_with_relay = samael_crypto::sign_url(
         &format!("{dest}?SAMLRequest={encoded_req}&RelayState={relay}"),
@@ -3404,4 +3436,722 @@ fn test_response_builder_xml_ws_only_and_cert_cap_const() {
             Err(Error::InvalidConfiguration(_))
         ));
     }
+}
+
+const DESTINATION: &str = "https://idp.example.com/sso";
+const ISSUER: &str = "https://idp.example.com";
+
+#[test]
+fn response_signing_modes_verify_the_selected_elements() {
+    let now = now_millis();
+    let idp = test_idp_from_fixtures();
+    let sp = sp_metadata_with_certs(&[]);
+    let params = AuthnResponseParams::for_sp(ISSUER, &sp, "alice").unwrap();
+    assert_eq!(params.issuer, ISSUER);
+    assert_eq!(params.subject_name_id, "alice");
+    assert_eq!(params.signing, ResponseSigning::Response);
+    assert_eq!(params.signing, ResponseSigning::default());
+    assert_eq!(params.in_response_to, None);
+    assert_eq!(params.audience, sp.entity_id());
+    assert_eq!(params.acs_url, "https://sp.example.com/acs");
+    assert!(!sp.wants_assertions_signed().unwrap());
+    assert!(!sp.authn_requests_signed().unwrap());
+
+    for (mode, outer, inner) in [
+        (ResponseSigning::Response, true, false),
+        (ResponseSigning::Assertion, false, true),
+        (ResponseSigning::ResponseAndAssertion, true, true),
+    ] {
+        let params = params.signing(mode);
+        let template = idp.build_response_template_at(&params, now).unwrap();
+        let assertion = template.assertion.as_ref().unwrap();
+        assert_eq!(template.signature.is_some(), outer);
+        assert_eq!(assertion.signature.is_some(), inner);
+        for signature in template.signature.iter().chain(&assertion.signature) {
+            assert!(signature.signature_value.base64_content.is_none());
+            assert!(
+                signature.signed_info.references[0]
+                    .digest_value
+                    .as_ref()
+                    .unwrap()
+                    .base64_content
+                    .is_none()
+            );
+        }
+        let xml = idp
+            .sign_authn_response_at_with_rng(&params, now, &mut SystemRng)
+            .unwrap();
+        let verified = verify_and_extract_signed(
+            &xml,
+            std::slice::from_ref(idp.certificate()),
+            idp.signature_policy(),
+        )
+        .unwrap();
+        assert_eq!(verified.root_was_signed(), outer, "{mode:?}");
+        assert_eq!(verified.has_signed_direct_assertion(), inner, "{mode:?}");
+    }
+}
+
+#[test]
+fn response_accepts_an_authentication_just_before_the_system_clock_sample() {
+    let idp = test_idp_from_fixtures();
+    let params = AuthnResponseParams::new(ISSUER, "urn:sp", "https://sp.example.com/acs", "alice");
+    let params = params.authn_instant(Timestamp::now());
+    let response = idp.build_response_template(&params).unwrap();
+    let assertion = response.assertion.unwrap();
+    assert_eq!(
+        assertion.authn_statements[0].authn_instant,
+        params.authn_instant.map(|t| t.min(response.issue_instant))
+    );
+    idp.sign_authn_response(&params.authn_instant(Timestamp::now()))
+        .unwrap();
+}
+
+#[test]
+fn system_clock_normalizes_only_authentication_in_the_current_millisecond() {
+    let raw_now: Timestamp = "2026-06-01T12:00:00.123600Z".parse().unwrap();
+    let issue: Timestamp = "2026-06-01T12:00:00.123Z".parse().unwrap();
+    let same_ms: Timestamp = "2026-06-01T12:00:00.123400Z".parse().unwrap();
+    let earlier: Timestamp = "2026-06-01T12:00:00.122999Z".parse().unwrap();
+    let future: Timestamp = "2026-06-01T12:00:00.123601Z".parse().unwrap();
+    let params = AuthnResponseParams::new(ISSUER, "urn:sp", "https://sp.example.com/acs", "alice");
+    for (authn, expected) in [(earlier, earlier), (same_ms, issue), (raw_now, issue)] {
+        let (normalized, issued) = params.authn_instant(authn).at_system_time(raw_now).unwrap();
+        assert_eq!(issued, issue);
+        assert_eq!(normalized.authn_instant, Some(expected));
+    }
+    assert!(matches!(
+        params.authn_instant(future).at_system_time(raw_now),
+        Err(Error::AuthnInstantInFuture)
+    ));
+    let idp = test_idp_from_fixtures();
+    assert!(matches!(
+        idp.build_response_template_at(&params.authn_instant(same_ms), issue),
+        Err(Error::AuthnInstantInFuture)
+    ));
+}
+
+#[test]
+fn response_authn_instant_can_precede_but_not_follow_issue_instant() {
+    let now: Timestamp = "2026-06-01T12:00:00.123456Z".parse().unwrap();
+    let earlier = now.checked_sub(SignedDuration::from_hours(1)).unwrap();
+    let idp = test_idp_from_fixtures();
+    let params = AuthnResponseParams::new(ISSUER, "urn:sp", "https://sp.example.com/acs", "alice");
+    for (params, expected) in [
+        (params, now),
+        (params.authn_instant(now), now),
+        (params.authn_instant(earlier), earlier),
+    ] {
+        let response = idp.build_response_template_at(&params, now).unwrap();
+        let assertion = response.assertion.unwrap();
+        assert_eq!(response.issue_instant, now);
+        assert_eq!(assertion.issue_instant, now);
+        assert_eq!(assertion.conditions.unwrap().not_before, Some(now));
+        assert_eq!(assertion.authn_statements[0].authn_instant, Some(expected));
+    }
+    let future = now.checked_add(SignedDuration::from_nanos(1)).unwrap();
+    assert!(matches!(
+        idp.sign_authn_response_at(&params.authn_instant(future), now),
+        Err(Error::AuthnInstantInFuture)
+    ));
+}
+
+#[test]
+fn active_sp_signing_preferences_apply_at_request_and_idp_initiated_selection_time() {
+    let now: Timestamp = "2020-06-01T12:00:00Z".parse().unwrap();
+    let expiry = now.checked_add(SignedDuration::from_secs(1)).unwrap();
+    let end = expiry.checked_add(SignedDuration::from_secs(1)).unwrap();
+    let xml = format!(
+        r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.com" validUntil="{end}">
+      <md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}" WantAssertionsSigned="false">
+        <md:AssertionConsumerService Binding=" {HTTP_POST_BINDING} " Location=" https://sp.example.com/acs " index="65535"/>
+      </md:SPSSODescriptor>
+      <md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}" WantAssertionsSigned="true" AuthnRequestsSigned="true" validUntil="{expiry}"/>
+      <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:1.1:protocol" WantAssertionsSigned="true" AuthnRequestsSigned="true"/>
+    </md:EntityDescriptor>"#
+    );
+    let sp = SpMetadata::from_xml(&xml).unwrap();
+    assert!(sp.wants_assertions_signed_at(now).unwrap());
+    assert!(sp.authn_requests_signed_at(now).unwrap());
+    assert!(!sp.wants_assertions_signed_at(expiry).unwrap());
+    assert!(!sp.authn_requests_signed_at(expiry).unwrap());
+    assert_eq!(
+        sp.acs_for_request_params_at(
+            None,
+            Some("\nhttps://sp.example.com/acs\t"),
+            Some(&format!(" {HTTP_POST_BINDING}\r")),
+            now
+        )
+        .unwrap()
+        .index,
+        u16::MAX
+    );
+    let params = AuthnResponseParams::for_sp_at(ISSUER, &sp, "alice", now).unwrap();
+    assert_eq!(params.issuer, ISSUER);
+    assert_eq!(params.subject_name_id, "alice");
+    assert_eq!(params.signing, ResponseSigning::ResponseAndAssertion);
+    assert_eq!(params.acs_url, "https://sp.example.com/acs");
+    let idp = test_idp_from_fixtures();
+    let response = idp.build_response_template_at(&params, now).unwrap();
+    assert!(response.signature.is_some());
+    assert!(response.assertion.unwrap().signature.is_some());
+    assert_eq!(
+        AuthnResponseParams::for_sp_at(ISSUER, &sp, "alice", expiry)
+            .unwrap()
+            .signing,
+        ResponseSigning::Response
+    );
+    assert!(matches!(
+        AuthnResponseParams::for_sp_at(ISSUER, &sp, "alice", end),
+        Err(Error::MetadataExpired { .. })
+    ));
+    assert!(matches!(
+        sp.authn_requests_signed_at(end),
+        Err(Error::MetadataExpired { .. })
+    ));
+    assert!(matches!(
+        sp.wants_assertions_signed_at(end),
+        Err(Error::MetadataExpired { .. })
+    ));
+
+    let request_xml = sample_redirect_authn_request_xml(now);
+    let request = UnverifiedAuthnRequest::from_xml(&request_xml).unwrap();
+    let signed =
+        crate::AuthnRequestSignExt::to_signed_xml(request.unverified_request(), idp.credentials())
+            .unwrap();
+    assert!(matches!(
+        request.clone().validate_unsigned_at(&sp, DESTINATION, now),
+        Err(Error::UnsignedRequestNotAllowed)
+    ));
+    assert!(
+        request
+            .validate_unsigned_at(&sp, DESTINATION, expiry)
+            .is_ok()
+    );
+    let validated = UnverifiedAuthnRequest::from_xml(&signed)
+        .unwrap()
+        .verify_with_cert(idp.certificate(), idp.signature_policy())
+        .unwrap()
+        .validate_at(
+            &sp,
+            DESTINATION,
+            samael_core::timing::TimingPolicy::default(),
+            now,
+        )
+        .unwrap();
+    assert!(validated.is_signed());
+    assert_eq!(validated.signing_cert_index(), None);
+    assert_eq!(validated.acs_url(), params.acs_url);
+    assert_eq!(validated.acs_binding(), HTTP_POST_BINDING);
+    let params = AuthnResponseParams::for_request(ISSUER, &validated, "alice");
+    assert_eq!(params.signing, ResponseSigning::ResponseAndAssertion);
+    let response = idp
+        .build_response_template_at(&params.signing(ResponseSigning::Response), now)
+        .unwrap();
+    assert!(response.signature.is_some());
+    assert!(response.assertion.unwrap().signature.is_none());
+}
+
+#[test]
+fn requested_attributes_use_only_the_selected_active_service() {
+    let xml = format!(
+        r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:sp">
+      <md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}" validUntil="2020-01-01T00:00:00Z">
+        <md:AttributeConsumingService index="65535" isDefault="true">
+          <md:RequestedAttribute Name="expired" isRequired="true"/>
+        </md:AttributeConsumingService>
+      </md:SPSSODescriptor>
+      <md:SPSSODescriptor protocolSupportEnumeration="{SAML_PROTOCOL_NS}">
+        <md:AttributeConsumingService index="65535">
+          <md:RequestedAttribute Name="mail" FriendlyName="Email" NameFormat="urn:basic" isRequired="true"/>
+          <md:RequestedAttribute Name="optional"/>
+        </md:AttributeConsumingService>
+        <md:AttributeConsumingService index="3" isDefault="true">
+          <md:RequestedAttribute Name="uid" isRequired="true"/>
+        </md:AttributeConsumingService>
+      </md:SPSSODescriptor>
+    </md:EntityDescriptor>"#
+    );
+    let sp = SpMetadata::from_xml(&xml).unwrap();
+    let now = "2020-01-01T00:00:00Z".parse().unwrap();
+    let mut request = AuthnRequest::default();
+    assert_eq!(
+        sp.attribute_consuming_service(None).unwrap().unwrap().index,
+        3
+    );
+    assert_eq!(
+        sp.required_attributes_for_request(&request).unwrap(),
+        sp.required_attributes().unwrap()
+    );
+    assert_eq!(
+        sp.required_attributes_for_request_at(&request, now)
+            .unwrap()[0]
+            .name,
+        "uid"
+    );
+    request.attribute_consuming_service_index = Some(u16::MAX);
+    assert_eq!(
+        sp.attribute_consuming_service_at(Some(u16::MAX), now)
+            .unwrap()
+            .unwrap()
+            .index,
+        u16::MAX
+    );
+    let attrs = sp
+        .required_attributes_for_request_at(&request, now)
+        .unwrap();
+    assert_eq!(attrs.len(), 1);
+    let attr = ResponseAttribute::from_required(&attrs[0], "alice@example.com");
+    assert_eq!(attr.name(), "mail");
+    assert_eq!(attr.format(), Some("urn:basic"));
+    assert_eq!(attr.friendly_name(), Some("Email"));
+    request.attribute_consuming_service_index = Some(4);
+    assert_eq!(sp.attribute_consuming_service(Some(4)).unwrap(), None);
+    assert!(
+        sp.required_attributes_for_request(&request)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn unsigned_post_and_redirect_validate_without_a_certificate_or_destination() {
+    let now = now_millis();
+    let sp = sp_metadata_with_certs(&[]);
+    let xml = sample_redirect_authn_request_xml(now);
+    let with_dest = UnverifiedAuthnRequest::from_xml(&xml).unwrap();
+    let validated = with_dest
+        .clone()
+        .validate_unsigned(&sp, DESTINATION)
+        .unwrap();
+    assert!(!validated.is_redirect());
+    assert!(!validated.is_signed());
+    assert_eq!(validated.signing_cert(), None);
+    assert_eq!(validated.signing_cert_index(), None);
+    assert_eq!(validated.request_id(), "_req_redirect_1");
+    assert!(!validated.force_authn());
+    assert!(!validated.is_passive());
+    assert_eq!(validated.name_id_policy(), None);
+    assert_eq!(validated.requested_authn_context(), None);
+    assert_eq!(validated.acs_url(), "https://sp.example.com/acs");
+    assert!(matches!(
+        with_dest.validate_unsigned_at(&sp, "https://idp.example.com/other", now),
+        Err(Error::DestinationMismatch)
+    ));
+    let omitted = xml.replace(&format!(r#" Destination="{DESTINATION}""#), "");
+    let encoded = samael_core::cert_encoding::encode_base64_compact(omitted.as_bytes());
+    let post = UnverifiedAuthnRequest::from_post(&encoded).unwrap();
+    let validated_post = post.validate_unsigned_at(&sp, DESTINATION, now).unwrap();
+    assert_eq!(validated_post.destination, None);
+    assert_eq!(validated_post.raw_relay_state(), None);
+    let payload = encode_redirect_param(omitted.as_bytes());
+    let query = format!("SAMLRequest={payload}&RelayState=next%2Fpage");
+    let redirect = UnverifiedAuthnRequest::from_redirect_query(&query).unwrap();
+    let validated = redirect
+        .validate_unsigned_at(&sp, DESTINATION, now)
+        .unwrap();
+    assert!(!validated.is_signed());
+    assert!(validated.is_redirect());
+    assert_eq!(validated.raw_relay_state(), Some("next%2Fpage"));
+    assert_eq!(validated.sp_entity_id(), sp.entity_id());
+    assert_eq!(validated.into_request(), validated_post.into_request());
+    for partial in ["SigAlg=ignored", "Signature=ignored"] {
+        let query = format!("{query}&{partial}");
+        let request = UnverifiedAuthnRequest::from_redirect_query(&query).unwrap();
+        assert!(matches!(
+            request.validate_unsigned_at(&sp, DESTINATION, now),
+            Err(Error::SignatureVerificationRequired)
+        ));
+    }
+}
+
+#[test]
+fn unsigned_requests_honor_custom_issue_delay_and_skew() {
+    use samael_core::timing::TimingPolicy;
+
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let sp = sp_metadata_with_certs(&[]);
+    let timing =
+        TimingPolicy::new(SignedDuration::from_secs(10), SignedDuration::from_secs(2)).unwrap();
+    let validate = |offset| {
+        let issued = now.checked_add(SignedDuration::from_secs(offset)).unwrap();
+        let xml = sample_redirect_authn_request_xml(issued);
+        UnverifiedAuthnRequest::from_xml(&xml)
+            .unwrap()
+            .validate_unsigned_with_timing_at(&sp, DESTINATION, timing, now)
+    };
+    assert!(matches!(validate(-13), Err(Error::RequestExpired)));
+    assert!(!validate(-12).unwrap().is_signed());
+    assert!(!validate(2).unwrap().is_signed());
+    assert!(matches!(validate(3), Err(Error::RequestIssuedInFuture)));
+}
+
+#[test]
+fn unsigned_requests_enforce_semantics_and_reject_invalid_entity_issuers_and_subjects() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let sp = sp_metadata_with_certs(&[]);
+    let xml = sample_redirect_authn_request_xml(now);
+    let validate = |input: &str| {
+        UnverifiedAuthnRequest::from_xml(input)
+            .unwrap()
+            .validate_unsigned_at(&sp, DESTINATION, now)
+    };
+    for qualifier in ["NameQualifier", "SPNameQualifier", "SPProvidedID"] {
+        for format in [
+            String::new(),
+            format!(r#" Format="{}""#, samael_core::ns::NAMEID_FORMAT_ENTITY),
+        ] {
+            let qualified = xml.replace(
+                "<saml2:Issuer>",
+                &format!(r#"<saml2:Issuer{format} {qualifier}="bad">"#),
+            );
+            assert!(
+                matches!(validate(&qualified), Err(Error::InvalidIssuerQualifier)),
+                "{qualified}"
+            );
+        }
+    }
+    let with_confirmation = xml.replace("</saml2p:AuthnRequest>", r#"<saml2:Subject><saml2:SubjectConfirmation Method="urn:test"/></saml2:Subject></saml2p:AuthnRequest>"#);
+    assert!(matches!(
+        validate(&with_confirmation),
+        Err(Error::UnexpectedSubjectConfirmation)
+    ));
+    assert!(matches!(
+        validate(&xml.replace("Version=\"2.0\"", "Version=\"1.0\"")),
+        Err(Error::InvalidProtocolVersion(_))
+    ));
+    assert!(matches!(
+        validate(&xml.replace("https://sp.example.com</", "urn:other</")),
+        Err(Error::IssuerMismatch)
+    ));
+    assert!(matches!(
+        validate(&xml.replace("https://sp.example.com/acs", "https://sp.example.com/other")),
+        Err(Error::InvalidAcsUrl)
+    ));
+    assert!(matches!(
+        validate(&sample_redirect_authn_request_xml(Timestamp::UNIX_EPOCH)),
+        Err(Error::RequestExpired)
+    ));
+    for invalid in ["", "1id", "not valid", "foo:bar"] {
+        let invalid_xml = xml.replace("_req_redirect_1", invalid);
+        assert!(matches!(
+            validate(&invalid_xml),
+            Err(Error::InvalidRequestId)
+        ));
+        let query = format!(
+            "SAMLRequest={}",
+            encode_redirect_param(invalid_xml.as_bytes())
+        );
+        assert!(matches!(
+            UnverifiedAuthnRequest::from_redirect_query(&query)
+                .unwrap()
+                .validate_unsigned_at(&sp, DESTINATION, now),
+            Err(Error::InvalidRequestId)
+        ));
+    }
+}
+
+#[test]
+fn single_step_verification_rejects_unsigned_input_and_prevents_sp_substitution() {
+    use crate::AuthnRequestSignExt;
+    use samael_core::timing::TimingPolicy;
+    let now = now_millis();
+    let creds = SigningCredentials::new(
+        PrivateKey::from_pem(EC_KEY_PEM).unwrap(),
+        Certificate::from_der(EC_CERT_DER).unwrap(),
+    )
+    .unwrap();
+    let sp = sp_metadata_with_certs(&[creds.certificate()]);
+    let xml = sample_redirect_authn_request_xml(now);
+    let unsigned = UnverifiedAuthnRequest::from_xml(&xml).unwrap();
+    let signed = unsigned.unverified_request().to_signed_xml(&creds).unwrap();
+    assert!(matches!(
+        unsigned.verify_and_validate_at(&sp, DESTINATION, now),
+        Err(Error::NoSignature)
+    ));
+    let encoded = samael_core::cert_encoding::encode_base64_compact(signed.as_bytes());
+    let post = || UnverifiedAuthnRequest::from_post(&encoded).unwrap();
+    let policy = SignaturePolicy::default();
+    let validated = post().verify_and_validate(&sp, DESTINATION).unwrap();
+    assert_eq!(
+        post()
+            .verify_and_validate_at(&sp, DESTINATION, now)
+            .unwrap(),
+        validated
+    );
+    assert_eq!(
+        post()
+            .verify_and_validate_with_policy_at(&sp, DESTINATION, &policy, now)
+            .unwrap(),
+        validated
+    );
+    assert!(validated.is_signed());
+    assert_eq!(validated.signing_cert_index(), Some(0));
+    assert_eq!(validated.signing_cert(), sp.signing_cert(0));
+    assert!(matches!(
+        post().validate_unsigned(&sp, DESTINATION),
+        Err(Error::SignatureVerificationRequired)
+    ));
+    let too_small = SignaturePolicy::default().with_max_xml_bytes(signed.len() - 1);
+    assert!(matches!(
+        post().verify_and_validate_with_policy_at(&sp, DESTINATION, &too_small, now),
+        Err(Error::Crypto(CryptoError::InputTooLarge { .. }))
+    ));
+    let invalid_xml = signed.replacen("_req_redirect_1", "1bad", 1);
+    let invalid = UnverifiedAuthnRequest::from_post(
+        &samael_core::cert_encoding::encode_base64_compact(invalid_xml.as_bytes()),
+    )
+    .unwrap();
+    assert!(matches!(
+        invalid
+            .clone()
+            .verify_and_validate_at(&sp, DESTINATION, now),
+        Err(Error::InvalidRequestId)
+    ));
+    assert!(matches!(
+        invalid.verify_self_signed(&policy),
+        Err(Error::InvalidRequestId)
+    ));
+
+    // The issuer matches the validation SP, but the signer was trusted for another entity.
+    let mut other = sp.entity_descriptor().clone();
+    other.entity_id = "urn:other".to_owned();
+    let other_sp = SpMetadata::from_descriptor(other).unwrap();
+    let verified = post().verify_with_sp_at(&other_sp, &policy, now).unwrap();
+    assert!(matches!(
+        verified.validate_at(&sp, DESTINATION, TimingPolicy::default(), now),
+        Err(Error::VerifiedSpMismatch)
+    ));
+
+    for (xml, expected_ok) in [
+        (xml.clone(), true),
+        (
+            xml.replace(&format!(r#" Destination="{DESTINATION}""#), ""),
+            false,
+        ),
+    ] {
+        let url = format!(
+            "{DESTINATION}?SAMLRequest={}",
+            encode_redirect_param(xml.as_bytes())
+        );
+        let signed = samael_crypto::sign_url(&url, creds.private_key()).unwrap();
+        let request = UnverifiedAuthnRequest::from_redirect_url(&signed).unwrap();
+        assert!(matches!(
+            request.clone().validate_unsigned_at(&sp, DESTINATION, now),
+            Err(Error::SignatureVerificationRequired)
+        ));
+        let result = request.verify_and_validate_at(&sp, DESTINATION, now);
+        if expected_ok {
+            let validated = result.unwrap();
+            assert!(validated.is_signed() && validated.is_redirect());
+            assert_eq!(validated.signing_cert_index(), Some(0));
+        } else {
+            assert!(matches!(result, Err(Error::DestinationMismatch)));
+        }
+    }
+}
+
+#[test]
+fn redirect_saml_encoding_requires_strictly_decoded_deflate_uri() {
+    let xml = sample_redirect_authn_request_xml(now_millis());
+    let payload = encode_redirect_param(xml.as_bytes());
+    let uri = "urn:oasis:names:tc:SAML:2.0:bindings:URL-Encoding:DEFLATE";
+    let encoded = samael_core::url::rfc3986_percent_encode(uri);
+    for value in [uri, encoded.as_str()] {
+        let query = format!("SAMLRequest={payload}&SAMLEncoding={value}");
+        assert!(UnverifiedAuthnRequest::from_redirect_query(&query).is_ok());
+    }
+    for value in [
+        "",
+        "DEFLATE",
+        "urn:other",
+        "%ZZ",
+        "%FF",
+        &format!("{encoded}%20"),
+    ] {
+        let query = format!("SAMLRequest={payload}&SAMLEncoding={value}");
+        assert!(
+            matches!(
+                UnverifiedAuthnRequest::from_redirect_query(&query),
+                Err(Error::RedirectVerification(_))
+            ),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn metadata_and_response_limit_trimmed_entity_ids_by_character() {
+    let idp = test_idp_from_fixtures();
+    let sp = sp_metadata_with_certs(&[]);
+    let mut descriptor = sp.entity_descriptor().clone();
+    let at_limit = format!(" \t{}\r\n", "é".repeat(1024));
+    let over_limit = "é".repeat(1025);
+    descriptor.entity_id.clone_from(&at_limit);
+    let sp = SpMetadata::from_descriptor(descriptor.clone()).unwrap();
+    assert_eq!(sp.entity_id().chars().count(), 1024);
+    descriptor.entity_id.clone_from(&over_limit);
+    assert!(matches!(
+        SpMetadata::from_descriptor(descriptor),
+        Err(Error::EntityIdTooLong {
+            actual: 1025,
+            max: 1024
+        })
+    ));
+
+    let build = |issuer: &str, audience: &str| {
+        let params =
+            AuthnResponseParams::new(issuer, audience, "https://sp.example.com/acs", "alice");
+        idp.build_response_template_at(&params, Timestamp::UNIX_EPOCH)
+    };
+    build(&at_limit, &at_limit).unwrap();
+    for result in [build(&over_limit, &at_limit), build(&at_limit, &over_limit)] {
+        assert!(matches!(
+            result,
+            Err(Error::EntityIdTooLong {
+                actual: 1025,
+                max: 1024
+            })
+        ));
+    }
+}
+
+#[test]
+fn response_limits_only_persistent_and_transient_name_ids_by_character() {
+    let idp = test_idp_from_fixtures();
+    let build = |name: &str, format: &str| {
+        let params = AuthnResponseParams::new(ISSUER, "urn:sp", "https://sp.example.com/acs", name)
+            .name_id_format(format);
+        idp.build_response_template_at(&params, Timestamp::UNIX_EPOCH)
+    };
+    for format in [NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT] {
+        let format = format!("\t{format} ");
+        build(&format!(" {}\r\n", "é".repeat(256)), &format).unwrap();
+        assert!(matches!(
+            build(&"é".repeat(257), &format),
+            Err(Error::InvalidConfiguration(_))
+        ));
+    }
+    for format in [
+        DEFAULT_NAME_ID_FORMAT,
+        "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+    ] {
+        build(&"é".repeat(300), format).unwrap();
+    }
+    assert!(matches!(
+        build("alice", &format!(" {NAMEID_FORMAT_ENCRYPTED}\r\n")),
+        Err(Error::InvalidConfiguration(_))
+    ));
+}
+
+#[test]
+fn response_fulfills_name_id_policy_and_exact_class_refs() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let idp = test_idp_from_fixtures();
+    let sp = sp_metadata_with_certs(&[]);
+    let request = sample_redirect_authn_request_xml(now).replace(
+        " Version=",
+        r#" ForceAuthn="true" IsPassive="true" Version="#,
+    );
+    let validate = |constraints: &str| {
+        let xml = request.replace(
+            "</saml2p:AuthnRequest>",
+            &format!("{constraints}</saml2p:AuthnRequest>"),
+        );
+        UnverifiedAuthnRequest::from_xml(&xml)
+            .unwrap()
+            .validate_unsigned_at(&sp, DESTINATION, now)
+            .unwrap()
+    };
+    let email = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
+    for comparison in ["", r#" Comparison="exact""#] {
+        let validated = validate(&format!(
+            r#"
+            <saml2p:NameIDPolicy Format="{email}"/>
+            <saml2p:RequestedAuthnContext{comparison}>
+              <saml2:AuthnContextClassRef>urn:class:a</saml2:AuthnContextClassRef>
+              <saml2:AuthnContextClassRef>urn:class:b</saml2:AuthnContextClassRef>
+            </saml2p:RequestedAuthnContext>"#
+        ));
+        assert!(validated.force_authn());
+        assert!(validated.is_passive());
+        assert_eq!(
+            validated.name_id_policy().unwrap().format.as_deref(),
+            Some(email)
+        );
+        assert_eq!(validated.requested_authn_context().unwrap().refs().len(), 2);
+        let params = AuthnResponseParams::for_request(ISSUER, &validated, "alice@example.com");
+        assert_eq!(params.signing, ResponseSigning::Response);
+        assert!(matches!(
+            idp.build_response_template_at(&params.authn_context_class_ref("urn:class:a"), now),
+            Err(Error::NameIdFormatMismatch)
+        ));
+        let params = params.name_id_format(email);
+        assert!(matches!(
+            idp.sign_authn_response_at(&params, now),
+            Err(Error::AuthnContextMismatch)
+        ));
+        for class in ["urn:class:a", "urn:class:b"] {
+            let response = idp
+                .build_response_template_at(&params.authn_context_class_ref(class), now)
+                .unwrap();
+            let assertion = response.assertion.unwrap();
+            assert_eq!(
+                assertion.authn_statements[0]
+                    .authn_context
+                    .as_ref()
+                    .unwrap()
+                    .authn_context_class_ref
+                    .as_deref(),
+                Some(class)
+            );
+            assert_eq!(
+                assertion
+                    .subject
+                    .unwrap()
+                    .name_id
+                    .unwrap()
+                    .format
+                    .as_deref(),
+                Some(email)
+            );
+        }
+    }
+
+    for comparison in ["", r#" Comparison="exact""#] {
+        let validated = validate(&format!(
+            r#"<saml2p:RequestedAuthnContext{comparison}>
+              <saml2:AuthnContextDeclRef>urn:decl:a</saml2:AuthnContextDeclRef>
+            </saml2p:RequestedAuthnContext>"#
+        ));
+        let params = AuthnResponseParams::for_request(ISSUER, &validated, "alice")
+            .authn_context_class_ref("urn:decl:a");
+        assert!(matches!(
+            idp.build_response_template_at(&params, now),
+            Err(Error::AuthnContextMismatch)
+        ));
+    }
+
+    for policy in [
+        format!(r#"<saml2p:NameIDPolicy Format=" {NAMEID_FORMAT_ENCRYPTED} "/>"#),
+        r#"<saml2p:NameIDPolicy SPNameQualifier="urn:affiliation"/>"#.to_owned(),
+    ] {
+        let validated = validate(&policy);
+        let params = AuthnResponseParams::for_request(ISSUER, &validated, "alice");
+        assert!(matches!(
+            idp.build_response_template_at(&params, now),
+            Err(Error::NameIdPolicyMismatch)
+        ));
+    }
+
+    // Non-exact comparisons need the caller's own policy.
+    let validated = validate(&format!(
+        r#"<saml2p:NameIDPolicy Format="{DEFAULT_NAME_ID_FORMAT}" SPNameQualifier=" "/>
+        <saml2p:RequestedAuthnContext Comparison="minimum">
+          <saml2:AuthnContextClassRef>urn:class:a</saml2:AuthnContextClassRef>
+        </saml2p:RequestedAuthnContext>"#
+    ));
+    let params = AuthnResponseParams::for_request(ISSUER, &validated, "alice@example.com")
+        .name_id_format(email);
+    idp.build_response_template_at(&params, now).unwrap();
 }

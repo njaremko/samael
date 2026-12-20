@@ -11,9 +11,9 @@ use samael::crypto::XMLENC_RSA_1_5;
 #[cfg(feature = "sha1")]
 use samael::crypto::XMLENC_RSA_OAEP_MGF1P;
 use samael::crypto::{
-    CertificateParams, ContentEncryptionAlgorithm, KeySpec, MgfAlgorithm, TRANSFORM_ENVELOPED,
-    TRANSFORM_EXCL_C14N, TRANSFORM_EXCL_C14N_WITH_COMMENTS, TRANSFORM_INCL_C14N,
-    TRANSFORM_INCL_C14N_WITH_COMMENTS, XMLENC_ELEMENT_TYPE, XMLENC_RSA_OAEP,
+    ContentEncryptionAlgorithm, TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N,
+    TRANSFORM_EXCL_C14N_WITH_COMMENTS, TRANSFORM_INCL_C14N, TRANSFORM_INCL_C14N_WITH_COMMENTS,
+    XMLENC_ELEMENT_TYPE, XMLENC_RSA_OAEP, sign_xml, verify_and_extract_signed,
 };
 use samael::prelude::*;
 
@@ -34,7 +34,8 @@ const EC_CERT_DER: &[u8] = include_bytes!(concat!(
     "/test_vectors/ec_cert.der",
 ));
 
-const SAML_ID_ATTRS: &[&str] = &[
+const ID_ATTR_ELEMENTS: &[&str] = &[
+    "Document",
     "urn:oasis:names:tc:SAML:2.0:protocol:Response",
     "urn:oasis:names:tc:SAML:2.0:assertion:Assertion",
     "urn:oasis:names:tc:SAML:2.0:protocol:AuthnRequest",
@@ -104,8 +105,8 @@ fn xmlsec1_sign(
         .arg(key_pem)
         .arg("--output")
         .arg(&output_path);
-    for attr in SAML_ID_ATTRS {
-        cmd.arg("--id-attr:ID").arg(attr);
+    for element in ID_ATTR_ELEMENTS {
+        cmd.arg("--id-attr:ID").arg(element);
     }
     if let Some(xpath) = node_xpath {
         cmd.arg("--node-xpath").arg(xpath);
@@ -142,8 +143,8 @@ fn xmlsec1_verify_raw(
         // xmlsec1 1.3+ suppresses the `--store-references` PreDigest dump without `--verbose`.
         cmd.arg("--store-references").arg("--verbose");
     }
-    for attr in SAML_ID_ATTRS {
-        cmd.arg("--id-attr:ID").arg(attr);
+    for element in ID_ATTR_ELEMENTS {
+        cmd.arg("--id-attr:ID").arg(element);
     }
     if let Some(xpath) = node_xpath {
         cmd.arg("--node-xpath").arg(xpath);
@@ -331,9 +332,8 @@ fn samael_sign_verified_by_xmlsec1_rsa_and_ecdsa() {
         inclusive_prefixes: None,
     }
     .render();
-    let empty_uri_tmpl = format!(
-        r#"<?before-pi?><saml2p:AuthnRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="req-empty" Version="2.0" IssueInstant="2025-01-01T00:00:00Z">{empty_uri_sig}</saml2p:AuthnRequest><?after-pi?>"#
-    );
+    let empty_uri_tmpl =
+        format!(r#"<?before-pi?><Document ID="req-empty">{empty_uri_sig}</Document><?after-pi?>"#);
     let empty_uri_signed = sign_xml(&empty_uri_tmpl, &rsa_key, &policy).unwrap();
     xmlsec1_verify_raw(
         &dir,
@@ -567,7 +567,7 @@ fn samael_sign_verified_by_xmlsec1_rsa_and_ecdsa() {
         false,
     );
 
-    let cert_params = CertificateParams::new("idp.example.com", "idp.example.com", 30);
+    let cert_params = CertificateParams::new("idp.example.com", 30);
     for (label, spec, sig_alg, digest_alg) in [
         (
             "ecdsa-p256",
@@ -702,9 +702,7 @@ fn xmlsec1_sign_verified_by_samael() {
         inclusive_prefixes: None,
     }
     .render();
-    let empty_uri_tmpl = format!(
-        r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="r-empty">{empty_uri_sig}</samlp:Response>"#
-    );
+    let empty_uri_tmpl = format!(r#"<Document ID="r-empty">{empty_uri_sig}</Document>"#);
     let empty_uri_signed = xmlsec1_sign(&dir, "empty-uri", &empty_uri_tmpl, &rsa_key_pem, None);
     assert!(
         verify_and_extract_signed(&empty_uri_signed, std::slice::from_ref(&rsa_cert), &policy)
@@ -712,7 +710,8 @@ fn xmlsec1_sign_verified_by_samael() {
             .root_was_signed()
     );
 
-    // 4. Single-transform [enveloped-signature] with unused namespace (implicit Inclusive C14N).
+    // 4. Single-transform [enveloped-signature] with unused namespace (implicit Inclusive C14N;
+    // requires explicit Inclusive C14N opt-in under Wave 2 policy).
     let single_sig = SigTemplate {
         uri: "#r-single",
         sig_alg: SignatureAlgorithm::RsaSha256,
@@ -726,9 +725,19 @@ fn xmlsec1_sign_verified_by_samael() {
         r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:unused="urn:example:unused" ID="r-single">{single_sig}</samlp:Response>"#
     );
     let single_signed = xmlsec1_sign(&dir, "single-transform", &single_tmpl, &rsa_key_pem, None);
-    let single_verified =
-        verify_and_extract_signed(&single_signed, std::slice::from_ref(&rsa_cert), &policy)
-            .unwrap();
+    assert!(matches!(
+        verify_and_extract_signed(&single_signed, std::slice::from_ref(&rsa_cert), &policy),
+        Err(CryptoError::TransformNotAllowed { ref transform }) if transform == TRANSFORM_INCL_C14N
+    ));
+    let incl_policy = policy
+        .clone()
+        .allow_canonicalization_algorithm(C14nAlgorithm::Inclusive);
+    let single_verified = verify_and_extract_signed(
+        &single_signed,
+        std::slice::from_ref(&rsa_cert),
+        &incl_policy,
+    )
+    .unwrap();
     assert!(
         single_verified
             .xml()
@@ -777,9 +786,6 @@ fn xmlsec1_sign_verified_by_samael() {
         verify_and_extract_signed(&incl_cm_signed, std::slice::from_ref(&rsa_cert), &policy),
         Err(CryptoError::TransformNotAllowed { .. })
     ));
-    let incl_policy = policy
-        .clone()
-        .allow_canonicalization_algorithm(C14nAlgorithm::Inclusive);
     assert!(
         verify_and_extract_signed(
             &incl_cm_signed,
@@ -838,7 +844,7 @@ fn xmlsec1_sign_verified_by_samael() {
     ));
 
     // 7. ECDSA P-384 and P-521 signed by xmlsec1 and verified by samael.
-    let cert_params = CertificateParams::new("idp.example.com", "idp.example.com", 30);
+    let cert_params = CertificateParams::new("idp.example.com", 30);
     for (label, spec, sig_alg, digest_alg) in [
         (
             "ec-p384",
@@ -885,18 +891,23 @@ fn c14n_byte_for_byte_matches_xmlsec1_store_references() {
     let (rsa_key, rsa_cert) = rsa_3072_fixture();
     let (key_pem, cert_pem) = write_key_and_cert(&dir, "rsa", &rsa_key, &rsa_cert);
 
+    let verify_against_xmlsec1 =
+        |name: &str, signed: &str, verify_policy: &SignaturePolicy| -> String {
+            let (stdout, stderr) = xmlsec1_verify_raw(&dir, name, signed, &cert_pem, None, true);
+            let expected = extract_pre_digest(name, &stdout, &stderr);
+            let verified =
+                verify_and_extract_signed(signed, std::slice::from_ref(&rsa_cert), verify_policy)
+                    .unwrap_or_else(|err| panic!("samael failed to verify `{name}`: {err}"));
+            assert_eq!(
+                verified.xml(),
+                expected,
+                "canonical pre-digest mismatch for `{name}`"
+            );
+            verified.into_xml()
+        };
     let check_case = |name: &str, template: &str| -> String {
         let signed = xmlsec1_sign(&dir, name, template, &key_pem, None);
-        let (stdout, stderr) = xmlsec1_verify_raw(&dir, name, &signed, &cert_pem, None, true);
-        let expected = extract_pre_digest(name, &stdout, &stderr);
-        let verified = verify_and_extract_signed(&signed, std::slice::from_ref(&rsa_cert), &policy)
-            .unwrap_or_else(|err| panic!("samael failed to verify `{name}`: {err}"));
-        assert_eq!(
-            verified.xml(),
-            expected,
-            "canonical pre-digest mismatch for `{name}`"
-        );
-        verified.into_xml()
+        verify_against_xmlsec1(name, &signed, &policy)
     };
 
     let excl_sig = |uri: &'static str, prefixes: Option<&'static str>| {
@@ -938,20 +949,17 @@ fn c14n_byte_for_byte_matches_xmlsec1_store_references() {
     assert_ne!(without_default, with_default);
 
     // 3. `URI=""` with outside-root PIs vs `URI="#id"`.
-    let pi_empty_uri = check_case(
-        "outside-root-pi-empty-uri",
-        &format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<?before-pi hello?>\n<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"r-pi\">{}<samlp:Item><?empty-pi?></samlp:Item></samlp:Response>\n<?after-pi world?>",
-            excl_sig("", None),
-        ),
-    );
-    let pi_id_uri = check_case(
-        "outside-root-pi-id-uri",
-        &format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<?before-pi hello?>\n<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"r-pi\">{}<samlp:Item><?empty-pi?></samlp:Item></samlp:Response>\n<?after-pi world?>",
-            excl_sig("#r-pi", None),
-        ),
-    );
+    let pi_template = |uri| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<?before-pi hello?>
+<Document ID="r-pi">{}<Item><?empty-pi?></Item></Document>
+<?after-pi world?>"#,
+            excl_sig(uri, None),
+        )
+    };
+    let pi_empty_uri = check_case("outside-root-pi-empty-uri", &pi_template(""));
+    let pi_id_uri = check_case("outside-root-pi-id-uri", &pi_template("#r-pi"));
     assert!(pi_empty_uri.starts_with("<?before-pi hello?>\n"));
     assert!(pi_empty_uri.ends_with("\n<?after-pi world?>"));
     assert!(!pi_id_uri.contains("before-pi"));
@@ -1003,7 +1011,20 @@ fn c14n_byte_for_byte_matches_xmlsec1_store_references() {
     );
 
     // 7. Single-transform `[enveloped-signature]` implicit Inclusive C14N with `xml:*`
-    // inheritance (`xml:lang`, `xml:space`, `xml:base`) and empty `xml:lang=""` shadowing.
+    // inheritance (`xml:lang`, `xml:space`, `xml:base`) and empty `xml:lang=""` shadowing
+    // (rejected under default policy; requires Inclusive C14N opt-in).
+    let incl_policy = policy
+        .clone()
+        .allow_canonicalization_algorithm(C14nAlgorithm::Inclusive);
+    let check_implicit_inclusive_case = |name: &str, template: &str| -> String {
+        let signed = xmlsec1_sign(&dir, name, template, &key_pem, None);
+        assert!(matches!(
+            verify_and_extract_signed(&signed, std::slice::from_ref(&rsa_cert), &policy),
+            Err(CryptoError::TransformNotAllowed { ref transform })
+                if transform == TRANSFORM_INCL_C14N
+        ));
+        verify_against_xmlsec1(name, &signed, &incl_policy)
+    };
     let single_sig = SigTemplate {
         uri: "#a-inc",
         sig_alg: SignatureAlgorithm::RsaSha256,
@@ -1013,7 +1034,7 @@ fn c14n_byte_for_byte_matches_xmlsec1_store_references() {
         inclusive_prefixes: None,
     }
     .render();
-    let single_xml = check_case(
+    let single_xml = check_implicit_inclusive_case(
         "single-transform-xml-lang",
         &format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:unused="urn:example:unused" xml:lang="en-US" xml:space="preserve" xml:base="https://idp.example.com/base/" ID="r-inc"><saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="a-inc"><saml:Issuer>https://idp.example.com</saml:Issuer>{single_sig}</saml:Assertion></samlp:Response>"#
@@ -1024,7 +1045,7 @@ fn c14n_byte_for_byte_matches_xmlsec1_store_references() {
     assert!(single_xml.contains(r#"xml:space="preserve""#));
     assert!(single_xml.contains(r#"xmlns:unused="urn:example:unused""#));
 
-    let shadowed_xml = check_case(
+    let shadowed_xml = check_implicit_inclusive_case(
         "single-transform-xml-lang-empty-shadow",
         &format!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xml:lang="en-US" xml:space="preserve" xml:base="https://idp.example.com/base/" ID="r-inc"><saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xml:lang="" ID="a-inc"><saml:Issuer>https://idp.example.com</saml:Issuer>{single_sig}</saml:Assertion></samlp:Response>"#
@@ -1316,7 +1337,7 @@ fn self_signed_certs_verified_by_openssl() {
     let dir = TempDir::new("openssl-cert");
     let now: Timestamp = "2025-06-01T00:00:00Z".parse().unwrap();
     let attime = now.as_second().to_string();
-    let params = CertificateParams::new("idp.example.com", "idp.example.com", 365);
+    let params = CertificateParams::new("idp.example.com", 365);
 
     // `-attime` makes verification deterministic across host clocks; `-check_ss_sig` verifies
     // the self-signature under OpenSSL 3.x (as provided by `samael-xmlsec-diff`).
@@ -1376,12 +1397,12 @@ fn xmlsec1_encrypt_decrypted_by_samael() {
     let (rsa_key, rsa_cert) = rsa_3072_fixture();
     let cert_pem = dir.write("recipient.cert.pem", rsa_cert.to_pem().unwrap());
 
-    let run_case = |label: &str,
-                    session_key: &str,
-                    content_alg: &str,
-                    key_transport_alg: &str,
-                    kt_params: &str,
-                    allow_rsa_1_5: bool| {
+    let encrypt_and_parse = |label: &str,
+                             session_key: &str,
+                             content_alg: &str,
+                             key_transport_alg: &str,
+                             kt_params: &str|
+     -> EncryptedAssertion {
         let template = format!(
             concat!(
                 r#"<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" Type="{XMLENC_ELEMENT_TYPE}">"#,
@@ -1404,15 +1425,29 @@ fn xmlsec1_encrypt_decrypted_by_samael() {
         let encrypted = xmlsec1_encrypt(&dir, label, &template, PAYLOAD, &cert_pem, session_key);
         let encrypted_data = strip_xml_decl(&encrypted);
         let wrapped = format!(
-            r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="_r-enc" Version="2.0" IssueInstant="2025-06-01T00:00:00Z"><saml2:EncryptedAssertion xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion">{encrypted_data}</saml2:EncryptedAssertion></saml2p:Response>"#
+            r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="_r-enc" Version="2.0" IssueInstant="2025-06-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status><saml2:EncryptedAssertion xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion">{encrypted_data}</saml2:EncryptedAssertion></saml2p:Response>"#
         );
-        let ea = wrapped
+        wrapped
             .parse::<Response>()
             .unwrap_or_else(|err| panic!("failed to parse Response for `{label}`: {err}"))
             .encrypted_assertion
-            .unwrap_or_else(|| panic!("missing EncryptedAssertion for `{label}`"));
+            .unwrap_or_else(|| panic!("missing EncryptedAssertion for `{label}`"))
+    };
+
+    let run_case = |label: &str,
+                    session_key: &str,
+                    content_alg: &str,
+                    key_transport_alg: &str,
+                    kt_params: &str| {
+        let ea = encrypt_and_parse(
+            label,
+            session_key,
+            content_alg,
+            key_transport_alg,
+            kt_params,
+        );
         let decrypted = ea
-            .decrypt_to_xml(&rsa_key, allow_rsa_1_5)
+            .decrypt_to_xml(&rsa_key)
             .unwrap_or_else(|err| panic!("samael failed to decrypt `{label}`: {err}"));
         assert_eq!(
             decrypted.as_bytes(),
@@ -1437,7 +1472,6 @@ fn xmlsec1_encrypt_decrypted_by_samael() {
             ContentEncryptionAlgorithm::Aes256Cbc.uri(),
             XMLENC_RSA_OAEP_MGF1P,
             "",
-            false,
         );
         let oaep_sha1_params = oaep_params(DigestAlgorithm::Sha1, MgfAlgorithm::Mgf1Sha1);
         run_case(
@@ -1446,7 +1480,6 @@ fn xmlsec1_encrypt_decrypted_by_samael() {
             ContentEncryptionAlgorithm::Aes128Gcm.uri(),
             XMLENC_RSA_OAEP,
             &oaep_sha1_params,
-            false,
         );
         let oaep_sha256_mgf1_sha1_params =
             oaep_params(DigestAlgorithm::Sha256, MgfAlgorithm::Mgf1Sha1);
@@ -1456,7 +1489,6 @@ fn xmlsec1_encrypt_decrypted_by_samael() {
             ContentEncryptionAlgorithm::Aes128Gcm.uri(),
             XMLENC_RSA_OAEP,
             &oaep_sha256_mgf1_sha1_params,
-            false,
         );
     }
 
@@ -1467,7 +1499,6 @@ fn xmlsec1_encrypt_decrypted_by_samael() {
         ContentEncryptionAlgorithm::Aes128Gcm.uri(),
         XMLENC_RSA_OAEP,
         &oaep_sha256_params,
-        false,
     );
     run_case(
         "aes256-gcm-oaep-sha256",
@@ -1475,16 +1506,29 @@ fn xmlsec1_encrypt_decrypted_by_samael() {
         ContentEncryptionAlgorithm::Aes256Gcm.uri(),
         XMLENC_RSA_OAEP,
         &oaep_sha256_params,
-        false,
     );
 
     #[cfg(feature = "rsa-1-5")]
-    run_case(
-        "aes256-cbc-rsa-1_5",
-        "aes-256",
-        ContentEncryptionAlgorithm::Aes256Cbc.uri(),
-        XMLENC_RSA_1_5,
-        "",
-        true,
-    );
+    {
+        let label = "aes256-cbc-rsa-1_5";
+        let ea = encrypt_and_parse(
+            label,
+            "aes-256",
+            ContentEncryptionAlgorithm::Aes256Cbc.uri(),
+            XMLENC_RSA_1_5,
+            "",
+        );
+        assert!(matches!(
+            ea.decrypt_to_xml(&rsa_key),
+            Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { .. })
+        ));
+        let decrypted = ea
+            .decrypt_to_xml_allowing_rsa_1_5(&rsa_key)
+            .unwrap_or_else(|err| panic!("samael failed to decrypt `{label}`: {err}"));
+        assert_eq!(
+            decrypted.as_bytes(),
+            PAYLOAD.as_bytes(),
+            "decrypted payload mismatch for `{label}`"
+        );
+    }
 }

@@ -177,6 +177,17 @@ pub enum KeyAlgorithm {
     EcP521,
 }
 
+impl fmt::Display for KeyAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rsa => "RSA",
+            Self::EcP256 => "ECDSA P-256",
+            Self::EcP384 => "ECDSA P-384",
+            Self::EcP521 => "ECDSA P-521",
+        })
+    }
+}
+
 /// Key generation parameters for [`PrivateKey::generate`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -470,15 +481,18 @@ impl PrivateKey {
         };
         macro_rules! generate_ec_key {
             ($secret_key:ty, $variant:ident) => {
-                // `elliptic-curve` 0.14.3's `SecretKey::try_generate_from_rng` delegates to
-                // `crypto-bigint::try_random_mod_vartime`, which accepts `0 < n` (panicking in
-                // debug builds or yielding a degenerate `d = 0` keypair in release builds).
-                loop {
-                    let sk = <$secret_key>::try_generate_from_rng(&mut adapter)
-                        .map_err(|_| CryptoError::from(adapter.take_error()))?;
-                    if !bool::from(sk.as_scalar_value().is_zero()) {
-                        break PrivateKeyInner::$variant(sk.into());
+                'generate: {
+                    // `elliptic-curve` 0.14.3's `SecretKey::try_generate_from_rng` delegates to
+                    // `crypto-bigint::try_random_mod_vartime`, which accepts `0 < n` (panicking in
+                    // debug builds or yielding a degenerate `d = 0` keypair in release builds).
+                    for _ in 0..64 {
+                        let sk = <$secret_key>::try_generate_from_rng(&mut adapter)
+                            .map_err(|_| CryptoError::from(adapter.take_error()))?;
+                        if !bool::from(sk.as_scalar_value().is_zero()) {
+                            break 'generate PrivateKeyInner::$variant(sk.into());
+                        }
                     }
+                    return Err(CryptoError::KeyGenerationFailed);
                 }
             };
         }
@@ -708,47 +722,6 @@ impl PublicKey {
         })?;
         validate_rsa_public_exponent(&key)?;
         Ok(Self(Arc::new(PublicKeyInner::Rsa(key))))
-    }
-
-    fn require_rsa(self) -> Result<Self, CryptoError> {
-        if self.key_algorithm() != KeyAlgorithm::Rsa {
-            return Err(CryptoError::InvalidPublicKey {
-                reason: "expected an RSA public key",
-            });
-        }
-        Ok(self)
-    }
-
-    fn require_ec(self) -> Result<Self, CryptoError> {
-        if !matches!(
-            self.key_algorithm(),
-            KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384 | KeyAlgorithm::EcP521
-        ) {
-            return Err(CryptoError::InvalidPublicKey {
-                reason: "expected an EC public key",
-            });
-        }
-        Ok(self)
-    }
-
-    /// Parses an RSA public key from PEM (`PUBLIC KEY` or `RSA PUBLIC KEY`).
-    pub fn from_rsa_pem(pem: &[u8]) -> Result<Self, CryptoError> {
-        Self::from_pem(pem)?.require_rsa()
-    }
-
-    /// Parses an RSA public key from SPKI DER.
-    pub fn from_rsa_der(der: &[u8]) -> Result<Self, CryptoError> {
-        Self::from_spki_der(der)?.require_rsa()
-    }
-
-    /// Parses an EC (P-256, P-384, or P-521) public key from SPKI PEM (`PUBLIC KEY`).
-    pub fn from_ec_pem(pem: &[u8]) -> Result<Self, CryptoError> {
-        Self::from_pem(pem)?.require_ec()
-    }
-
-    /// Parses an EC (P-256, P-384, or P-521) public key from SPKI DER.
-    pub fn from_ec_der(der: &[u8]) -> Result<Self, CryptoError> {
-        Self::from_spki_der(der)?.require_ec()
     }
 
     /// Serializes this public key as `SubjectPublicKeyInfo` (SPKI) DER.
@@ -982,16 +955,19 @@ mod tests {
         let sp = PrivateKey::from_pem(SP_PRIVATE_PEM).unwrap();
         assert_eq!(sp.rsa_bits(), Some(1024));
 
-        let pub_pem = PublicKey::from_rsa_pem(PUBLIC_KEY_PEM).unwrap();
-        let pub_der = PublicKey::from_rsa_der(PUBLIC_KEY_DER).unwrap();
+        let pub_pem = PublicKey::from_pem(PUBLIC_KEY_PEM).unwrap();
+        let pub_der = PublicKey::from_spki_der(PUBLIC_KEY_DER).unwrap();
         assert_eq!(pub_pem, pub_der);
         assert_eq!(pub_der.to_spki_der().unwrap(), PUBLIC_KEY_DER);
-        assert!(matches!(
-            PublicKey::from_ec_der(PUBLIC_KEY_DER),
-            Err(CryptoError::InvalidPublicKey {
-                reason: "expected an EC public key",
-            })
-        ));
+        assert_eq!(pub_der.key_algorithm(), KeyAlgorithm::Rsa);
+    }
+
+    #[test]
+    fn key_algorithm_display_names() {
+        assert_eq!(KeyAlgorithm::Rsa.to_string(), "RSA");
+        assert_eq!(KeyAlgorithm::EcP256.to_string(), "ECDSA P-256");
+        assert_eq!(KeyAlgorithm::EcP384.to_string(), "ECDSA P-384");
+        assert_eq!(KeyAlgorithm::EcP521.to_string(), "ECDSA P-521");
     }
 
     #[test]
@@ -1518,6 +1494,20 @@ mod tests {
                 self.remaining_zeros -= zero_len;
                 self.total_bytes += dest.len();
                 Ok(())
+            }
+        }
+
+        for zeros in [63, 64] {
+            let mut rng = ZeroThenOneRng {
+                remaining_zeros: zeros * 32,
+                total_bytes: 0,
+            };
+            let result = PrivateKey::generate_with_rng(KeySpec::EcP256, &mut rng);
+            assert_eq!(rng.total_bytes, 64 * 32);
+            if zeros == 64 {
+                assert!(matches!(result, Err(CryptoError::KeyGenerationFailed)));
+            } else {
+                result.unwrap();
             }
         }
 

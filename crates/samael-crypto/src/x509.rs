@@ -27,10 +27,8 @@ use crate::rng::{EntropySource, RandCoreAdapter, SystemRng};
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CertificateParams<'a> {
-    /// Subject common name (`CN`).
+    /// Subject and issuer common name (`CN`), 1–64 Unicode scalar values.
     pub common_name: &'a str,
-    /// Issuer common name (`CN`).
-    pub issuer_name: &'a str,
     /// Validity duration in whole days from the issuance timestamp.
     pub days_until_expiration: u32,
 }
@@ -40,14 +38,9 @@ pub struct CertificateParams<'a> {
 impl<'a> CertificateParams<'a> {
     /// Creates certificate generation parameters.
     #[must_use]
-    pub const fn new(
-        common_name: &'a str,
-        issuer_name: &'a str,
-        days_until_expiration: u32,
-    ) -> Self {
+    pub const fn new(common_name: &'a str, days_until_expiration: u32) -> Self {
         Self {
             common_name,
-            issuer_name,
             days_until_expiration,
         }
     }
@@ -244,8 +237,7 @@ impl Certificate {
         now: Timestamp,
         mut rng: &mut R,
     ) -> Result<Self, CryptoError> {
-        let validated =
-            validate_self_signed_params(params, now, SelfSignedKeyBounds::from_key(key))?;
+        let validated = validate_self_signed_params(params, now)?;
         Self::self_signed_validated_with_rng(key, validated, &mut rng)
     }
 
@@ -432,156 +424,6 @@ const OID_ECDSA_WITH_SHA384: der::oid::ObjectIdentifier =
 const OID_ECDSA_WITH_SHA512: der::oid::ObjectIdentifier =
     der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
 
-/// `[0] EXPLICIT INTEGER 2` (`a0 03 02 01 02`).
-#[cfg(feature = "cert-builder")]
-const TBS_VERSION_DER_LEN: usize = 5;
-/// `INTEGER` of 20 bytes with MSB cleared and non-zero leading byte (`02 14 <20 bytes>`).
-#[cfg(feature = "cert-builder")]
-const TBS_SERIAL_DER_LEN: usize = 22;
-/// `SEQUENCE { OID 1.2.840.113549.1.1.1, NULL }` (`30 0d 06 09 ... 05 00`).
-#[cfg(feature = "cert-builder")]
-const RSA_SPKI_ALG_ID_DER_LEN: usize = 15;
-/// Exact uncompressed-point SPKI DER lengths for NIST curves (RFC 5480 §2.2).
-#[cfg(feature = "cert-builder")]
-const EC_P256_SPKI_DER_LEN: usize = 91;
-#[cfg(feature = "cert-builder")]
-const EC_P384_SPKI_DER_LEN: usize = 120;
-#[cfg(feature = "cert-builder")]
-const EC_P521_SPKI_DER_LEN: usize = 158;
-/// Strict mathematical minimum for a DER-encoded ECDSA signature
-/// (`SEQUENCE { INTEGER 1, INTEGER 1 }`).
-///
-/// Using the absolute lower bound ensures we never reject a valid certificate whose ECDSA `r` or
-/// `s` has leading zero bytes; the final `der.len() > MAX_CERT_DER_BYTES` check catches any
-/// certificate pushed over the limit by the actual signature length.
-#[cfg(feature = "cert-builder")]
-const MIN_ECDSA_DER_SIG_BYTES: usize = 8;
-
-#[cfg(feature = "cert-builder")]
-const fn der_len_octets(value_len: usize) -> usize {
-    match value_len {
-        0..=0x7f => 1,
-        0x80..=0xff => 2,
-        0x100..=0xffff => 3,
-        0x10000..=0xff_ffff => 4,
-        _ => 5,
-    }
-}
-
-#[cfg(feature = "cert-builder")]
-const fn der_tlv_len(value_len: usize) -> usize {
-    1usize
-        .saturating_add(der_len_octets(value_len))
-        .saturating_add(value_len)
-}
-
-#[cfg(feature = "cert-builder")]
-const fn min_outer_cert_len(tbs_der_len: usize, sig_alg_len: usize, min_sig_bytes: usize) -> usize {
-    // DER `BIT STRING` prepends one unused-bits octet (`0x00`) before the signature bytes.
-    let min_sig_bit_string_len = der_tlv_len(1usize.saturating_add(min_sig_bytes));
-    der_tlv_len(
-        tbs_der_len
-            .saturating_add(sig_alg_len)
-            .saturating_add(min_sig_bit_string_len),
-    )
-}
-
-#[cfg(feature = "cert-builder")]
-fn encoded_len_usize<E: der::Encode>(val: &E) -> Result<usize, CryptoError> {
-    val.encoded_len()
-        .ok()
-        .and_then(|len| usize::try_from(len).ok())
-        .ok_or(CryptoError::CertificateBuildFailed {
-            reason: "certificate DER exceeds maximum size",
-        })
-}
-
-#[cfg(feature = "cert-builder")]
-#[derive(Clone, Copy)]
-pub(crate) struct SelfSignedKeyBounds {
-    sig_alg_oid: der::oid::ObjectIdentifier,
-    sig_alg_null_params: bool,
-    min_spki_der_len: usize,
-    min_sig_bytes: usize,
-}
-
-#[cfg(feature = "cert-builder")]
-impl SelfSignedKeyBounds {
-    const fn rsa(modulus_bits: usize) -> Self {
-        // DER signed INTEGER for a positive `modulus_bits`-bit modulus has exact content length
-        // `modulus_bits / 8 + 1` (either a leading `0x00` sign byte when `modulus_bits % 8 == 0`
-        // or the partial top byte otherwise); `e >= 65537` requires at least 3 content bytes.
-        let n_tlv = der_tlv_len((modulus_bits / 8).saturating_add(1));
-        let e_tlv = der_tlv_len(3);
-        let rsa_pub_tlv = der_tlv_len(n_tlv.saturating_add(e_tlv));
-        let spki_bits_tlv = der_tlv_len(1usize.saturating_add(rsa_pub_tlv));
-        Self {
-            sig_alg_oid: OID_SHA256_WITH_RSA_ENCRYPTION,
-            sig_alg_null_params: true,
-            min_spki_der_len: der_tlv_len(RSA_SPKI_ALG_ID_DER_LEN.saturating_add(spki_bits_tlv)),
-            min_sig_bytes: modulus_bits.div_ceil(8),
-        }
-    }
-
-    const fn ec_p256() -> Self {
-        Self {
-            sig_alg_oid: OID_ECDSA_WITH_SHA256,
-            sig_alg_null_params: false,
-            min_spki_der_len: EC_P256_SPKI_DER_LEN,
-            min_sig_bytes: MIN_ECDSA_DER_SIG_BYTES,
-        }
-    }
-
-    const fn ec_p384() -> Self {
-        Self {
-            sig_alg_oid: OID_ECDSA_WITH_SHA384,
-            sig_alg_null_params: false,
-            min_spki_der_len: EC_P384_SPKI_DER_LEN,
-            min_sig_bytes: MIN_ECDSA_DER_SIG_BYTES,
-        }
-    }
-
-    const fn ec_p521() -> Self {
-        Self {
-            sig_alg_oid: OID_ECDSA_WITH_SHA512,
-            sig_alg_null_params: false,
-            min_spki_der_len: EC_P521_SPKI_DER_LEN,
-            min_sig_bytes: MIN_ECDSA_DER_SIG_BYTES,
-        }
-    }
-
-    pub(crate) const fn from_spec(spec: crate::keys::KeySpec) -> Self {
-        use crate::keys::KeySpec;
-        match spec {
-            KeySpec::Rsa2048 => Self::rsa(2048),
-            KeySpec::Rsa3072 => Self::rsa(3072),
-            KeySpec::Rsa4096 => Self::rsa(4096),
-            KeySpec::EcP256 => Self::ec_p256(),
-            KeySpec::EcP384 => Self::ec_p384(),
-            KeySpec::EcP521 => Self::ec_p521(),
-        }
-    }
-
-    pub(crate) fn from_key(key: &PrivateKey) -> Self {
-        use crate::keys::PrivateKeyInner;
-        match key.inner() {
-            PrivateKeyInner::Rsa(_) => Self::rsa(key.rsa_bits().unwrap_or(0)),
-            PrivateKeyInner::P256(_) => Self::ec_p256(),
-            PrivateKeyInner::P384(_) => Self::ec_p384(),
-            PrivateKeyInner::P521(_) => Self::ec_p521(),
-        }
-    }
-
-    fn signature_algorithm(self) -> spki::AlgorithmIdentifierOwned {
-        // RFC 4055 / RFC 5912 require explicit ASN.1 NULL parameters for RSA PKCS#1 v1.5;
-        // RFC 5758 §3.2 requires parameters to be omitted for ECDSA with SHA-2.
-        spki::AlgorithmIdentifierOwned {
-            oid: self.sig_alg_oid,
-            parameters: self.sig_alg_null_params.then(der::Any::null),
-        }
-    }
-}
-
 #[cfg(feature = "cert-builder")]
 fn build_self_signed_extensions() -> Result<Vec<x509_cert::ext::Extension>, CryptoError> {
     use der::asn1::OctetString;
@@ -618,20 +460,13 @@ fn build_self_signed_extensions() -> Result<Vec<x509_cert::ext::Extension>, Cryp
 #[cfg(feature = "cert-builder")]
 pub(crate) struct ValidatedSelfSignedParams {
     validity: x509_cert::time::Validity,
-    subject: x509_cert::name::RdnSequence,
-    issuer: x509_cert::name::RdnSequence,
-    signature_algorithm: spki::AlgorithmIdentifierOwned,
-    sig_alg_len: usize,
-    extensions: Vec<x509_cert::ext::Extension>,
-    min_spki_der_len: usize,
-    min_sig_bytes: usize,
+    name: x509_cert::name::RdnSequence,
 }
 
 #[cfg(feature = "cert-builder")]
 pub(crate) fn validate_self_signed_params(
     params: &CertificateParams<'_>,
     now: Timestamp,
-    bounds: SelfSignedKeyBounds,
 ) -> Result<ValidatedSelfSignedParams, CryptoError> {
     use der::asn1::{GeneralizedTime, UtcTime};
     use der::{Any, Tag};
@@ -640,9 +475,10 @@ pub(crate) fn validate_self_signed_params(
     use x509_cert::time::{Time, Validity};
 
     fn cn_name(cn: &str) -> Result<RdnSequence, CryptoError> {
-        if cn.is_empty() {
+        // RFC 5280 Appendix A.1: ub-common-name is measured in characters, not bytes.
+        if cn.is_empty() || cn.chars().nth(64).is_some() {
             return Err(CryptoError::CertificateBuildFailed {
-                reason: "common name must not be empty",
+                reason: "common name must contain 1 to 64 Unicode scalar values",
             });
         }
         let value = Any::new(Tag::Utf8String, cn.as_bytes().to_vec()).map_err(|_| {
@@ -705,52 +541,9 @@ pub(crate) fn validate_self_signed_params(
 
     let validity = Validity::new(secs_to_x509_time(start_sec)?, secs_to_x509_time(end_sec)?);
 
-    if params
-        .common_name
-        .len()
-        .saturating_add(params.issuer_name.len())
-        > MAX_CERT_DER_BYTES
-    {
-        return Err(CryptoError::CertificateBuildFailed {
-            reason: "certificate DER exceeds maximum size",
-        });
-    }
-
-    let subject = cn_name(params.common_name)?;
-    let issuer = cn_name(params.issuer_name)?;
-    let signature_algorithm = bounds.signature_algorithm();
-    let extensions = build_self_signed_extensions()?;
-
-    let sig_alg_len = encoded_len_usize(&signature_algorithm)?;
-    let ext_field = der::asn1::ContextSpecificRef {
-        tag_number: der::TagNumber(3),
-        tag_mode: der::TagMode::Explicit,
-        value: &extensions,
-    };
-    let min_tbs_value_len = TBS_VERSION_DER_LEN
-        .saturating_add(TBS_SERIAL_DER_LEN)
-        .saturating_add(sig_alg_len)
-        .saturating_add(encoded_len_usize(&issuer)?)
-        .saturating_add(encoded_len_usize(&validity)?)
-        .saturating_add(encoded_len_usize(&subject)?)
-        .saturating_add(bounds.min_spki_der_len)
-        .saturating_add(encoded_len_usize(&ext_field)?);
-    let min_tbs_der_len = der_tlv_len(min_tbs_value_len);
-    if min_outer_cert_len(min_tbs_der_len, sig_alg_len, bounds.min_sig_bytes) > MAX_CERT_DER_BYTES {
-        return Err(CryptoError::CertificateBuildFailed {
-            reason: "certificate DER exceeds maximum size",
-        });
-    }
-
     Ok(ValidatedSelfSignedParams {
         validity,
-        subject,
-        issuer,
-        signature_algorithm,
-        sig_alg_len,
-        extensions,
-        min_spki_der_len: bounds.min_spki_der_len,
-        min_sig_bytes: bounds.min_sig_bytes,
+        name: cn_name(params.common_name)?,
     })
 }
 
@@ -778,9 +571,8 @@ fn build_self_signed(
     struct TbsCertificateDer<'a> {
         serial: &'a SerialNumber,
         signature: &'a AlgorithmIdentifierOwned,
-        issuer: &'a RdnSequence,
+        name: &'a RdnSequence,
         validity: &'a Validity,
-        subject: &'a RdnSequence,
         spki_der: &'a [u8],
         extensions: &'a Vec<Extension>,
     }
@@ -808,9 +600,9 @@ fn build_self_signed(
             Self::version().encoded_len()?
                 + self.serial.encoded_len()?
                 + self.signature.encoded_len()?
-                + self.issuer.encoded_len()?
+                + self.name.encoded_len()?
                 + self.validity.encoded_len()?
-                + self.subject.encoded_len()?
+                + self.name.encoded_len()?
                 + Length::try_from(self.spki_der.len())?
                 + self.extensions().encoded_len()?
         }
@@ -819,9 +611,9 @@ fn build_self_signed(
             Self::version().encode(writer)?;
             self.serial.encode(writer)?;
             self.signature.encode(writer)?;
-            self.issuer.encode(writer)?;
+            self.name.encode(writer)?;
             self.validity.encode(writer)?;
-            self.subject.encode(writer)?;
+            self.name.encode(writer)?;
             writer.write(self.spki_der)?;
             self.extensions().encode(writer)
         }
@@ -855,16 +647,18 @@ fn build_self_signed(
         const TAG: Tag = Tag::Sequence;
     }
 
-    let ValidatedSelfSignedParams {
-        validity,
-        subject,
-        issuer,
-        signature_algorithm,
-        sig_alg_len,
-        extensions,
-        min_spki_der_len,
-        min_sig_bytes,
-    } = validated;
+    let ValidatedSelfSignedParams { validity, name } = validated;
+    // RSA PKCS#1 v1.5 requires NULL parameters; ECDSA with SHA-2 omits them.
+    let signature_algorithm = AlgorithmIdentifierOwned {
+        oid: match key.inner() {
+            PrivateKeyInner::Rsa(_) => OID_SHA256_WITH_RSA_ENCRYPTION,
+            PrivateKeyInner::P256(_) => OID_ECDSA_WITH_SHA256,
+            PrivateKeyInner::P384(_) => OID_ECDSA_WITH_SHA384,
+            PrivateKeyInner::P521(_) => OID_ECDSA_WITH_SHA512,
+        },
+        parameters: matches!(key.inner(), PrivateKeyInner::Rsa(_)).then(der::Any::null),
+    };
+    let extensions = build_self_signed_extensions()?;
 
     // RFC 5280 §4.1.2.2: strictly positive integer in at most 20 octets, no leading zero octet.
     let mut serial_bytes = [0u8; 20];
@@ -874,23 +668,12 @@ fn build_self_signed(
         SerialNumber::new(&serial_bytes).map_err(|_| CryptoError::CertificateBuildFailed {
             reason: "failed to construct certificate serial number",
         })?;
-    debug_assert_eq!(
-        TbsCertificateDer::version().encoded_len().ok(),
-        Some(Length::new(TBS_VERSION_DER_LEN as u32))
-    );
-    debug_assert_eq!(
-        serial.encoded_len().ok(),
-        Some(Length::new(TBS_SERIAL_DER_LEN as u32))
-    );
     let spki_der = key.public_key().to_spki_der()?;
-    debug_assert!(spki_der.len() >= min_spki_der_len);
-
     let tbs_der = TbsCertificateDer {
         serial: &serial,
         signature: &signature_algorithm,
-        issuer: &issuer,
+        name: &name,
         validity: &validity,
-        subject: &subject,
         spki_der: &spki_der,
         extensions: &extensions,
     }
@@ -898,11 +681,6 @@ fn build_self_signed(
     .map_err(|_| CryptoError::CertificateBuildFailed {
         reason: "failed to DER-encode TBS certificate",
     })?;
-    if min_outer_cert_len(tbs_der.len(), sig_alg_len, min_sig_bytes) > MAX_CERT_DER_BYTES {
-        return Err(CryptoError::CertificateBuildFailed {
-            reason: "certificate DER exceeds maximum size",
-        });
-    }
 
     macro_rules! ecdsa_der_sign {
         ($sig_ty:ty, $signing_key:expr) => {{
@@ -932,8 +710,6 @@ fn build_self_signed(
         PrivateKeyInner::P384(ec_key) => ecdsa_der_sign!(p384::ecdsa::DerSignature, ec_key),
         PrivateKeyInner::P521(ec_key) => ecdsa_der_sign!(p521::ecdsa::DerSignature, ec_key),
     };
-
-    debug_assert!(sig_bytes.len() >= min_sig_bytes);
 
     let signature =
         BitStringRef::from_bytes(&sig_bytes).map_err(|_| CryptoError::CertificateBuildFailed {
@@ -1096,7 +872,7 @@ pub(crate) mod tests {
     fn builds_self_signed_certs_for_ec_and_handles_2050_boundary() {
         let key = PrivateKey::generate(KeySpec::EcP256).unwrap();
         let now: Timestamp = "2025-06-01T12:00:00.999Z".parse().unwrap();
-        let params = CertificateParams::new("evil,CN=injected", "issuer.example.com", 365);
+        let params = CertificateParams::new("evil,CN=injected", 365);
         let cert = Certificate::self_signed_at(&key, &params, now).unwrap();
         assert!(cert.matches_key(&key).unwrap());
         assert_eq!(cert.not_before(), "2025-06-01T12:00:00Z".parse().unwrap());
@@ -1104,10 +880,22 @@ pub(crate) mod tests {
         assert_eq!(cert.serial_number_bytes().len(), 20);
         assert_eq!(cert.serial_number_bytes()[0] & 0x80, 0);
 
+        for cn in ["x".to_owned(), "界".repeat(64)] {
+            let cert =
+                Certificate::self_signed_at(&key, &CertificateParams::new(&cn, 1), now).unwrap();
+            let parsed = cert.parse_inner();
+            let tbs = parsed.tbs_certificate();
+            assert_eq!(tbs.issuer(), tbs.subject());
+            assert_eq!(
+                tbs.subject().iter().next().unwrap().value.value(),
+                cn.as_bytes()
+            );
+            assert!(!cert.is_ca());
+        }
+
         // Validity spanning 2050 uses GeneralizedTime for notAfter.
         let future_params = CertificateParams {
             common_name: "future.example.com",
-            issuer_name: "future.example.com",
             days_until_expiration: 365 * 30,
         };
         let future = Certificate::self_signed_at(&key, &future_params, now).unwrap();
@@ -1131,7 +919,6 @@ pub(crate) mod tests {
         // Year > 9999 rejected cleanly.
         let overflow_params = CertificateParams {
             common_name: "too-far",
-            issuer_name: "too-far",
             days_until_expiration: u32::MAX,
         };
         assert!(matches!(
@@ -1151,7 +938,6 @@ pub(crate) mod tests {
         let now: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         let params = CertificateParams {
             common_name: "idp.example.com",
-            issuer_name: "idp.example.com",
             days_until_expiration: 30,
         };
         let rsa_key = PrivateKey::from_rsa_pkcs1_der(IDP_KEY_DER).unwrap();
@@ -1293,7 +1079,6 @@ pub(crate) mod tests {
             &key,
             &CertificateParams {
                 common_name: "zero.example.com",
-                issuer_name: "zero.example.com",
                 days_until_expiration: 0,
             },
             now,
@@ -1309,7 +1094,6 @@ pub(crate) mod tests {
                 &key,
                 &CertificateParams {
                     common_name: "epoch.example.com",
-                    issuer_name: "epoch.example.com",
                     days_until_expiration: 1,
                 },
                 pre_epoch,
@@ -1324,7 +1108,6 @@ pub(crate) mod tests {
                 &key,
                 &CertificateParams {
                     common_name: "",
-                    issuer_name: "issuer.example.com",
                     days_until_expiration: 1,
                 },
                 now,
@@ -1339,7 +1122,6 @@ pub(crate) mod tests {
                 &key,
                 &CertificateParams {
                     common_name: &huge_cn,
-                    issuer_name: "issuer.example.com",
                     days_until_expiration: 1,
                 },
                 now,

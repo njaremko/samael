@@ -5,7 +5,6 @@
 mod affiliation_descriptor;
 mod attribute_consuming_service;
 mod contact_person;
-mod encryption_method;
 mod endpoint;
 mod entity_descriptor;
 mod key_descriptor;
@@ -17,20 +16,19 @@ mod sp_sso_descriptor;
 pub use affiliation_descriptor::*;
 pub use attribute_consuming_service::{AttributeConsumingService, RequestedAttribute};
 pub use contact_person::*;
-pub use encryption_method::EncryptionMethod;
 pub use endpoint::*;
 pub use entity_descriptor::{
-    EntitiesDescriptor, EntityDescriptor, EntityDescriptorIterator, EntityDescriptorType,
-    EntityDescriptorValidUntilIterator, MAX_CONTACT_PEOPLE_PER_ENTITY,
-    MAX_ENTITIES_DESCRIPTOR_DEPTH, MAX_ROLE_DESCRIPTORS_PER_ENTITY,
+    EntitiesDescriptor, EntityDescriptor, EntityDescriptorType, EntityDescriptorValidUntilIterator,
+    MAX_CONTACT_PEOPLE_PER_ENTITY, MAX_ENTITIES_DESCRIPTOR_DEPTH, MAX_ROLE_DESCRIPTORS_PER_ENTITY,
 };
 pub use key_descriptor::KeyDescriptor;
 pub use localized::*;
 pub use mdui::{Keywords, Logo, RoleExtensions, UiInfo};
 pub use organization::Organization;
 pub use samael_core::Timestamp;
+pub use samael_core::encryption::{EncryptionMethod, Mgf};
 pub use samael_core::ns::DEFAULT_MAX_XML_BYTES;
-pub use samael_core::traits::{IgnoredElement, ParseError, ToXml, XmlWriteError, XmlWriter};
+pub use samael_core::traits::{ParseError, ToXml, ToXmlDocument, XmlWriteError, XmlWriter};
 pub use sp_sso_descriptor::SpSsoDescriptor;
 
 use std::fmt;
@@ -39,10 +37,11 @@ use std::str::FromStr;
 
 use quick_xml::events::BytesStart;
 use samael_core::attribute::Attribute;
+use samael_core::ns::NAMEID_FORMAT_ENTITY;
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    push_opt_attr, push_opt_bool_attr, push_opt_timestamp_attr, supports_saml2_protocol, write_all,
-    write_opt, write_text_elements,
+    non_empty_trimmed, push_opt_attr, push_opt_bool_attr, push_opt_timestamp_attr,
+    supports_saml2_protocol, write_all, write_opt, write_text_elements,
 };
 use serde::Deserialize;
 
@@ -106,50 +105,70 @@ impl FromStr for Binding {
     }
 }
 
+impl From<Binding> for String {
+    fn from(binding: Binding) -> Self {
+        binding.uri().to_owned()
+    }
+}
+
 /// Supported SAML `NameID` format identifiers.
 #[derive(Clone, Copy, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 #[non_exhaustive]
 pub enum NameIdFormat {
     /// Unspecified `NameID` format (`urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified`).
     #[serde(rename = "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified")]
-    UnspecifiedNameIDFormat,
+    Unspecified,
     /// Transient `NameID` format (`urn:oasis:names:tc:SAML:2.0:nameid-format:transient`).
     #[serde(rename = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient")]
-    TransientNameIDFormat,
+    Transient,
     /// Email address `NameID` format (`urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress`).
     #[serde(rename = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")]
-    EmailAddressNameIDFormat,
+    EmailAddress,
     /// Persistent `NameID` format (`urn:oasis:names:tc:SAML:2.0:nameid-format:persistent`).
     #[serde(rename = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent")]
-    PersistentNameIDFormat,
+    Persistent,
+    /// Entity `NameID` format (`urn:oasis:names:tc:SAML:2.0:nameid-format:entity`).
+    #[serde(rename = "urn:oasis:names:tc:SAML:2.0:nameid-format:entity")]
+    Entity,
 }
 
 impl NameIdFormat {
     /// Returns the official SAML URN for this `NameID` format.
     #[must_use]
-    pub const fn value(self) -> &'static str {
+    pub const fn uri(self) -> &'static str {
         match self {
-            Self::UnspecifiedNameIDFormat => {
-                "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified"
-            }
-            Self::TransientNameIDFormat => "urn:oasis:names:tc:SAML:2.0:nameid-format:transient",
-            Self::EmailAddressNameIDFormat => {
-                "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
-            }
-            Self::PersistentNameIDFormat => "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
+            Self::Unspecified => "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+            Self::Transient => "urn:oasis:names:tc:SAML:2.0:nameid-format:transient",
+            Self::EmailAddress => "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+            Self::Persistent => "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
+            Self::Entity => NAMEID_FORMAT_ENTITY,
         }
+    }
+
+    /// Parses a supported SAML `NameID` format URI.
+    #[must_use]
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        [
+            Self::Unspecified,
+            Self::Transient,
+            Self::EmailAddress,
+            Self::Persistent,
+            Self::Entity,
+        ]
+        .into_iter()
+        .find(|format| format.uri() == uri)
     }
 }
 
 impl AsRef<str> for NameIdFormat {
     fn as_ref(&self) -> &str {
-        self.value()
+        self.uri()
     }
 }
 
 impl fmt::Display for NameIdFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.value())
+        f.write_str(self.uri())
     }
 }
 
@@ -157,23 +176,15 @@ impl FromStr for NameIdFormat {
     type Err = ParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified" => {
-                Ok(Self::UnspecifiedNameIDFormat)
-            }
-            "urn:oasis:names:tc:SAML:2.0:nameid-format:transient" => {
-                Ok(Self::TransientNameIDFormat)
-            }
-            "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress" => {
-                Ok(Self::EmailAddressNameIDFormat)
-            }
-            "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent" => {
-                Ok(Self::PersistentNameIDFormat)
-            }
-            other => Err(ParseError::InvalidValue(format!(
-                "unsupported SAML NameID format URI: {other}"
-            ))),
-        }
+        Self::from_uri(s).ok_or_else(|| {
+            ParseError::InvalidValue(format!("unsupported SAML NameID format URI: {s}"))
+        })
+    }
+}
+
+impl From<NameIdFormat> for String {
+    fn from(format: NameIdFormat) -> Self {
+        format.uri().to_owned()
     }
 }
 
@@ -184,7 +195,12 @@ pub(crate) fn push_role_descriptor_attrs(
     cache_duration: Option<&str>,
     protocol_support_enumeration: Option<&str>,
     error_url: Option<&str>,
-) {
+) -> Result<(), XmlWriteError> {
+    if non_empty_trimmed(protocol_support_enumeration).is_none() {
+        return Err(XmlWriteError::UnsupportedContent(
+            "role descriptors require a non-empty protocolSupportEnumeration",
+        ));
+    }
     push_opt_attr(root, "ID", id);
     push_opt_timestamp_attr(root, "validUntil", valid_until);
     push_opt_attr(root, "cacheDuration", cache_duration);
@@ -194,16 +210,19 @@ pub(crate) fn push_role_descriptor_attrs(
         protocol_support_enumeration,
     );
     push_opt_attr(root, "errorURL", error_url);
+    Ok(())
 }
 
 pub(crate) fn write_role_descriptor_children<W: Write>(
     writer: &mut XmlWriter<W>,
     signature: Option<&Signature>,
+    extensions: Option<&RoleExtensions>,
     key_descriptors: &[KeyDescriptor],
     organization: Option<&Organization>,
     contact_people: &[ContactPerson],
 ) -> Result<(), XmlWriteError> {
     write_opt(writer, signature)?;
+    write_opt(writer, extensions)?;
     write_all(writer, key_descriptors)?;
     write_opt(writer, organization)?;
     write_all(writer, contact_people)
@@ -225,7 +244,7 @@ pub(crate) fn write_sso_descriptor_children<W: Write>(
     for service in manage_name_id_services {
         service.write_xml_as(writer, "md:ManageNameIDService")?;
     }
-    write_text_elements(writer.inner_mut(), "md:NameIDFormat", name_id_formats)
+    write_text_elements(writer, "md:NameIDFormat", name_id_formats)
 }
 
 macro_rules! write_role_descriptor_xml {
@@ -250,7 +269,7 @@ macro_rules! write_role_descriptor_xml {
                     self.cache_duration.as_deref(),
                     self.protocol_support_enumeration.as_deref(),
                     self.error_url.as_deref(),
-                );
+                )?;
                 $(
                     {
                         let $this_a = self;
@@ -258,12 +277,11 @@ macro_rules! write_role_descriptor_xml {
                         $attrs
                     }
                 )?
-                writer
-                    .inner_mut()
-                    .write_event(::quick_xml::events::Event::Start(root))?;
+                writer.write_event(::quick_xml::events::Event::Start(root))?;
                 $crate::write_role_descriptor_children(
                     writer,
                     self.signature.as_deref(),
+                    self.extensions.as_deref(),
                     &self.key_descriptors,
                     self.organization.as_deref(),
                     &self.contact_people,
@@ -275,7 +293,7 @@ macro_rules! write_role_descriptor_xml {
                         $children
                     }
                 )?
-                writer.inner_mut().write_event(::quick_xml::events::Event::End(
+                writer.write_event(::quick_xml::events::Event::End(
                     ::quick_xml::events::BytesEnd::new(name),
                 ))?;
                 Ok(())
@@ -319,6 +337,8 @@ macro_rules! deserialize_role_descriptor {
 pub(crate) use deserialize_role_descriptor;
 
 /// SAML 2.0 `<md:RoleDescriptor>` element representing an extensible entity role.
+///
+/// Serialization requires a concrete role type. [`ToXml`] rejects this abstract role.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RoleDescriptor {
     /// Optional document-unique XML identifier (`ID`).
@@ -333,7 +353,7 @@ pub struct RoleDescriptor {
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
     pub signature: Option<Box<Signature>>,
-    /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
+    /// Optional role extensions, including `<mdui:UIInfo>`.
     pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
@@ -349,7 +369,13 @@ deserialize_role_descriptor!(
     "a SAML2 RoleDescriptor element",
 );
 
-write_role_descriptor_xml!(RoleDescriptor, "md:RoleDescriptor");
+impl ToXml for RoleDescriptor {
+    fn write_xml<W: Write>(&self, _writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        Err(XmlWriteError::UnsupportedContent(
+            "abstract md:RoleDescriptor cannot be serialized without a concrete xsi:type",
+        ))
+    }
+}
 
 /// SAML 2.0 `<md:IDPSSODescriptor>` element describing an identity provider SSO role.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
@@ -366,7 +392,7 @@ pub struct IdpSsoDescriptor {
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
     pub signature: Option<Box<Signature>>,
-    /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
+    /// Optional role extensions, including `<mdui:UIInfo>`.
     pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
@@ -412,7 +438,8 @@ impl IdpSsoDescriptor {
     /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
     /// from the metadata XML (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
-    pub fn sso_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
+    pub fn sso_binding_location_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&str> {
+        let binding = binding.as_ref();
         self.single_sign_on_services
             .iter()
             .find(|service| service.binding == binding)
@@ -428,22 +455,34 @@ impl IdpSsoDescriptor {
     /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
     /// from the metadata XML (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
-    pub fn slo_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
+    pub fn slo_binding_location_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&str> {
+        self.slo_endpoint_ignoring_expiry(binding)
+            .map(|service| service.location.as_str())
+    }
+
+    /// Returns the first matching logout endpoint, including its optional `ResponseLocation`.
+    /// Like [`Self::slo_binding_location_ignoring_expiry`], this skips expiry and protocol checks.
+    #[must_use]
+    pub fn slo_endpoint_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&Endpoint> {
+        let binding = binding.as_ref();
         self.single_logout_services
             .iter()
             .find(|service| service.binding == binding)
-            .map(|service| service.location.as_str())
     }
 
     /// Returns the first `SingleSignOnService` location matching `binding` when this descriptor
     /// has not expired at `now` (`valid_until > now` when set) and supports SAML 2.0
-    /// (`protocol_support_enumeration` is omitted or includes the SAML 2.0 protocol namespace).
+    /// (`protocol_support_enumeration` includes the SAML 2.0 protocol namespace).
     ///
     /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
     /// `valid_until` (or use [`EntityDescriptor::sso_binding_location_at`]). The returned
     /// `Location` string is raw and unvalidated (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
-    pub fn sso_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
+    pub fn sso_binding_location_at(
+        &self,
+        binding: impl AsRef<str>,
+        now: Timestamp,
+    ) -> Option<&str> {
         if self.is_active_saml2_at(now) {
             self.sso_binding_location_ignoring_expiry(binding)
         } else {
@@ -453,15 +492,27 @@ impl IdpSsoDescriptor {
 
     /// Returns the first `SingleLogoutService` location matching `binding` when this descriptor
     /// has not expired at `now` (`valid_until > now` when set) and supports SAML 2.0
-    /// (`protocol_support_enumeration` is omitted or includes the SAML 2.0 protocol namespace).
+    /// (`protocol_support_enumeration` includes the SAML 2.0 protocol namespace).
     ///
     /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
     /// `valid_until` (or use [`EntityDescriptor::slo_binding_location_at`]). The returned
     /// `Location` string is raw and unvalidated (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
-    pub fn slo_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
+    pub fn slo_binding_location_at(
+        &self,
+        binding: impl AsRef<str>,
+        now: Timestamp,
+    ) -> Option<&str> {
+        self.slo_endpoint_at(binding, now)
+            .map(|service| service.location.as_str())
+    }
+
+    /// Returns the first matching logout endpoint if this role is unexpired and supports SAML 2.0.
+    /// Use [`EntityDescriptor::slo_endpoint_at`] to check the enclosing entity's expiry too.
+    #[must_use]
+    pub fn slo_endpoint_at(&self, binding: impl AsRef<str>, now: Timestamp) -> Option<&Endpoint> {
         if self.is_active_saml2_at(now) {
-            self.slo_binding_location_ignoring_expiry(binding)
+            self.slo_endpoint_ignoring_expiry(binding)
         } else {
             None
         }
@@ -512,7 +563,7 @@ write_role_descriptor_xml!(
             service.write_xml_as(writer, "md:AssertionIDRequestService")?;
         }
         write_text_elements(
-            writer.inner_mut(),
+            writer,
             "md:AttributeProfile",
             &this.attribute_profiles,
         )?;
@@ -535,7 +586,7 @@ pub struct AuthnAuthorityDescriptor {
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
     pub signature: Option<Box<Signature>>,
-    /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
+    /// Optional role extensions, including `<mdui:UIInfo>`.
     pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
@@ -573,7 +624,7 @@ write_role_descriptor_xml!(
         for service in &this.assertion_id_request_services {
             service.write_xml_as(writer, "md:AssertionIDRequestService")?;
         }
-        write_text_elements(writer.inner_mut(), "md:NameIDFormat", &this.name_id_formats)?;
+        write_text_elements(writer, "md:NameIDFormat", &this.name_id_formats)?;
     },
 );
 
@@ -592,7 +643,7 @@ pub struct AttributeAuthorityDescriptor {
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
     pub signature: Option<Box<Signature>>,
-    /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
+    /// Optional role extensions, including `<mdui:UIInfo>`.
     pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
@@ -636,9 +687,9 @@ write_role_descriptor_xml!(
         for service in &this.assertion_id_request_services {
             service.write_xml_as(writer, "md:AssertionIDRequestService")?;
         }
-        write_text_elements(writer.inner_mut(), "md:NameIDFormat", &this.name_id_formats)?;
+        write_text_elements(writer, "md:NameIDFormat", &this.name_id_formats)?;
         write_text_elements(
-            writer.inner_mut(),
+            writer,
             "md:AttributeProfile",
             &this.attribute_profiles,
         )?;
@@ -661,7 +712,7 @@ pub struct PdpDescriptor {
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
     pub signature: Option<Box<Signature>>,
-    /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`]).
+    /// Optional role extensions, including `<mdui:UIInfo>`.
     pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,
@@ -699,9 +750,18 @@ write_role_descriptor_xml!(
         for service in &this.assertion_id_request_services {
             service.write_xml_as(writer, "md:AssertionIDRequestService")?;
         }
-        write_text_elements(writer.inner_mut(), "md:NameIDFormat", &this.name_id_formats)?;
+        write_text_elements(writer, "md:NameIDFormat", &this.name_id_formats)?;
     },
 );
+
+#[cfg(test)]
+fn assert_unsupported(value: &impl ToXml) {
+    let result = value.to_xml();
+    assert!(
+        matches!(result, Err(XmlWriteError::UnsupportedContent(_))),
+        "expected UnsupportedContent, got {result:?}"
+    );
+}
 
 #[cfg(test)]
 mod tests {
@@ -719,6 +779,7 @@ mod tests {
         assert_eq!(Binding::HttpPost.to_string(), HTTP_POST_BINDING);
         assert_eq!(Binding::HttpRedirect.to_string(), HTTP_REDIRECT_BINDING);
 
+        assert_eq!(String::from(Binding::HttpPost), HTTP_POST_BINDING);
         assert_eq!(Binding::HttpPost.as_ref(), HTTP_POST_BINDING);
         assert_eq!(Binding::HttpRedirect.as_ref(), HTTP_REDIRECT_BINDING);
 
@@ -782,20 +843,28 @@ mod tests {
     }
 
     #[test]
-    fn name_id_format_value_display_and_from_str() {
-        const TRANSIENT: &str = NameIdFormat::TransientNameIDFormat.value();
+    fn name_id_format_uri_display_and_from_str() {
+        const TRANSIENT: &str = NameIdFormat::Transient.uri();
         assert_eq!(
             TRANSIENT,
             "urn:oasis:names:tc:SAML:2.0:nameid-format:transient"
         );
 
         for format in [
-            NameIdFormat::UnspecifiedNameIDFormat,
-            NameIdFormat::TransientNameIDFormat,
-            NameIdFormat::EmailAddressNameIDFormat,
-            NameIdFormat::PersistentNameIDFormat,
+            NameIdFormat::Unspecified,
+            NameIdFormat::Transient,
+            NameIdFormat::EmailAddress,
+            NameIdFormat::Persistent,
+            NameIdFormat::Entity,
         ] {
-            let uri = format.value();
+            let uri = format.uri();
+            assert_eq!(NameIdFormat::from_uri(uri), Some(format));
+            assert_eq!(String::from(format), uri);
+            let xml = format!("<NameIDFormat>{uri}</NameIDFormat>");
+            assert_eq!(
+                samael_core::traits::deserialize_xml::<NameIdFormat>(&xml).unwrap(),
+                format
+            );
             assert_eq!(format.as_ref(), uri);
             assert_eq!(format.to_string(), uri);
             assert_eq!(uri.parse::<NameIdFormat>().unwrap(), format);
@@ -804,10 +873,11 @@ mod tests {
         for invalid in [
             "",
             " ",
-            "urn:oasis:names:tc:SAML:2.0:nameid-format:entity",
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:unknown",
             " urn:oasis:names:tc:SAML:2.0:nameid-format:transient",
             "urn:oasis:names:tc:SAML:2.0:nameid-format:transient ",
         ] {
+            assert_eq!(NameIdFormat::from_uri(invalid), None);
             assert!(
                 matches!(
                     invalid.parse::<NameIdFormat>(),
@@ -841,7 +911,7 @@ mod tests {
         };
 
         assert_eq!(
-            base.sso_binding_location_at(HTTP_POST_BINDING, before),
+            base.sso_binding_location_at(Binding::HttpPost, before),
             Some("https://idp.example.org/sso")
         );
         assert_eq!(
@@ -891,19 +961,48 @@ mod tests {
             Some("https://idp.example.org/sso")
         );
 
-        // Omitted `protocolSupportEnumeration` and omitted `validUntil` are accepted.
-        let omitted = IdpSsoDescriptor {
+        let unbounded = IdpSsoDescriptor {
             valid_until: None,
-            protocol_support_enumeration: None,
             ..base
         };
         assert_eq!(
-            omitted.sso_binding_location_at(HTTP_POST_BINDING, after),
+            unbounded.sso_binding_location_at(Binding::HttpPost, after),
             Some("https://idp.example.org/sso")
         );
+        let omitted = IdpSsoDescriptor {
+            protocol_support_enumeration: None,
+            ..unbounded
+        };
         assert_eq!(
-            omitted.slo_binding_location_at(HTTP_REDIRECT_BINDING, after),
-            Some("https://idp.example.org/slo")
+            omitted.sso_binding_location_at(HTTP_POST_BINDING, after),
+            None
         );
+        assert_eq!(omitted.slo_endpoint_at(Binding::HttpRedirect, after), None);
+    }
+
+    #[test]
+    fn concrete_roles_require_protocol_support_enumeration() {
+        assert_unsupported(&IdpSsoDescriptor::default());
+        assert_unsupported(&SpSsoDescriptor::default());
+        assert_unsupported(&AuthnAuthorityDescriptor::default());
+        assert_unsupported(&AttributeAuthorityDescriptor::default());
+        assert_unsupported(&PdpDescriptor::default());
+        for protocols in ["", " \t\n\r"] {
+            assert_unsupported(&IdpSsoDescriptor {
+                protocol_support_enumeration: Some(protocols.to_owned()),
+                ..IdpSsoDescriptor::default()
+            });
+        }
+    }
+
+    #[test]
+    fn abstract_role_descriptor_rejects_serialization() {
+        let role = RoleDescriptor::default();
+        assert!(matches!(
+            role.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "abstract md:RoleDescriptor cannot be serialized without a concrete xsi:type"
+            ))
+        ));
     }
 }

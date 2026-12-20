@@ -132,7 +132,11 @@ pub fn validate_http_url(input: &str) -> Result<ParsedHttpUrl<'_>, UrlError> {
         if host.is_empty() {
             return Err(UrlError::EmptyHost);
         }
-        if host.starts_with('.') || host.contains("..") || !host.bytes().all(is_rfc3986_unreserved)
+        if host.starts_with('.')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
         {
             return Err(UrlError::InvalidCharacter);
         }
@@ -148,10 +152,13 @@ pub fn validate_http_url(input: &str) -> Result<ParsedHttpUrl<'_>, UrlError> {
     }
 
     let tail = &input[scheme_len + authority.len()..];
-    if tail
-        .bytes()
-        .any(|b| b >= 0x80 || matches!(b, b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'^'))
-        || fragment.is_some_and(|frag| frag.contains('#'))
+    if tail.bytes().any(|b| {
+        b >= 0x80
+            || matches!(
+                b,
+                b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'^' | b'\\'
+            )
+    }) || fragment.is_some_and(|frag| frag.contains('#'))
     {
         return Err(UrlError::InvalidCharacter);
     }
@@ -278,7 +285,7 @@ pub fn rfc3986_percent_encode_into(input: &str, out: &mut String) {
 /// (`A-Za-z0-9-._~`) unchanged.
 #[must_use]
 pub fn rfc3986_percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(rfc3986_encoded_len(input));
     rfc3986_percent_encode_into(input, &mut out);
     out
 }
@@ -334,22 +341,23 @@ pub fn percent_decode_form_strict(raw: &str) -> Result<String, UrlError> {
     percent_decode_form_cow(raw).map(Cow::into_owned)
 }
 
-const RESERVED_SAML_PARAMS: [&str; 5] = [
+const RESERVED_SAML_PARAMS: [&str; 6] = [
     "SAMLRequest",
     "SAMLResponse",
     "RelayState",
     "SigAlg",
     "Signature",
+    "SAMLEncoding",
 ];
 
-/// Returns `true` if `name` is one of the five reserved SAML 2.0 HTTP-Redirect query parameter names.
+/// Returns `true` if `name` is one of the six reserved SAML 2.0 HTTP-Redirect query parameter names.
 #[doc(hidden)]
 #[must_use]
 pub fn is_reserved_saml_param(name: &str) -> bool {
     RESERVED_SAML_PARAMS.contains(&name)
 }
 
-/// Returns `true` if `name` matches one of the five reserved SAML 2.0 HTTP-Redirect query
+/// Returns `true` if `name` matches one of the six reserved SAML 2.0 HTTP-Redirect query
 /// parameter names ignoring ASCII case.
 #[doc(hidden)]
 #[must_use]
@@ -416,7 +424,6 @@ mod tests {
         assert!(validate_http_url("https://example.com:65535").is_ok());
         assert!(validate_http_url("https://[::1]/sso").is_ok());
         assert!(validate_http_url("https://[::1]:8443/sso?a=b").is_ok());
-        assert!(validate_http_url("https://example.com?a=b\\c#d\\e").is_ok());
         assert!(validate_http_url("https://example.com/a%2fb?x='1'").is_ok());
         assert!(validate_http_url("https://example.com.").is_ok());
         assert!(validate_http_url("https://example.com./sso").is_ok());
@@ -513,6 +520,9 @@ mod tests {
         }
 
         for bad_char in [
+            "https://example.com?a=b\\c",
+            "https://example.com#d\\e",
+            "https://~host.example/sso",
             "https://exämple.com",
             "https://example.com/café",
             "https://example.com?q=café",

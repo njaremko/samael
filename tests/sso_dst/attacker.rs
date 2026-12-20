@@ -15,7 +15,7 @@ use samael::crypto::{
 use samael::ns::SAML_STATUS_SUCCESS;
 use samael::schema::{AuthnRequest, Response};
 use samael::signature::{DigestValue, Signature};
-use samael::traits::ToXml as _;
+use samael::traits::{ToXml as _, ToXmlDocument as _};
 
 use crate::fixtures::{
     ANCESTOR_ATTACK_XML, BuiltResponse, KeyBank, KeyWrapSpec, LOGOUT_REQUEST_XML,
@@ -72,12 +72,16 @@ pub enum ResponseAttackKind {
     SwapAudience,
     /// Swap `<saml2:Issuer>` value.
     SwapIssuer,
+    /// Remove `<Response>/<Issuer>` on signed or encrypted responses (Profiles §4.1.4.2 / Errata E17).
+    RemoveResponseIssuer,
     /// Swap `Issuer/@Format` to a non-entity URI.
     SwapIssuerFormat,
     /// Replace `StatusCode/@Value` with a non-Success URI.
     NonSuccessStatusCode,
     /// Remove `AuthnInstant` attribute.
     RemoveAuthnInstant,
+    /// Remove `<saml2:AuthnContext>` element from `<saml2:AuthnStatement>`.
+    RemoveAuthnContext,
     /// Add forbidden `NotBefore` attribute to bearer `SubjectConfirmationData`.
     AddNotBeforeOnBearer,
     /// Pad `<saml2:Issuer>` with non-XML-1.0 whitespace (`U+00A0`).
@@ -149,9 +153,11 @@ impl ResponseAttackKind {
                 | Self::SwapDestination
                 | Self::SwapAudience
                 | Self::SwapIssuer
+                | Self::RemoveResponseIssuer
                 | Self::SwapIssuerFormat
                 | Self::NonSuccessStatusCode
                 | Self::RemoveAuthnInstant
+                | Self::RemoveAuthnContext
                 | Self::AddNotBeforeOnBearer
                 | Self::NbspPadIssuer
                 | Self::NbspPadDestination
@@ -635,6 +641,17 @@ pub fn mutate_response(
                 format!("{}https://evil-idp.example{}", &xml[..pos], &xml[end..])
             }
         }
+        ResponseAttackKind::RemoveResponseIssuer => {
+            if base.mode == ResponseMode::Case2 {
+                return None;
+            }
+            let status_pos = xml.find("<saml2p:Status")?;
+            let open = "<saml2:Issuer>";
+            let close = "</saml2:Issuer>";
+            let pos = xml[..status_pos].find(open)?;
+            let end = pos + xml[pos..status_pos].find(close)? + close.len();
+            format!("{}{}", &xml[..pos], &xml[end..])
+        }
         ResponseAttackKind::SwapIssuerFormat => {
             if base.mode == ResponseMode::Case2 {
                 let a_pos = xml.find("<saml2:Assertion")?;
@@ -672,6 +689,16 @@ pub fn mutate_response(
             let needle = " AuthnInstant=\"";
             let pos = xml.find(needle)?;
             let end = pos + needle.len() + xml[pos + needle.len()..].find('"')? + 1;
+            format!("{}{}", &xml[..pos], &xml[end..])
+        }
+        ResponseAttackKind::RemoveAuthnContext => {
+            if base.mode.is_encrypted() {
+                return None;
+            }
+            let open = "<saml2:AuthnContext>";
+            let close = "</saml2:AuthnContext>";
+            let pos = xml.find(open)?;
+            let end = pos + xml[pos..].find(close)? + close.len();
             format!("{}{}", &xml[..pos], &xml[end..])
         }
         ResponseAttackKind::AddNotBeforeOnBearer => {
@@ -823,7 +850,7 @@ pub fn mutate_response(
                 base.inner_assertion_xml.as_bytes(),
                 rng,
             );
-            ea.data.as_mut()?.key_info.as_mut()?.encrypted_key[0]
+            ea.data.as_mut()?.key_info.as_mut()?.encrypted_keys[0]
                 .encryption_method
                 .as_mut()?
                 .oaep_params = Some("AA==".to_owned());
@@ -845,7 +872,7 @@ pub fn mutate_response(
                 base.inner_assertion_xml.as_bytes(),
                 rng,
             );
-            ea.data.as_mut()?.key_info.as_mut()?.encrypted_key[0]
+            ea.data.as_mut()?.key_info.as_mut()?.encrypted_keys[0]
                 .encryption_method
                 .as_mut()?
                 .oaep_params = Some(String::new());
@@ -1200,7 +1227,7 @@ pub fn mutate_redirect_url(url: &str, kind: RedirectAttackKind) -> Option<(Strin
                 SignatureAlgorithm::EcdsaSha256,
                 SignatureAlgorithm::EcdsaSha256.digest(),
             );
-            if let Some(reference) = sig.signed_info.reference.first_mut() {
+            if let Some(reference) = sig.signed_info.references.first_mut() {
                 reference.digest_value = Some(DigestValue {
                     base64_content: Some(String::from("AAAA")),
                 });

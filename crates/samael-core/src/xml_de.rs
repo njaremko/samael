@@ -23,12 +23,11 @@ use crate::ns::{
 };
 use crate::traits::{
     AttrScratch, ParseError, borrow_input_str, find_subslice, is_doctype_read_error,
-    is_invalid_xml_comment, is_xml_whitespace, normalize_xml_attr, resolve_xml_general_ref,
-    trim_xml_ws, validate_xml_pi, visit_valid_start_tag_attrs,
+    is_invalid_xml_comment, is_valid_ncname, is_xml_whitespace, normalize_xml_attr,
+    resolve_xml_general_ref, trim_xml_ws, validate_xml_pi, visit_valid_start_tag_attrs,
 };
 
 const SMALL_NS_LIMIT: usize = 16;
-const _: () = assert!(DEFAULT_MAX_XML_DEPTH <= u128::BITS as usize);
 
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
@@ -55,6 +54,7 @@ enum NsKind {
     XmlEnc11,
     XmlExcC14n,
     Mdui,
+    Xs,
     Other,
 }
 
@@ -78,7 +78,7 @@ const STATIC_NS: &[(NsKind, &str)] = &[
     (NsKind::XmlEnc11, XML_ENC11_NS),
     (NsKind::XmlExcC14n, XML_EXC_C14N_NS),
     (NsKind::Mdui, MDUI_NAMESPACE),
-    (NsKind::Other, XML_XS_NS),
+    (NsKind::Xs, XML_XS_NS),
 ];
 const XML_BINDING: NsBinding = NsBinding {
     id: 1,
@@ -94,11 +94,18 @@ const FIRST_DYNAMIC_NS_ID: u32 = STATIC_NS.len() as u32;
 ///
 /// The empty string `""` represents the default namespace (`xmlns="..."`).
 /// Reserved `xml` and `xmlns` bindings are handled inline without allocating.
+#[derive(Copy, Clone, Debug)]
+struct NsFrame {
+    bound: usize,
+    own_xmlns: usize,
+    elem_had_bound_ns: bool,
+}
+
 struct NsScope<'de> {
     small: Vec<(&'de str, NsBinding)>,
     map: Option<HashMap<&'de str, NsBinding>>,
     undo: Vec<(&'de str, Option<NsBinding>)>,
-    frame_counts: Vec<usize>,
+    frames: Vec<NsFrame>,
     uri_to_id: HashMap<Rc<str>, u32>,
     id_to_uri: HashMap<u32, (Rc<str>, usize)>,
     next_uri_id: u32,
@@ -110,7 +117,7 @@ impl<'de> NsScope<'de> {
             small: Vec::new(),
             map: None,
             undo: Vec::new(),
-            frame_counts: Vec::new(),
+            frames: Vec::new(),
             uri_to_id: HashMap::new(),
             id_to_uri: HashMap::new(),
             next_uri_id: FIRST_DYNAMIC_NS_ID,
@@ -124,8 +131,12 @@ impl<'de> NsScope<'de> {
     }
 
     #[inline]
-    fn push_frame(&mut self, count: usize) {
-        self.frame_counts.push(count);
+    fn push_frame(&mut self, bound: usize, own_xmlns: usize, elem_had_bound_ns: bool) {
+        self.frames.push(NsFrame {
+            bound,
+            own_xmlns,
+            elem_had_bound_ns,
+        });
     }
 
     fn intern_uri(&mut self, uri: &str) -> Result<NsBinding, ParseError> {
@@ -200,11 +211,9 @@ impl<'de> NsScope<'de> {
         Ok(())
     }
 
-    fn pop(&mut self) {
-        let Some(count) = self.frame_counts.pop() else {
-            return;
-        };
-        for _ in 0..count {
+    fn pop(&mut self) -> Option<NsFrame> {
+        let frame = self.frames.pop()?;
+        for _ in 0..frame.bound {
             let Some((prefix, prev)) = self.undo.pop() else {
                 break;
             };
@@ -225,6 +234,7 @@ impl<'de> NsScope<'de> {
                 self.release_uri(binding.id);
             }
         }
+        Some(frame)
     }
 
     fn get(&self, prefix: &str) -> Option<NsBinding> {
@@ -256,14 +266,13 @@ impl<'de> NsScope<'de> {
 enum ElemNs {
     None,
     Empty,
-    UnboundPrefix,
     Known(NsKind),
     Foreign,
 }
 
 impl ElemNs {
     const fn is_bound(self) -> bool {
-        !matches!(self, Self::None | Self::UnboundPrefix)
+        !matches!(self, Self::None)
     }
 
     const fn from_kind(kind: NsKind) -> Self {
@@ -281,6 +290,7 @@ impl ElemNs {
             | NsKind::Xmlns
             | NsKind::Xsi
             | NsKind::Remd
+            | NsKind::Xs
             | NsKind::Other => Self::Foreign,
         }
     }
@@ -288,12 +298,8 @@ impl ElemNs {
 
 #[derive(Copy, Clone, Default)]
 struct ElemCtx {
-    parent_struct: &'static str,
-    parent_is_conditions: bool,
-    parent_has_bound_ns: bool,
     foreign: bool,
     as_value_field: bool,
-    allow_siblings: bool,
 }
 
 enum AttrKey {
@@ -343,19 +349,19 @@ struct XmlDeserializer<'de> {
     input: &'de str,
     reader: Reader<&'de [u8]>,
     saw_any_event: bool,
-    reject_unbound_prefixes: bool,
-    depth: usize,
+    max_depth_limit: usize,
+    max_nodes_limit: u32,
+    allow_trailing_misc: bool,
+    in_epilogue_reject_misc: bool,
     max_depth: usize,
-    bound_ns_mask: u128,
+    bound_ns_count: usize,
     elem_count: u32,
     ns_scope: NsScope<'de>,
     in_scope_xmlns: usize,
-    xmlns_counts: Vec<usize>,
     attr_scratch: AttrScratch,
     attrs_pool: Vec<ParsedAttr>,
     attr_arena: String,
     pending_raw: Option<PendingRaw<'de>>,
-    peeked_token: Option<Token<'de>>,
     text_cow: Cow<'de, str>,
     text_buf: String,
 }
@@ -370,303 +376,137 @@ fn push_normalized_attr(
     Ok(start..arena.len())
 }
 
-/// Returns the canonical namespace expected for `child_local` inside `parent_struct` (the
-/// Rust/serde struct name passed to `Deserializer::deserialize_struct`), or `None` for
-/// unknown/synthetic structs or wildcard extension children.
-fn expected_child_ns(parent_struct: &str, child_local: &str) -> Option<NsKind> {
-    if matches!(child_local, "Signature")
-        && matches!(
-            parent_struct,
-            "Assertion"
-                | "AuthnRequest"
-                | "Response"
-                | "LogoutRequest"
-                | "LogoutResponse"
-                | "EntityDescriptor"
-                | "EntitiesDescriptor"
-                | "RoleDescriptor"
-                | "IdpSsoDescriptor"
-                | "SpSsoDescriptor"
-                | "AuthnAuthorityDescriptor"
-                | "AttributeAuthorityDescriptor"
-                | "PdpDescriptor"
-                | "AffiliationDescriptor"
-        )
-    {
-        return Some(NsKind::XmlDsig);
-    }
-    if matches!(
-        parent_struct,
-        "RoleDescriptor"
-            | "IdpSsoDescriptor"
-            | "SpSsoDescriptor"
-            | "AuthnAuthorityDescriptor"
-            | "AttributeAuthorityDescriptor"
-            | "PdpDescriptor"
-    ) && matches!(
-        child_local,
-        "Extensions" | "Organization" | "KeyDescriptor" | "ContactPerson"
-    ) {
-        return Some(NsKind::SamlMetadata);
-    }
-    match parent_struct {
-        "AuthnRequest" => match child_local {
-            "Issuer" | "Subject" | "Conditions" => Some(NsKind::SamlAssertion),
-            "NameIDPolicy" | "RequestedAuthnContext" | "Extensions" => Some(NsKind::SamlProtocol),
+/// Returns the canonical XML namespace expected for a known SAML / Metadata / XMLDSig /
+/// XML-Enc / MDUI element local name under `parent_ns`.
+///
+/// Across the entire SAML 2.0 vocabulary, only `Extensions` and `EncryptionMethod` belong to
+/// more than one namespace, and both inherit their parent's XML namespace.
+fn expected_element_ns(parent_ns: ElemNs, child_local: &str) -> Option<NsKind> {
+    match child_local {
+        "Extensions" => match parent_ns {
+            ElemNs::Known(NsKind::SamlProtocol) => Some(NsKind::SamlProtocol),
+            ElemNs::Known(NsKind::SamlMetadata) => Some(NsKind::SamlMetadata),
             _ => None,
         },
-        "Response" => match child_local {
-            "Issuer" | "Assertion" | "EncryptedAssertion" => Some(NsKind::SamlAssertion),
-            "Status" | "Extensions" => Some(NsKind::SamlProtocol),
+        "EncryptionMethod" => match parent_ns {
+            ElemNs::Known(NsKind::SamlMetadata) => Some(NsKind::SamlMetadata),
+            ElemNs::Known(NsKind::XmlEnc) => Some(NsKind::XmlEnc),
             _ => None,
         },
-        "LogoutRequest" => match child_local {
-            "Issuer" | "BaseID" | "NameID" | "EncryptedID" => Some(NsKind::SamlAssertion),
-            "SessionIndex" | "Extensions" => Some(NsKind::SamlProtocol),
-            _ => None,
-        },
-        "LogoutResponse" => match child_local {
-            "Issuer" => Some(NsKind::SamlAssertion),
-            "Status" | "Extensions" => Some(NsKind::SamlProtocol),
-            _ => None,
-        },
-        "Status" => match child_local {
-            "StatusCode" | "StatusMessage" | "StatusDetail" => Some(NsKind::SamlProtocol),
-            _ => None,
-        },
-        "StatusCode" | "RawStatusCode" => match child_local {
-            "StatusCode" => Some(NsKind::SamlProtocol),
-            _ => None,
-        },
-        "RequestedAuthnContext" => match child_local {
-            "AuthnContextClassRef" | "AuthnContextDeclRef" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "Assertion" => match child_local {
-            "Issuer"
-            | "Subject"
-            | "Conditions"
-            | "Advice"
-            | "Statement"
-            | "AuthnStatement"
-            | "AuthzDecisionStatement"
-            | "AttributeStatement" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "Subject" => match child_local {
-            "BaseID" | "NameID" | "EncryptedID" | "SubjectConfirmation" => {
-                Some(NsKind::SamlAssertion)
-            }
-            _ => None,
-        },
-        "SubjectConfirmation" => match child_local {
-            "BaseID" | "NameID" | "EncryptedID" | "SubjectConfirmationData" => {
-                Some(NsKind::SamlAssertion)
-            }
-            _ => None,
-        },
-        "Conditions" => match child_local {
-            "Condition" | "AudienceRestriction" | "OneTimeUse" | "ProxyRestriction" => {
-                Some(NsKind::SamlAssertion)
-            }
-            _ => None,
-        },
-        "AudienceRestriction" | "ProxyRestriction" => match child_local {
-            "Audience" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "AttributeStatement" => match child_local {
-            "Attribute" | "EncryptedAttribute" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "Attribute" | "RequestedAttribute" => match child_local {
-            "AttributeValue" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "AuthnStatement" => match child_local {
-            "SubjectLocality" | "AuthnContext" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "AuthnContext" => match child_local {
-            "AuthnContextClassRef" | "AuthnContextDeclRef" | "AuthenticatingAuthority" => {
-                Some(NsKind::SamlAssertion)
-            }
-            _ => None,
-        },
-        "EncryptedAssertion" => match child_local {
-            "EncryptedData" | "EncryptedKey" => Some(NsKind::XmlEnc),
-            _ => None,
-        },
-        "EncryptedData" | "EncryptedKey" => match child_local {
-            "EncryptionMethod" | "CipherData" => Some(NsKind::XmlEnc),
-            "KeyInfo" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "EncryptedKeyInfo" => match child_local {
-            "EncryptedKey" => Some(NsKind::XmlEnc),
-            "RetrievalMethod" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "CipherData" => match child_local {
-            "CipherValue" => Some(NsKind::XmlEnc),
-            _ => None,
-        },
-        "EncryptionMethod" => match child_local {
-            "DigestMethod" => Some(NsKind::XmlDsig),
-            "OAEPparams" | "KeySize" => Some(NsKind::XmlEnc),
-            "MGF" => Some(NsKind::XmlEnc11),
-            _ => None,
-        },
-        "EntitiesDescriptor" => match child_local {
-            "Extensions" | "EntitiesDescriptor" | "EntityDescriptor" => Some(NsKind::SamlMetadata),
-            _ => None,
-        },
-        "EntityDescriptor" => match child_local {
-            "Extensions"
-            | "RoleDescriptor"
-            | "IDPSSODescriptor"
-            | "SPSSODescriptor"
-            | "AuthnAuthorityDescriptor"
-            | "AttributeAuthorityDescriptor"
-            | "PDPDescriptor"
-            | "AffiliationDescriptor"
-            | "Organization"
-            | "ContactPerson"
-            | "AdditionalMetadataLocation" => Some(NsKind::SamlMetadata),
-            _ => None,
-        },
-        "IdpSsoDescriptor" => match child_local {
-            "ArtifactResolutionService"
-            | "SingleLogoutService"
-            | "ManageNameIDService"
-            | "NameIDFormat"
-            | "SingleSignOnService"
-            | "NameIDMappingService"
-            | "AssertionIDRequestService"
-            | "AttributeProfile" => Some(NsKind::SamlMetadata),
-            "Attribute" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "SpSsoDescriptor" => match child_local {
-            "ArtifactResolutionService"
-            | "SingleLogoutService"
-            | "ManageNameIDService"
-            | "NameIDFormat"
-            | "AssertionConsumerService"
-            | "AttributeConsumingService" => Some(NsKind::SamlMetadata),
-            _ => None,
-        },
-        "AuthnAuthorityDescriptor" => match child_local {
-            "AuthnQueryService" | "AssertionIDRequestService" | "NameIDFormat" => {
-                Some(NsKind::SamlMetadata)
-            }
-            _ => None,
-        },
-        "AttributeAuthorityDescriptor" => match child_local {
-            "AttributeService"
-            | "AssertionIDRequestService"
-            | "NameIDFormat"
-            | "AttributeProfile" => Some(NsKind::SamlMetadata),
-            "Attribute" => Some(NsKind::SamlAssertion),
-            _ => None,
-        },
-        "PdpDescriptor" => match child_local {
-            "AuthzService" | "AssertionIDRequestService" | "NameIDFormat" => {
-                Some(NsKind::SamlMetadata)
-            }
-            _ => None,
-        },
-        "KeyDescriptor" => match child_local {
-            "KeyInfo" => Some(NsKind::XmlDsig),
-            "EncryptionMethod" => Some(NsKind::SamlMetadata),
-            _ => None,
-        },
-        "AttributeConsumingService" => match child_local {
-            "ServiceName" | "ServiceDescription" | "RequestedAttribute" => {
-                Some(NsKind::SamlMetadata)
-            }
-            _ => None,
-        },
-        "Organization" => match child_local {
-            "Extensions" | "OrganizationName" | "OrganizationDisplayName" | "OrganizationURL" => {
-                Some(NsKind::SamlMetadata)
-            }
-            _ => None,
-        },
-        "ContactPerson" => match child_local {
-            "Extensions" | "Company" | "GivenName" | "SurName" | "EmailAddress"
-            | "TelephoneNumber" => Some(NsKind::SamlMetadata),
-            _ => None,
-        },
-        "AffiliationDescriptor" => match child_local {
-            "Extensions" | "AffiliateMember" | "KeyDescriptor" => Some(NsKind::SamlMetadata),
-            _ => None,
-        },
-        "RoleExtensions" | "Extensions" => match child_local {
-            "UIInfo" | "DiscoHints" => Some(NsKind::Mdui),
-            _ => None,
-        },
-        "UiInfo" | "UIInfo" => match child_local {
-            "DisplayName"
-            | "Description"
-            | "Keywords"
-            | "Logo"
-            | "InformationURL"
-            | "PrivacyStatementURL" => Some(NsKind::Mdui),
-            _ => None,
-        },
-        "Signature" => match child_local {
-            "SignedInfo" | "SignatureValue" | "KeyInfo" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "SignedInfo" => match child_local {
-            "CanonicalizationMethod" | "SignatureMethod" | "Reference" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "CanonicalizationMethod" => match child_local {
-            "InclusiveNamespaces" => Some(NsKind::XmlExcC14n),
-            _ => None,
-        },
-        "SignatureMethod" => match child_local {
-            "HMACOutputLength" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "Reference" => match child_local {
-            "Transforms" | "DigestMethod" | "DigestValue" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "Transforms" => match child_local {
-            "Transform" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "Transform" => match child_local {
-            "XPath" => Some(NsKind::XmlDsig),
-            "InclusiveNamespaces" => Some(NsKind::XmlExcC14n),
-            _ => None,
-        },
-        "KeyInfo" => match child_local {
-            "X509Data" | "RetrievalMethod" | "KeyValue" | "KeyName" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "X509Data" => match child_local {
-            "X509Certificate" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "KeyValue" => match child_local {
-            "RSAKeyValue" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
-        "RsaKeyValue" => match child_local {
-            "Modulus" | "Exponent" => Some(NsKind::XmlDsig),
-            _ => None,
-        },
+        "Status"
+        | "StatusCode"
+        | "StatusMessage"
+        | "StatusDetail"
+        | "NameIDPolicy"
+        | "RequestedAuthnContext"
+        | "SessionIndex" => Some(NsKind::SamlProtocol),
+        "Issuer"
+        | "Subject"
+        | "Conditions"
+        | "Assertion"
+        | "EncryptedAssertion"
+        | "BaseID"
+        | "NameID"
+        | "EncryptedID"
+        | "AuthnContextClassRef"
+        | "AuthnContextDecl"
+        | "AuthnContextDeclRef"
+        | "AuthenticatingAuthority"
+        | "Advice"
+        | "Statement"
+        | "AuthnStatement"
+        | "AuthzDecisionStatement"
+        | "AttributeStatement"
+        | "SubjectConfirmation"
+        | "SubjectConfirmationData"
+        | "Condition"
+        | "AudienceRestriction"
+        | "OneTimeUse"
+        | "ProxyRestriction"
+        | "Audience"
+        | "Attribute"
+        | "EncryptedAttribute"
+        | "AttributeValue"
+        | "SubjectLocality"
+        | "AuthnContext" => Some(NsKind::SamlAssertion),
+        "Signature"
+        | "SignedInfo"
+        | "SignatureValue"
+        | "KeyInfo"
+        | "CanonicalizationMethod"
+        | "SignatureMethod"
+        | "HMACOutputLength"
+        | "Reference"
+        | "Transforms"
+        | "Transform"
+        | "XPath"
+        | "DigestMethod"
+        | "DigestValue"
+        | "X509Data"
+        | "X509Certificate"
+        | "RetrievalMethod"
+        | "KeyValue"
+        | "KeyName"
+        | "RSAKeyValue"
+        | "Modulus"
+        | "Exponent" => Some(NsKind::XmlDsig),
+        "EncryptedData" | "EncryptedKey" | "CipherData" | "CipherValue" | "OAEPparams"
+        | "KeySize" | "ReferenceList" | "DataReference" | "KeyReference" => Some(NsKind::XmlEnc),
+        "MGF" => Some(NsKind::XmlEnc11),
+        "InclusiveNamespaces" => Some(NsKind::XmlExcC14n),
+        "UIInfo"
+        | "DiscoHints"
+        | "DisplayName"
+        | "Description"
+        | "Keywords"
+        | "Logo"
+        | "InformationURL"
+        | "PrivacyStatementURL" => Some(NsKind::Mdui),
+        "EntitiesDescriptor"
+        | "EntityDescriptor"
+        | "RoleDescriptor"
+        | "IDPSSODescriptor"
+        | "SPSSODescriptor"
+        | "AuthnAuthorityDescriptor"
+        | "AttributeAuthorityDescriptor"
+        | "PDPDescriptor"
+        | "AffiliationDescriptor"
+        | "Organization"
+        | "KeyDescriptor"
+        | "ContactPerson"
+        | "AdditionalMetadataLocation"
+        | "ArtifactResolutionService"
+        | "SingleLogoutService"
+        | "ManageNameIDService"
+        | "NameIDFormat"
+        | "SingleSignOnService"
+        | "NameIDMappingService"
+        | "AssertionIDRequestService"
+        | "AttributeProfile"
+        | "AssertionConsumerService"
+        | "AttributeConsumingService"
+        | "AuthnQueryService"
+        | "AttributeService"
+        | "AuthzService"
+        | "ServiceName"
+        | "ServiceDescription"
+        | "RequestedAttribute"
+        | "OrganizationName"
+        | "OrganizationDisplayName"
+        | "OrganizationURL"
+        | "Company"
+        | "GivenName"
+        | "SurName"
+        | "EmailAddress"
+        | "TelephoneNumber"
+        | "AffiliateMember" => Some(NsKind::SamlMetadata),
         _ => None,
     }
 }
 
 fn is_foreign_element(
     ns: ElemNs,
-    parent_struct: &str,
+    parent_ns: ElemNs,
     child_local: &str,
     parent_is_conditions: bool,
     parent_has_bound_ns: bool,
@@ -675,15 +515,14 @@ fn is_foreign_element(
         match ns {
             ElemNs::Foreign | ElemNs::Empty => true,
             ElemNs::Known(kind) => kind != NsKind::SamlAssertion,
-            ElemNs::None | ElemNs::UnboundPrefix => parent_has_bound_ns,
+            ElemNs::None => parent_has_bound_ns,
         }
     } else {
         match ns {
             ElemNs::Foreign | ElemNs::Empty => true,
             ElemNs::None => parent_has_bound_ns,
-            ElemNs::UnboundPrefix => false,
             ElemNs::Known(actual) => {
-                expected_child_ns(parent_struct, child_local).is_some_and(|exp| actual != exp)
+                expected_element_ns(parent_ns, child_local).is_some_and(|exp| actual != exp)
             }
         }
     }
@@ -734,7 +573,12 @@ fn parse_single_char(raw: &str) -> Result<char, DeErr> {
 }
 
 impl<'de> XmlDeserializer<'de> {
-    fn new(input: &'de str) -> Self {
+    fn new(
+        input: &'de str,
+        max_depth_limit: usize,
+        max_nodes_limit: u32,
+        allow_trailing_misc: bool,
+    ) -> Self {
         let mut reader = Reader::from_str(input);
         let cfg = reader.config_mut();
         cfg.expand_empty_elements = false;
@@ -743,19 +587,19 @@ impl<'de> XmlDeserializer<'de> {
             input,
             reader,
             saw_any_event: false,
-            reject_unbound_prefixes: false,
-            depth: 0,
+            max_depth_limit,
+            max_nodes_limit,
+            allow_trailing_misc,
+            in_epilogue_reject_misc: false,
             max_depth: 0,
-            bound_ns_mask: 0,
+            bound_ns_count: 0,
             elem_count: 0,
             ns_scope: NsScope::new(),
             in_scope_xmlns: 0,
-            xmlns_counts: Vec::new(),
             attr_scratch: AttrScratch::new(),
             attrs_pool: Vec::new(),
             attr_arena: String::new(),
             pending_raw: None,
-            peeked_token: None,
             text_cow: Cow::Borrowed(""),
             text_buf: String::new(),
         }
@@ -763,9 +607,9 @@ impl<'de> XmlDeserializer<'de> {
 
     #[inline]
     fn count_element(&mut self) -> Result<(), ParseError> {
-        if self.elem_count >= DEFAULT_MAX_XML_NODES {
+        if self.elem_count >= self.max_nodes_limit {
             return Err(ParseError::MaxNodesExceeded {
-                max: DEFAULT_MAX_XML_NODES,
+                max: self.max_nodes_limit,
             });
         }
         self.elem_count += 1;
@@ -841,12 +685,12 @@ impl<'de> XmlDeserializer<'de> {
 
     #[inline]
     fn leave_element(&mut self) {
-        self.ns_scope.pop();
-        if let Some(own) = self.xmlns_counts.pop() {
-            self.in_scope_xmlns -= own;
+        if let Some(frame) = self.ns_scope.pop() {
+            self.in_scope_xmlns -= frame.own_xmlns;
+            if frame.elem_had_bound_ns {
+                self.bound_ns_count -= 1;
+            }
         }
-        self.depth = self.depth.saturating_sub(1);
-        self.bound_ns_mask &= !(1u128 << self.depth);
     }
 
     fn enter_start_tag(
@@ -863,9 +707,9 @@ impl<'de> XmlDeserializer<'de> {
         tag: &BytesStart<'de>,
         collect_attrs: bool,
     ) -> Result<(StartInfo<'de>, Option<u32>), ParseError> {
-        if self.depth >= DEFAULT_MAX_XML_DEPTH {
+        if self.ns_scope.frames.len() >= self.max_depth_limit {
             return Err(ParseError::MaxDepthExceeded {
-                max: DEFAULT_MAX_XML_DEPTH,
+                max: self.max_depth_limit,
             });
         }
         let attrs_start = self.attrs_pool.len();
@@ -916,19 +760,13 @@ impl<'de> XmlDeserializer<'de> {
             },
         )?;
 
-        self.ns_scope.push_frame(bound);
-        self.xmlns_counts.push(own_xmlns);
-        self.in_scope_xmlns += own_xmlns;
         let (elem_ns, elem_ns_id) = match elem_prefix {
             Some(prefix) => match self.ns_scope.get(prefix) {
                 Some(b) => (ElemNs::from_kind(b.kind), Some(b.id)),
                 None => {
-                    if self.reject_unbound_prefixes {
-                        return Err(ParseError::InvalidValue(format!(
-                            "unbound namespace prefix `{prefix}`"
-                        )));
-                    }
-                    (ElemNs::UnboundPrefix, None)
+                    return Err(ParseError::InvalidValue(format!(
+                        "unbound namespace prefix `{prefix}`"
+                    )));
                 }
             },
             None => match self.ns_scope.get("") {
@@ -937,6 +775,13 @@ impl<'de> XmlDeserializer<'de> {
                 Some(b) => (ElemNs::from_kind(b.kind), Some(b.id)),
             },
         };
+        let elem_had_bound_ns = elem_ns.is_bound();
+        self.ns_scope
+            .push_frame(bound, own_xmlns, elem_had_bound_ns);
+        self.in_scope_xmlns += own_xmlns;
+        if elem_had_bound_ns {
+            self.bound_ns_count += 1;
+        }
         let local = borrow_input_str(self.input, elem_local);
 
         let mut is_nil = false;
@@ -945,50 +790,113 @@ impl<'de> XmlDeserializer<'de> {
             self.attr_scratch.clear();
         }
         for (aprefix, alocal, attr) in first_prefixed.into_iter().chain(extra_prefixed) {
-            let binding = self.ns_scope.get(aprefix);
-            if binding.is_none() && self.reject_unbound_prefixes {
+            let Some(b) = self.ns_scope.get(aprefix) else {
                 return Err(ParseError::InvalidValue(format!(
                     "unbound attribute namespace prefix `{aprefix}`"
                 )));
-            }
-            if check_expanded_dups
-                && let Some(b) = binding
-                && !self.attr_scratch.insert_pair(b.id, alocal.as_bytes())
-            {
+            };
+            if check_expanded_dups && !self.attr_scratch.insert_pair(b.id, alocal.as_bytes()) {
                 let uri = self.ns_scope.uri_of(b.id);
                 return Err(ParseError::InvalidValue(format!(
                     "duplicate expanded XML attribute '{{{uri}}}{alocal}'"
                 )));
             }
-            let ans_kind = binding.map(|b| b.kind);
-            let mapped_key = match ans_kind {
-                Some(NsKind::Remd) if alocal == "contactType" => "@remd:contactType",
-                Some(NsKind::Xsi) if alocal == "type" => "@xsi:type",
-                _ => "@{}",
-            };
-            if ans_kind == Some(NsKind::Xsi) && alocal == "nil" {
+            let ans_kind = b.kind;
+            if ans_kind == NsKind::Xsi && alocal == "nil" {
                 let value = normalize_xml_attr(&attr)?;
                 is_nil = parse_xml_bool(&value).map_err(|e| e.0)?;
+                if collect_attrs && is_nil {
+                    let start = self.attr_arena.len();
+                    self.attr_arena.push_str("true");
+                    self.attrs_pool.push(ParsedAttr {
+                        key: AttrKey::Static("@xsi:nil"),
+                        value: start..self.attr_arena.len(),
+                    });
+                }
+                continue;
             }
-            if collect_attrs {
-                let value = if mapped_key == "@{}" {
-                    0..0
-                } else {
-                    push_normalized_attr(&mut self.attr_arena, &attr)?
-                };
-                self.attrs_pool.push(ParsedAttr {
-                    key: AttrKey::Static(mapped_key),
-                    value,
-                });
+            if !collect_attrs {
+                continue;
             }
-        }
-
-        if elem_ns.is_bound() {
-            self.bound_ns_mask |= 1u128 << self.depth;
+            match ans_kind {
+                NsKind::Remd if alocal == "contactType" => {
+                    let value = push_normalized_attr(&mut self.attr_arena, &attr)?;
+                    self.attrs_pool.push(ParsedAttr {
+                        key: AttrKey::Static("@remd:contactType"),
+                        value,
+                    });
+                }
+                NsKind::Xsi if alocal == "type" => {
+                    let raw = normalize_xml_attr(&attr)?;
+                    let trimmed = trim_xml_ws(&raw);
+                    let start = self.attr_arena.len();
+                    if let Some((qprefix, qlocal)) = trimmed.split_once(':') {
+                        if is_valid_ncname(qprefix) && is_valid_ncname(qlocal) {
+                            match self.ns_scope.get(qprefix) {
+                                Some(qb) if qb.kind == NsKind::Xs => {
+                                    self.attr_arena.push_str("xs:");
+                                    self.attr_arena.push_str(qlocal);
+                                }
+                                Some(qb) if qb.kind == NsKind::Xsi => {
+                                    self.attr_arena.push_str("xsi:");
+                                    self.attr_arena.push_str(qlocal);
+                                }
+                                Some(qb) if qb.kind == NsKind::SamlAssertion => {
+                                    self.attr_arena.push_str("saml2:");
+                                    self.attr_arena.push_str(qlocal);
+                                }
+                                Some(qb) if qb.kind == NsKind::Xml => {
+                                    self.attr_arena.push_str("xml:");
+                                    self.attr_arena.push_str(qlocal);
+                                }
+                                Some(qb) => {
+                                    let uri = self.ns_scope.uri_of(qb.id);
+                                    self.attr_arena.push('{');
+                                    self.attr_arena.push_str(uri);
+                                    self.attr_arena.push('}');
+                                    self.attr_arena.push_str(qlocal);
+                                }
+                                None => self.attr_arena.push_str(trimmed),
+                            }
+                        } else {
+                            self.attr_arena.push_str(&raw);
+                        }
+                    } else if is_valid_ncname(trimmed) {
+                        match self.ns_scope.get("") {
+                            Some(qb) if qb.kind == NsKind::Xs => {
+                                self.attr_arena.push_str("xs:");
+                                self.attr_arena.push_str(trimmed);
+                            }
+                            Some(qb) if qb.kind == NsKind::Xsi => {
+                                self.attr_arena.push_str("xsi:");
+                                self.attr_arena.push_str(trimmed);
+                            }
+                            Some(qb) if qb.kind == NsKind::SamlAssertion => {
+                                self.attr_arena.push_str("saml2:");
+                                self.attr_arena.push_str(trimmed);
+                            }
+                            Some(qb) if qb.kind != NsKind::Empty => {
+                                let uri = self.ns_scope.uri_of(qb.id);
+                                self.attr_arena.push('{');
+                                self.attr_arena.push_str(uri);
+                                self.attr_arena.push('}');
+                                self.attr_arena.push_str(trimmed);
+                            }
+                            _ => self.attr_arena.push_str(trimmed),
+                        }
+                    } else {
+                        self.attr_arena.push_str(&raw);
+                    }
+                    self.attrs_pool.push(ParsedAttr {
+                        key: AttrKey::Static("@xsi:type"),
+                        value: start..self.attr_arena.len(),
+                    });
+                }
+                _ => {}
+            }
         }
         let attrs_end = self.attrs_pool.len();
-        self.depth += 1;
-        self.max_depth = self.max_depth.max(self.depth);
+        self.max_depth = self.max_depth.max(self.ns_scope.frames.len());
         Ok((
             StartInfo {
                 local,
@@ -1004,7 +912,7 @@ impl<'de> XmlDeserializer<'de> {
 
     fn read_root_start(
         &mut self,
-        expected_root: Option<(&[&str], &str, bool)>,
+        expected_root: Option<(&[&str], &str)>,
     ) -> Result<StartInfo<'de>, ParseError> {
         let (tag, is_empty) = loop {
             match self.read_content_event()? {
@@ -1033,7 +941,7 @@ impl<'de> XmlDeserializer<'de> {
             }
         };
         let (info, bound_ns_id) = self.enter_start_tag_with_ns(&tag, true)?;
-        if let Some((expected_locals, expected_ns, require_ns)) = expected_root {
+        if let Some((expected_locals, expected_ns)) = expected_root {
             if !expected_locals.contains(&info.local) {
                 return Err(ParseError::InvalidValue(format!(
                     "unexpected root element `{}`",
@@ -1043,12 +951,7 @@ impl<'de> XmlDeserializer<'de> {
             // Resolve while the root's namespace frame is still active (before leaving an
             // empty root element releases any dynamic URI entry).
             let bound_ns = bound_ns_id.map(|id| self.ns_scope.uri_of(id));
-            let ns_mismatch = if require_ns {
-                bound_ns != Some(expected_ns)
-            } else {
-                bound_ns.is_some_and(|uri| uri != expected_ns)
-            };
-            if ns_mismatch {
+            if bound_ns != Some(expected_ns) {
                 return Err(ParseError::InvalidValue(format!(
                     "unexpected root namespace for `{}`",
                     info.local
@@ -1079,8 +982,18 @@ impl<'de> XmlDeserializer<'de> {
                     ));
                 }
                 Event::Decl(_) => {}
-                Event::PI(pi) => validate_xml_pi(pi.as_ref())?,
-                Event::Comment(comment) => check_xml_comment(comment.as_ref())?,
+                Event::PI(pi) => {
+                    validate_xml_pi(pi.as_ref())?;
+                    if self.in_epilogue_reject_misc {
+                        return Err(ParseError::TrailingContent);
+                    }
+                }
+                Event::Comment(comment) => {
+                    check_xml_comment(comment.as_ref())?;
+                    if self.in_epilogue_reject_misc {
+                        return Err(ParseError::TrailingContent);
+                    }
+                }
                 Event::Start(tag) => {
                     self.count_element()?;
                     return Ok(RawEvent::Start(tag));
@@ -1114,9 +1027,6 @@ impl<'de> XmlDeserializer<'de> {
     }
 
     fn next_token(&mut self) -> Result<Token<'de>, ParseError> {
-        if let Some(tok) = self.peeked_token.take() {
-            return Ok(tok);
-        }
         if let Some(raw) = self.pending_raw.take() {
             return Ok(self.emit_pending_raw(raw));
         }
@@ -1175,7 +1085,7 @@ impl<'de> XmlDeserializer<'de> {
         arena_start: usize,
         is_nil: bool,
     ) -> Result<(), ParseError> {
-        self.skip_current_element_from(attrs_start, arena_start, 1, u128::from(is_nil))
+        self.skip_current_element_from(attrs_start, arena_start, 1, is_nil)
     }
 
     fn skip_current_element_from(
@@ -1183,20 +1093,12 @@ impl<'de> XmlDeserializer<'de> {
         attrs_start: usize,
         arena_start: usize,
         mut rel_depth: usize,
-        mut nil_mask: u128,
+        mut current_nil: bool,
     ) -> Result<(), ParseError> {
-        debug_assert!((1..=DEFAULT_MAX_XML_DEPTH).contains(&rel_depth));
+        debug_assert!(rel_depth >= 1);
         while rel_depth > 0 {
-            let current_nil = (nil_mask & (1u128 << (rel_depth - 1))) != 0;
             let (child_nil, is_end, has_content, is_eof) =
-                if let Some(tok) = self.peeked_token.take() {
-                    match tok {
-                        Token::Start(info) => (Some(info.is_nil), false, false, false),
-                        Token::Text { .. } => (None, false, true, false),
-                        Token::End => (None, true, false, false),
-                        Token::Eof => (None, false, false, true),
-                    }
-                } else if let Some(raw) = self.pending_raw.take() {
+                if let Some(raw) = self.pending_raw.take() {
                     match raw {
                         PendingRaw::Start(info) => (Some(info.is_nil), false, false, false),
                         PendingRaw::Empty(_) => (None, false, true, false),
@@ -1233,16 +1135,16 @@ impl<'de> XmlDeserializer<'de> {
                 ));
             }
             if is_end {
-                nil_mask &= !(1u128 << (rel_depth - 1));
+                // Any ancestor still open already had a child element and therefore could not
+                // have `xsi:nil="true"` without having failed immediately above.
+                current_nil = false;
                 rel_depth -= 1;
             } else if let Some(nil) = child_nil {
                 if current_nil {
                     return Err(xsi_nil_error());
                 }
                 rel_depth += 1;
-                if nil {
-                    nil_mask |= 1u128 << (rel_depth - 1);
-                }
+                current_nil = nil;
             } else if has_content && current_nil {
                 return Err(xsi_nil_error());
             }
@@ -1287,9 +1189,9 @@ impl<'de> XmlDeserializer<'de> {
     }
 
     fn finish_epilogue(&mut self) -> Result<(), ParseError> {
+        self.in_epilogue_reject_misc = !self.allow_trailing_misc;
         let mut saw_trailing = false;
-        let mut trailing_depth = self.depth;
-        debug_assert!(self.peeked_token.is_none());
+        let mut trailing_depth = self.ns_scope.frames.len();
         if let Some(raw) = self.pending_raw.take() {
             match raw {
                 PendingRaw::Start(_) | PendingRaw::Empty(_) | PendingRaw::End => {
@@ -1302,17 +1204,17 @@ impl<'de> XmlDeserializer<'de> {
             match self.read_content_event() {
                 Ok(RawEvent::Start(_)) => {
                     trailing_depth += 1;
-                    if trailing_depth > DEFAULT_MAX_XML_DEPTH {
+                    if trailing_depth > self.max_depth_limit {
                         return Err(ParseError::MaxDepthExceeded {
-                            max: DEFAULT_MAX_XML_DEPTH,
+                            max: self.max_depth_limit,
                         });
                     }
                     saw_trailing = true;
                 }
                 Ok(RawEvent::Empty(_)) => {
-                    if trailing_depth + 1 > DEFAULT_MAX_XML_DEPTH {
+                    if trailing_depth + 1 > self.max_depth_limit {
                         return Err(ParseError::MaxDepthExceeded {
-                            max: DEFAULT_MAX_XML_DEPTH,
+                            max: self.max_depth_limit,
                         });
                     }
                     saw_trailing = true;
@@ -1336,6 +1238,23 @@ impl<'de> XmlDeserializer<'de> {
             Err(ParseError::TrailingContent)
         } else {
             Ok(())
+        }
+    }
+
+    fn deserialize_text_cow<V: de::Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, DeErr> {
+        match std::mem::replace(&mut self.text_cow, Cow::Borrowed("")) {
+            Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+            Cow::Owned(s) => {
+                if s.capacity() <= s.len().saturating_mul(2).max(256) {
+                    visitor.visit_string(s)
+                } else {
+                    let res = visitor.visit_str(&s);
+                    if s.capacity() > self.text_buf.capacity() {
+                        self.text_buf = s;
+                    }
+                    res
+                }
+            }
         }
     }
 }
@@ -1468,20 +1387,7 @@ impl<'de> de::Deserializer<'de> for ElementDeserializer<'_, 'de> {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         self.load_scalar_text()?;
-        match std::mem::replace(&mut self.de.text_cow, Cow::Borrowed("")) {
-            Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
-            Cow::Owned(s) => {
-                if s.capacity() <= s.len().saturating_mul(2).max(256) {
-                    visitor.visit_string(s)
-                } else {
-                    let res = visitor.visit_str(&s);
-                    if s.capacity() > self.de.text_buf.capacity() {
-                        self.de.text_buf = s;
-                    }
-                    res
-                }
-            }
-        }
+        self.de.deserialize_text_cow(visitor)
     }
 
     fn deserialize_unit<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
@@ -1494,23 +1400,10 @@ impl<'de> de::Deserializer<'de> for ElementDeserializer<'_, 'de> {
         visitor.visit_unit()
     }
 
-    fn deserialize_seq<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let expected_key = self.mapped_key();
-        let mut seq = ConsecutiveElemSeqAccess {
-            de: self.de,
-            first: Some(self.start),
-            expected_key,
-            ctx: self.ctx,
-        };
-        let res = visitor.visit_seq(&mut seq);
-        if let Some(start) = seq.first.take() {
-            self.de.truncate_attrs(start.attrs_start, start.arena_start);
-            if res.is_ok() {
-                self.de
-                    .skip_current_element(start.attrs_start, start.arena_start, start.is_nil)?;
-            }
-        }
-        res
+    fn deserialize_seq<V: de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(DeErr(ParseError::Xml(
+            "sequence deserialization is not supported for XML elements".to_owned(),
+        )))
     }
 
     serde::forward_to_deserialize_any! { map }
@@ -1532,12 +1425,16 @@ impl<'de> de::Deserializer<'de> for ElementDeserializer<'_, 'de> {
     ) -> Result<V::Value, Self::Error> {
         let attrs_start = self.start.attrs_start;
         let arena_start = self.start.arena_start;
-        let has_bound_ns = self.de.bound_ns_mask != 0 || self.start.ns.is_bound();
+        let has_bound_ns = self.de.bound_ns_count != 0 || self.start.ns.is_bound();
+        let has_value_field = fields.contains(&"$value");
+        let preserve_whitespace_text =
+            has_value_field && fields.iter().all(|f| *f == "$value" || f.starts_with('@'));
         let mut access = ElementMapAccess {
             de: self.de,
-            parent_struct: name,
+            parent_ns: self.start.ns,
             fields,
-            has_value_field: fields.contains(&"$value"),
+            has_value_field,
+            preserve_whitespace_text,
             is_conditions: self.start.local == "Conditions" || name == "Conditions",
             has_bound_ns,
             attrs_start,
@@ -1558,12 +1455,12 @@ impl<'de> de::Deserializer<'de> for ElementDeserializer<'_, 'de> {
         self.de.truncate_attrs(attrs_start, arena_start);
         let value = res?;
         if !finished {
-            let (rel_depth, nil_mask) = match pending_child_nil {
-                Some(child_nil) => (2, u128::from(is_nil) | (u128::from(child_nil) << 1)),
-                None => (1, u128::from(is_nil)),
+            let (rel_depth, current_nil) = match pending_child_nil {
+                Some(child_nil) => (2, child_nil),
+                None => (1, is_nil),
             };
             self.de
-                .skip_current_element_from(attrs_start, arena_start, rel_depth, nil_mask)?;
+                .skip_current_element_from(attrs_start, arena_start, rel_depth, current_nil)?;
         }
         Ok(value)
     }
@@ -1674,9 +1571,10 @@ enum PendingValue<'de> {
 
 struct ElementMapAccess<'a, 'de> {
     de: &'a mut XmlDeserializer<'de>,
-    parent_struct: &'static str,
+    parent_ns: ElemNs,
     fields: &'static [&'static str],
     has_value_field: bool,
+    preserve_whitespace_text: bool,
     is_conditions: bool,
     has_bound_ns: bool,
     attrs_start: usize,
@@ -1720,7 +1618,7 @@ impl<'de> de::MapAccess<'de> for ElementMapAccess<'_, 'de> {
                     if self.is_nil {
                         return Err(DeErr(xsi_nil_error()));
                     }
-                    if whitespace_only {
+                    if whitespace_only && !self.preserve_whitespace_text {
                         continue;
                     }
                     let key = if self.has_value_field {
@@ -1737,7 +1635,7 @@ impl<'de> de::MapAccess<'de> for ElementMapAccess<'_, 'de> {
                     }
                     let foreign = is_foreign_element(
                         child.ns,
-                        self.parent_struct,
+                        self.parent_ns,
                         child.local,
                         self.is_conditions,
                         self.has_bound_ns,
@@ -1776,9 +1674,7 @@ impl<'de> de::MapAccess<'de> for ElementMapAccess<'_, 'de> {
             Some(PendingValue::Attr(idx)) => seed.deserialize(ScalarDeserializer {
                 value: &self.de.attr_arena[self.de.attrs_pool[idx].value.clone()],
             }),
-            Some(PendingValue::Text) => seed.deserialize(ScalarDeserializer {
-                value: &self.de.text_cow,
-            }),
+            Some(PendingValue::Text) => seed.deserialize(TextDeserializer(self.de)),
             Some(PendingValue::Child {
                 start,
                 foreign,
@@ -1787,12 +1683,8 @@ impl<'de> de::MapAccess<'de> for ElementMapAccess<'_, 'de> {
                 de: self.de,
                 start,
                 ctx: ElemCtx {
-                    parent_struct: self.parent_struct,
-                    parent_is_conditions: self.is_conditions,
-                    parent_has_bound_ns: self.has_bound_ns,
                     foreign,
                     as_value_field,
-                    allow_siblings: true,
                 },
             }),
             None => Err(DeErr(ParseError::Xml(
@@ -1802,72 +1694,45 @@ impl<'de> de::MapAccess<'de> for ElementMapAccess<'_, 'de> {
     }
 }
 
-struct ConsecutiveElemSeqAccess<'a, 'de> {
-    de: &'a mut XmlDeserializer<'de>,
-    first: Option<StartInfo<'de>>,
-    expected_key: &'de str,
-    ctx: ElemCtx,
-}
+struct TextDeserializer<'a, 'de>(&'a mut XmlDeserializer<'de>);
 
-impl<'de> de::SeqAccess<'de> for ConsecutiveElemSeqAccess<'_, 'de> {
+impl<'de> de::Deserializer<'de> for TextDeserializer<'_, 'de> {
     type Error = DeErr;
 
-    fn next_element_seed<T: DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, Self::Error> {
-        if let Some(start) = self.first.take() {
-            return seed
-                .deserialize(ElementDeserializer {
-                    de: self.de,
-                    start,
-                    ctx: self.ctx,
-                })
-                .map(Some);
-        }
-        if !self.ctx.allow_siblings || self.ctx.as_value_field {
-            return Ok(None);
-        }
-        loop {
-            match self.de.next_token()? {
-                Token::Text {
-                    whitespace_only: true,
-                } => {}
-                tok @ (Token::Text {
-                    whitespace_only: false,
-                }
-                | Token::End
-                | Token::Eof) => {
-                    self.de.peeked_token = Some(tok);
-                    return Ok(None);
-                }
-                Token::Start(next) => {
-                    let foreign = is_foreign_element(
-                        next.ns,
-                        self.ctx.parent_struct,
-                        next.local,
-                        self.ctx.parent_is_conditions,
-                        self.ctx.parent_has_bound_ns,
-                    );
-                    let mapped_key = if foreign { "{}" } else { next.local };
-                    if mapped_key == self.expected_key {
-                        return seed
-                            .deserialize(ElementDeserializer {
-                                de: self.de,
-                                start: next,
-                                ctx: ElemCtx {
-                                    foreign,
-                                    as_value_field: false,
-                                    ..self.ctx
-                                },
-                            })
-                            .map(Some);
-                    }
-                    self.de.peeked_token = Some(Token::Start(next));
-                    return Ok(None);
-                }
-            }
-        }
+    serde::forward_to_deserialize_any! {
+        seq tuple tuple_struct map struct identifier ignored_any
+    }
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_text_cow(visitor)
+    }
+
+    fn deserialize_string<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_text_cow(visitor)
+    }
+
+    fn deserialize_str<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_text_cow(visitor)
+    }
+
+    impl_scalar_de!(|this: Self| Ok::<_, DeErr>(this.0.text_cow.as_ref()));
+
+    fn deserialize_unit<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_unit()
+    }
+
+    forward_de_methods! {
+        fn deserialize_byte_buf() -> deserialize_bytes;
+        fn deserialize_unit_struct(name: &'static str) -> deserialize_unit;
+    }
+
+    fn deserialize_enum<V: de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_enum(self.0.text_cow.as_ref().into_deserializer())
     }
 }
 
@@ -1910,48 +1775,79 @@ impl<'de> de::Deserializer<'de> for ScalarDeserializer<'_> {
 /// Deserializes a single XML root element from `input`, assuming the caller has already
 /// run `prepare_xml_str`.
 pub(crate) fn deserialize_xml_str<T: DeserializeOwned>(input: &str) -> Result<T, ParseError> {
-    deserialize_xml_str_inner(input, None).map(|(v, _, _)| v)
+    deserialize_xml_str_inner(
+        input,
+        None,
+        DEFAULT_MAX_XML_DEPTH,
+        DEFAULT_MAX_XML_NODES,
+        true,
+    )
+    .map(|(v, _, _)| v)
 }
 
-/// Like [`deserialize_xml_str`], additionally verifying the root element's local name
-/// against `expected_locals` and, when bound, its namespace URI against `expected_ns`.
+/// Like [`deserialize_xml_str`], additionally requiring the root element's local name
+/// to be in `expected_locals` and its namespace URI to be explicitly bound to `expected_ns`.
 pub(crate) fn deserialize_xml_str_with_root<T: DeserializeOwned>(
     input: &str,
     expected_locals: &[&str],
     expected_ns: &str,
 ) -> Result<T, ParseError> {
-    deserialize_xml_str_inner(input, Some((expected_locals, expected_ns, false))).map(|(v, _, _)| v)
+    deserialize_xml_str_strict_root(input, expected_locals, expected_ns).map(|(v, _, _)| v)
 }
 
-/// Like [`deserialize_xml_str_with_root`], requiring the root element's namespace to be
-/// explicitly bound to `expected_ns` and rejecting unbound namespace prefixes on any element
-/// (including descendants) or prefixed attribute.
-///
-/// Returns `(value, node_count, max_depth)`, where `node_count` is `elem_count.saturating_add(1)`
-/// and `max_depth` is the peak element nesting depth.
+/// Like [`deserialize_xml_str_with_root`], additionally returning `(value, node_count, max_depth)`,
+/// where `node_count` is `elem_count.saturating_add(1)` and `max_depth` is the peak element
+/// nesting depth.
 pub(crate) fn deserialize_xml_str_strict_root<T: DeserializeOwned>(
     input: &str,
     expected_locals: &[&str],
     expected_ns: &str,
 ) -> Result<(T, u32, usize), ParseError> {
-    deserialize_xml_str_inner(input, Some((expected_locals, expected_ns, true)))
+    deserialize_xml_str_inner(
+        input,
+        Some((expected_locals, expected_ns)),
+        DEFAULT_MAX_XML_DEPTH,
+        DEFAULT_MAX_XML_NODES,
+        true,
+    )
+}
+
+/// Like [`deserialize_xml_str_strict_root`], enforcing caller-supplied element nesting depth
+/// and element count limits and optionally rejecting trailing comments/PIs after the root element.
+pub(crate) fn deserialize_xml_str_strict_root_with_limits<T: DeserializeOwned>(
+    input: &str,
+    expected_locals: &[&str],
+    expected_ns: &str,
+    max_depth: usize,
+    max_nodes: u32,
+    allow_trailing_misc: bool,
+) -> Result<T, ParseError> {
+    deserialize_xml_str_inner(
+        input,
+        Some((expected_locals, expected_ns)),
+        max_depth,
+        max_nodes,
+        allow_trailing_misc,
+    )
+    .map(|(v, _, _)| v)
 }
 
 fn deserialize_xml_str_inner<T: DeserializeOwned>(
     input: &str,
-    expected_root: Option<(&[&str], &str, bool)>,
+    expected_root: Option<(&[&str], &str)>,
+    max_depth_limit: usize,
+    max_nodes_limit: u32,
+    allow_trailing_misc: bool,
 ) -> Result<(T, u32, usize), ParseError> {
-    let mut de = XmlDeserializer::new(input);
-    de.reject_unbound_prefixes = expected_root.is_some_and(|(_, _, require_ns)| require_ns);
+    let mut de = XmlDeserializer::new(input, max_depth_limit, max_nodes_limit, allow_trailing_misc);
     let root = de.read_root_start(expected_root)?;
-    let foreign = is_foreign_element(root.ns, "", root.local, false, false);
+    let foreign = is_foreign_element(root.ns, ElemNs::None, root.local, false, false);
     let value = T::deserialize(ElementDeserializer {
         de: &mut de,
         start: root,
         ctx: ElemCtx {
             foreign,
-            allow_siblings: false,
-            ..ElemCtx::default()
+            as_value_field: false,
         },
     })
     .map_err(|err| err.0)?;
@@ -1980,34 +1876,34 @@ mod tests {
         // 17th binding promotes small vec into HashMap.
         scope.bind(&prefixes[SMALL_NS_LIMIT], "urn:shared").unwrap();
         assert!(scope.map.is_some());
-        scope.push_frame(SMALL_NS_LIMIT + 1);
+        scope.push_frame(SMALL_NS_LIMIT + 1, SMALL_NS_LIMIT + 1, false);
 
         // Static XML_XS_NS does not allocate a dynamic URI id.
         let xs = scope.intern_uri(XML_XS_NS).unwrap();
         assert!(xs.id < FIRST_DYNAMIC_NS_ID);
-        assert_eq!(xs.kind, NsKind::Other);
+        assert_eq!(xs.kind, NsKind::Xs);
 
         // Shadow p0 and bind a second prefix to the same dynamic URI (refcount 1 -> 2 -> 1 -> 0).
         scope.bind("p0", "urn:two").unwrap();
         scope.bind("alias", "urn:two").unwrap();
-        scope.push_frame(2);
+        scope.push_frame(2, 2, false);
         let two_id = scope.get("p0").unwrap().id;
         assert_eq!(scope.get("alias").unwrap().id, two_id);
         assert_eq!(scope.id_to_uri.get(&two_id).unwrap().1, 2);
 
         // Binding and popping an unrelated prefix/URI leaves `urn:two`'s refcount unchanged at 2.
         scope.bind("extra", "urn:three").unwrap();
-        scope.push_frame(1);
+        scope.push_frame(1, 1, false);
         scope.pop();
         assert_eq!(scope.id_to_uri.get(&two_id).unwrap().1, 2);
 
         // Test exact 2 -> 1 -> 0 across nested frames.
         scope.bind("x1", "urn:rc").unwrap();
-        scope.push_frame(1);
+        scope.push_frame(1, 1, false);
         let rc_id = scope.get("x1").unwrap().id;
         assert_eq!(scope.id_to_uri.get(&rc_id).unwrap().1, 1);
         scope.bind("x2", "urn:rc").unwrap();
-        scope.push_frame(1);
+        scope.push_frame(1, 1, false);
         assert_eq!(scope.id_to_uri.get(&rc_id).unwrap().1, 2);
         scope.pop();
         assert_eq!(scope.id_to_uri.get(&rc_id).unwrap().1, 1);
@@ -2049,10 +1945,17 @@ mod tests {
         }
 
         let spoofed =
-            format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}"><Issuer xmlns="">spoof</Issuer></Req>"#);
+            format!(r#"<Req xmlns="{SAML_ASSERTION_NS}"><Issuer xmlns="">spoof</Issuer></Req>"#);
         assert_eq!(deserialize_xml::<Req>(&spoofed).unwrap(), Req::default());
 
-        let valid = format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}"><Issuer>real</Issuer></Req>"#);
+        let wrong_known =
+            format!(r#"<Req xmlns="{SAML_PROTOCOL_NS}"><Issuer>spoof</Issuer></Req>"#);
+        assert_eq!(
+            deserialize_xml::<Req>(&wrong_known).unwrap(),
+            Req::default()
+        );
+
+        let valid = format!(r#"<Req xmlns="{SAML_ASSERTION_NS}"><Issuer>real</Issuer></Req>"#);
         assert_eq!(
             deserialize_xml::<Req>(&valid).unwrap().issuer.as_deref(),
             Some("real")
@@ -2241,10 +2144,16 @@ mod tests {
             #[serde(rename = "MGF")]
             mgf: Option<String>,
         }
-        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        #[derive(Debug, Default, PartialEq, Eq)]
         struct KeyDescriptor {
-            #[serde(rename = "EncryptionMethod", default)]
             encryption_methods: Vec<EncryptionMethod>,
+        }
+        crate::impl_xml_struct_deserialize! {
+            for KeyDescriptor ("KeyDescriptor child", "KeyDescriptor") {
+                vec {
+                    "EncryptionMethod" => encryption_methods,
+                }
+            }
         }
         #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
         struct EncryptedKey {
@@ -2252,8 +2161,8 @@ mod tests {
             encryption_method: Option<EncryptionMethod>,
         }
 
-        // Under KeyDescriptor, `md:EncryptionMethod` is accepted and `xenc:EncryptionMethod` is
-        // ignored (including consecutive siblings in ConsecutiveElemSeqAccess).
+        // Under KeyDescriptor (SAML metadata namespace), `md:EncryptionMethod` is accepted and
+        // `xenc:EncryptionMethod` is ignored.
         let kd_xml = format!(
             r#"<md:KeyDescriptor xmlns:md="{SAML_METADATA_NS}" xmlns:xenc="{XML_ENC_NS}"><md:EncryptionMethod Algorithm="md-alg"/><xenc:EncryptionMethod Algorithm="xenc-alg"/></md:KeyDescriptor>"#
         );
@@ -2332,7 +2241,7 @@ mod tests {
                     self.subject.bind(prefix, uri).unwrap();
                     frame.push((prefix, uri));
                 }
-                self.subject.push_frame(k);
+                self.subject.push_frame(k, k, false);
                 self.frames.push(frame);
                 if self.subject.map.is_some() {
                     self.ever_promoted = true;

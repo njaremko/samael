@@ -340,13 +340,14 @@ impl Oracle {
 
         let mut actual_attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for attr in va.attributes() {
-            let Some(name) = attr.name.as_deref() else {
+            if attr.name.is_empty() {
                 probes.record(Probe::NeverAcceptedWrongUserOrAttr);
                 return Err(format!(
-                    "SP {} accepted attribute with missing Name (attack={equiv_attack:?})",
+                    "SP {} accepted attribute with empty Name (attack={equiv_attack:?})",
                     ctx.sp_idx
                 ));
-            };
+            }
+            let name = attr.name.as_str();
             let entry = actual_attrs.entry(name.to_owned()).or_default();
             for v in &attr.values {
                 let Some(val) = v.value.as_ref() else {
@@ -530,9 +531,7 @@ impl Oracle {
             .as_ref()
             .into_iter()
             .flat_map(|s| &s.subject_confirmations)
-            .filter(|sc| {
-                sc.method.as_deref().map(trim_xml_ws) == Some(SUBJECT_CONFIRMATION_METHOD_BEARER)
-            })
+            .filter(|sc| trim_xml_ws(&sc.method) == SUBJECT_CONFIRMATION_METHOD_BEARER)
             .filter_map(|sc| sc.subject_confirmation_data.as_ref())
             .filter(|d| {
                 d.not_before.is_none()
@@ -564,6 +563,20 @@ impl Oracle {
             probes.record(Probe::NeverWrongVerifiedFlags);
             return Err(format!(
                 "SP {} accepted unsigned assertion {expected_id} with populated assertion.signature",
+                ctx.sp_idx
+            ));
+        }
+
+        if va.assertion().authn_statements.is_empty()
+            || va
+                .assertion()
+                .authn_statements
+                .iter()
+                .any(|stmt| stmt.authn_context.is_none())
+        {
+            probes.record(Probe::NeverWrongVerifiedFlags);
+            return Err(format!(
+                "SP {} accepted assertion {expected_id} with missing AuthnStatement or AuthnContext",
                 ctx.sp_idx
             ));
         }
@@ -746,6 +759,15 @@ impl Oracle {
                     ctx.idp_idx
                 ));
             }
+        } else if ctx.verified_signing_cert.is_some() || ctx.signing_cert_index.is_some() {
+            probes.record(Probe::NeverWrongSigningCertIndex);
+            return Err(format!(
+                "IdP {} unsigned AuthnRequest {} reported signing cert metadata (cert={}, index={:?})",
+                ctx.idp_idx,
+                ctx.request_id,
+                ctx.verified_signing_cert.is_some(),
+                ctx.signing_cert_index
+            ));
         }
 
         Ok(())

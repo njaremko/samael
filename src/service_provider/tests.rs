@@ -18,17 +18,17 @@ use samael_core::algorithms::{
     DEFAULT_ALLOWED_DIGEST_ALGORITHMS, DEFAULT_ALLOWED_SIGNATURE_ALGORITHMS,
 };
 use samael_core::ns::{
-    DEFAULT_MAX_XML_BYTES, DEFAULT_MAX_XML_DEPTH, SAML_ASSERTION_NS, XMLENC_AES128_CBC,
-    XMLENC_AES128_GCM, XMLENC_AES192_CBC, XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM,
-    XMLENC_RSA_1_5, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
+    DEFAULT_MAX_XML_BYTES, DEFAULT_MAX_XML_DEPTH, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_ENTITY,
+    SAML_ASSERTION_NS, XMLENC_AES128_CBC, XMLENC_AES128_GCM, XMLENC_AES192_CBC, XMLENC_AES192_GCM,
+    XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_RSA_1_5, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
 };
 use samael_core::traits::{ParseError, ToXml, deserialize_xml_bounded_strict_root};
 use samael_core::url::{UrlError, percent_decode_form_strict, split_uri_query_fragment};
 use samael_crypto::{
-    Certificate, CryptoError, KeyAlgorithm, PrivateKey, SUPPORTED_ENCRYPTION_METHODS, SecretString,
-    SignaturePolicy, SigningCredentials, UrlVerifier, sign_xml, verify_and_extract_signed,
+    Certificate, CryptoError, KeyAlgorithm, PrivateKey, SignaturePolicy, SigningCredentials,
+    SystemRng, UrlVerifier, sign_xml, verify_and_extract_signed,
 };
-use samael_metadata::{Binding, EntityDescriptor};
+use samael_metadata::{Binding, EncryptionMethod, EntityDescriptor, NameIdFormat};
 use samael_schema::{Assertion, AuthnRequest, Response};
 use sha2::Sha256;
 
@@ -37,7 +37,7 @@ use crate::{AuthnRequestSignExt, EncryptedAssertionExt, SignXmlError};
 
 use super::{
     AuthnRequestBindingExt, ConfigError, DecryptionConfig, Error, ExpectedRequest,
-    MAX_DECRYPTION_KEYS, ServiceProvider, ServiceProviderBuilder,
+    MAX_DECRYPTION_KEYS, PostBinding, ServiceProvider, ServiceProviderBuilder,
 };
 
 type Aes192Gcm = AesGcm<Aes192, U12>;
@@ -393,7 +393,7 @@ fn test_error_display_does_not_leak_secrets() {
     let rendered = err.to_string();
     assert_eq!(
         rendered,
-        "SAML Assertion 'InResponseTo' did not match any expected request ID"
+        "SAML Assertion 'InResponseTo' does not match expected request policy or signed Response 'InResponseTo'"
     );
     assert!(!rendered.contains("received-id"));
 
@@ -402,7 +402,7 @@ fn test_error_display_does_not_leak_secrets() {
     };
     assert_eq!(
         resp_err.to_string(),
-        "SAML Response 'InResponseTo' did not match any expected request ID"
+        "SAML Response 'InResponseTo' does not match expected request policy"
     );
     assert!(!resp_err.to_string().contains("secret-pending-id"));
 }
@@ -451,14 +451,14 @@ fn test_builder_validation_and_config_errors() {
     ));
 
     let mut idp_no_entity = idp;
-    idp_no_entity.entity_id = None;
+    idp_no_entity.entity_id = String::new();
     assert!(matches!(
         ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL).build_with_idp(idp_no_entity),
         Err(ConfigError::MissingIdpEntityId)
     ));
 
     let idp_no_certs = EntityDescriptor {
-        entity_id: Some(IDP_ENTITY_ID.to_owned()),
+        entity_id: IDP_ENTITY_ID.to_owned(),
         ..Default::default()
     };
     assert!(matches!(
@@ -488,6 +488,10 @@ fn test_decryption_config_rejects_non_rsa_and_cert_mismatch() {
         err,
         ConfigError::UnsupportedDecryptionKeyAlgorithm(KeyAlgorithm::EcP256)
     ));
+    assert_eq!(
+        err.to_string(),
+        "decryption private key must be an RSA key (got ECDSA P-256)"
+    );
 
     let ec_creds = SigningCredentials::new(ec_private_key(), ec_cert()).unwrap();
     assert!(matches!(
@@ -797,11 +801,12 @@ fn test_sp_metadata_key_use_intermediates_and_encryption_methods() {
 
     let now = ts("2025-03-04T00:00:00Z");
     let md = cfg.metadata_at(now).expect("metadata without slo succeeds");
-    assert_eq!(md.entity_id.as_deref(), Some(SP_ENTITY_ID));
+    assert_eq!(md.entity_id, SP_ENTITY_ID);
     assert_eq!(md.valid_until, Some(ts("2025-03-04T12:00:00Z")));
 
     let sso = &md.sp_sso_descriptors[0];
     assert!(sso.single_logout_services.is_empty());
+    assert!(sso.name_id_formats.is_empty());
     assert_eq!(sso.authn_requests_signed, Some(true));
     assert_eq!(sso.want_assertions_signed, Some(false));
     assert_eq!(sso.assertion_consumer_services[0].is_default, Some(true));
@@ -818,13 +823,24 @@ fn test_sp_metadata_key_use_intermediates_and_encryption_methods() {
         sso.key_descriptors[1].key_use.as_deref(),
         Some("encryption")
     );
+    let expected_methods = vec![
+        EncryptionMethod::new(XMLENC_AES128_GCM),
+        EncryptionMethod::new(XMLENC_AES192_GCM),
+        EncryptionMethod::new(XMLENC_AES256_GCM),
+        EncryptionMethod::rsa_oaep_sha256(),
+        #[cfg(feature = "sha1")]
+        EncryptionMethod::new(XMLENC_RSA_OAEP_MGF1P),
+    ];
+    assert_eq!(sso.key_descriptors[1].encryption_methods, expected_methods);
     let advertised: Vec<&str> = sso.key_descriptors[1]
         .encryption_methods
         .iter()
         .map(|m| m.algorithm.as_str())
         .collect();
-    assert_eq!(advertised, SUPPORTED_ENCRYPTION_METHODS);
     assert!(!advertised.contains(&XMLENC_RSA_1_5));
+    assert!(!advertised.contains(&XMLENC_AES128_CBC));
+    assert!(!advertised.contains(&XMLENC_AES192_CBC));
+    assert!(!advertised.contains(&XMLENC_AES256_CBC));
     #[cfg(feature = "sha1")]
     assert!(advertised.contains(&XMLENC_RSA_OAEP_MGF1P));
     #[cfg(not(feature = "sha1"))]
@@ -894,26 +910,27 @@ fn test_authn_request_post_and_signed_post() {
     let mut req = sp
         .make_authn_request_at("https://idp.example.com/sso?a=1&b=2", now)
         .unwrap();
-    let html = req.post(r#"x" onclick="alert('1')" <&>"#).unwrap();
+    let html = req
+        .post(r#"x" onclick="alert('1')" <&>"#)
+        .unwrap()
+        .to_html_form();
     assert!(html.contains(r#"action="https://idp.example.com/sso?a=1&amp;b=2""#));
     assert!(
         html.contains(r#"value="x&quot; onclick=&quot;alert(&#x27;1&#x27;)&quot; &lt;&amp;&gt;""#)
     );
     assert!(!html.contains("onclick=\"alert"));
 
-    let html_no_relay = req.post("").unwrap();
+    let html_no_relay = req.post("").unwrap().to_html_form();
     assert!(!html_no_relay.contains("RelayState"));
 
     // signed_post produces a valid XML-signed document verifiable under default policy.
     let creds = SigningCredentials::new(idp_private_key(), idp_cert()).unwrap();
-    let signed_html = req.signed_post("relay-1", &creds).unwrap();
+    let signed_binding = req.signed_post("relay-1", &creds).unwrap();
+    let signed_html = signed_binding.to_html_form();
     assert!(signed_html.contains(r#"name="RelayState" value="relay-1""#));
-    let marker = r#"name="SAMLRequest" value=""#;
-    let start = signed_html.find(marker).unwrap() + marker.len();
-    let end = start + signed_html[start..].find('"').unwrap();
     let decoded_xml = String::from_utf8(
         general_purpose::STANDARD
-            .decode(&signed_html[start..end])
+            .decode(&signed_binding.saml_request)
             .unwrap(),
     )
     .unwrap();
@@ -931,12 +948,10 @@ fn test_authn_request_post_and_signed_post() {
             .parse()
             .unwrap();
     tmpl_req.add_key_info(ec_cert().as_der());
-    let tmpl_html = tmpl_req.signed_post("relay-tmpl", &creds).unwrap();
-    let tmpl_start = tmpl_html.find(marker).unwrap() + marker.len();
-    let tmpl_end = tmpl_start + tmpl_html[tmpl_start..].find('"').unwrap();
+    let tmpl_binding = tmpl_req.signed_post("relay-tmpl", &creds).unwrap();
     let tmpl_xml = String::from_utf8(
         general_purpose::STANDARD
-            .decode(&tmpl_html[tmpl_start..tmpl_end])
+            .decode(&tmpl_binding.saml_request)
             .unwrap(),
     )
     .unwrap();
@@ -1207,7 +1222,7 @@ fn test_conditions_audience_and_unknown_condition_rules() {
     .parse()
     .unwrap();
     assert!(matches!(
-        sp.validate_assertion_at(&missing_cond, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&missing_cond, ExpectedRequest::One("req-1"), now),
         Err(Error::AssertionMissingConditions)
     ));
 
@@ -1221,7 +1236,7 @@ fn test_conditions_audience_and_unknown_condition_rules() {
     .parse()
     .unwrap();
     assert!(matches!(
-        sp.validate_assertion_at(&missing_aud, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&missing_aud, ExpectedRequest::One("req-1"), now),
         Err(Error::AssertionMissingAudienceRestriction)
     ));
 
@@ -1240,7 +1255,7 @@ fn test_conditions_audience_and_unknown_condition_rules() {
     .parse()
     .unwrap();
     assert!(matches!(
-        sp.validate_assertion_at(&multi_aud_fail, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&multi_aud_fail, ExpectedRequest::One("req-1"), now),
         Err(Error::AssertionConditionAudienceRestrictionFailed { .. })
     ));
 
@@ -1264,7 +1279,7 @@ fn test_conditions_audience_and_unknown_condition_rules() {
     .parse()
     .unwrap();
     assert!(
-        sp.validate_assertion_at(&multi_aud_ok, ExpectedRequest::One("req-1"), None, now)
+        sp.validate_assertion_at(&multi_aud_ok, ExpectedRequest::One("req-1"), now)
             .is_ok()
     );
 
@@ -1283,7 +1298,7 @@ fn test_conditions_audience_and_unknown_condition_rules() {
     .parse()
     .unwrap();
     assert!(matches!(
-        sp.validate_assertion_at(&unknown_cond, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&unknown_cond, ExpectedRequest::One("req-1"), now),
         Err(Error::AssertionUnsupportedCondition)
     ));
 }
@@ -1449,7 +1464,7 @@ fn test_in_response_to_signed_destination_and_status_rules() {
     assert!(verified.response_was_signed());
     assert!(!verified.was_encrypted());
 
-    // Missing Status -> rejected.
+    // Blank StatusCode value -> rejected.
     let mut resp_no_status: Response = sample_response_xml(
         "r5",
         "2025-03-04T21:05:00Z",
@@ -1459,7 +1474,7 @@ fn test_in_response_to_signed_destination_and_status_rules() {
     )
     .parse()
     .unwrap();
-    resp_no_status.status = None;
+    resp_no_status.status.status_code.value.clear();
     assert!(matches!(
         sp.validate_parsed_response_at(
             resp_no_status,
@@ -1482,8 +1497,8 @@ fn test_in_response_to_signed_destination_and_status_rules() {
     )
     .parse()
     .unwrap();
-    resp_bad_status.status.as_mut().unwrap().status_code.value =
-        Some("urn:oasis:names:tc:SAML:2.0:status:Requester".to_owned());
+    resp_bad_status.status.status_code.value =
+        "urn:oasis:names:tc:SAML:2.0:status:Requester".to_owned();
     assert!(matches!(
         sp.validate_parsed_response_at(
             resp_bad_status,
@@ -1619,8 +1634,12 @@ fn test_replay_until_multiple_bearer_confirmations_and_session_min() {
   <saml:Conditions NotBefore="2025-03-04T21:00:00Z" NotOnOrAfter="2025-03-04T21:40:00Z">
     <saml:AudienceRestriction><saml:Audience>{SP_ENTITY_ID}</saml:Audience></saml:AudienceRestriction>
   </saml:Conditions>
-  <saml:AuthnStatement AuthnInstant="2025-03-04T21:05:00Z" SessionNotOnOrAfter="2025-03-04T22:30:00Z"/>
-  <saml:AuthnStatement AuthnInstant="2025-03-04T21:05:00Z" SessionNotOnOrAfter="2025-03-04T22:00:00Z"/>
+  <saml:AuthnStatement AuthnInstant="2025-03-04T21:05:00Z" SessionNotOnOrAfter="2025-03-04T22:30:00Z">
+    <saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</saml:AuthnContextClassRef></saml:AuthnContext>
+  </saml:AuthnStatement>
+  <saml:AuthnStatement AuthnInstant="2025-03-04T21:05:00Z" SessionNotOnOrAfter="2025-03-04T22:00:00Z">
+    <saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</saml:AuthnContextClassRef></saml:AuthnContext>
+  </saml:AuthnStatement>
 </saml:Assertion>"#
     );
 
@@ -1697,10 +1716,17 @@ fn test_subject_confirmation_and_issuer_format_rules() {
 
     let mut a_hok: Assertion = valid_xml.parse().unwrap();
     a_hok.subject.as_mut().unwrap().subject_confirmations[0].method =
-        Some("urn:oasis:names:tc:SAML:2.0:cm:holder-of-key".to_owned());
+        "urn:oasis:names:tc:SAML:2.0:cm:holder-of-key".to_owned();
     assert!(matches!(
-        sp.validate_assertion_at(&a_hok, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&a_hok, ExpectedRequest::One("req-1"), now),
         Err(Error::AssertionBearerSubjectConfirmationMissing)
+    ));
+
+    let mut a_no_scd: Assertion = valid_xml.parse().unwrap();
+    a_no_scd.subject.as_mut().unwrap().subject_confirmations[0].subject_confirmation_data = None;
+    assert!(matches!(
+        sp.validate_assertion_at(&a_no_scd, ExpectedRequest::One("req-1"), now),
+        Err(Error::AssertionSubjectConfirmationMissing)
     ));
 
     let mut a_no_exp: Assertion = valid_xml.parse().unwrap();
@@ -1710,8 +1736,8 @@ fn test_subject_confirmation_and_issuer_format_rules() {
         .unwrap()
         .not_on_or_after = None;
     assert!(matches!(
-        sp.validate_assertion_at(&a_no_exp, ExpectedRequest::One("req-1"), None, now),
-        Err(Error::AssertionSubjectConfirmationMissing)
+        sp.validate_assertion_at(&a_no_exp, ExpectedRequest::One("req-1"), now),
+        Err(Error::AssertionSubjectConfirmationNotOnOrAfterMissing)
     ));
 
     let mut a_no_recip: Assertion = valid_xml.parse().unwrap();
@@ -1721,7 +1747,7 @@ fn test_subject_confirmation_and_issuer_format_rules() {
         .unwrap()
         .recipient = None;
     assert!(matches!(
-        sp.validate_assertion_at(&a_no_recip, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&a_no_recip, ExpectedRequest::One("req-1"), now),
         Err(Error::AssertionRecipientMismatch { .. })
     ));
 
@@ -1729,7 +1755,7 @@ fn test_subject_confirmation_and_issuer_format_rules() {
     a_bad_fmt.issuer.format =
         Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress".to_owned());
     assert!(matches!(
-        sp.validate_assertion_at(&a_bad_fmt, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&a_bad_fmt, ExpectedRequest::One("req-1"), now),
         Err(Error::InvalidIssuerFormat { .. })
     ));
 }
@@ -1755,8 +1781,15 @@ fn test_timestamp_boundaries_and_extremes() {
     let mut a_eq: Assertion = valid_xml.parse().unwrap();
     a_eq.conditions.as_mut().unwrap().not_on_or_after = Some(now);
     assert!(matches!(
-        sp.validate_assertion_at(&a_eq, expected, None, now),
+        sp.validate_assertion_at(&a_eq, expected, now),
         Err(Error::AssertionConditionExpired { time }) if time == now
+    ));
+
+    let mut a_not_yet: Assertion = valid_xml.parse().unwrap();
+    a_not_yet.conditions.as_mut().unwrap().not_before = Some(ts("2025-03-04T21:05:01Z"));
+    assert!(matches!(
+        sp.validate_assertion_at(&a_not_yet, expected, now),
+        Err(Error::AssertionConditionNotYetValid { time }) if time == ts("2025-03-04T21:05:01Z")
     ));
 
     let mut a_sc_eq: Assertion = valid_xml.parse().unwrap();
@@ -1766,14 +1799,14 @@ fn test_timestamp_boundaries_and_extremes() {
         .unwrap()
         .not_on_or_after = Some(now);
     assert!(matches!(
-        sp.validate_assertion_at(&a_sc_eq, expected, None, now),
+        sp.validate_assertion_at(&a_sc_eq, expected, now),
         Err(Error::AssertionSubjectConfirmationExpired { time }) if time == now
     ));
 
     let mut a_future: Assertion = valid_xml.parse().unwrap();
     a_future.issue_instant = ts("2025-03-04T21:05:01Z");
     assert!(matches!(
-        sp.validate_assertion_at(&a_future, expected, None, now),
+        sp.validate_assertion_at(&a_future, expected, now),
         Err(Error::AssertionIssuedInFuture { .. })
     ));
 
@@ -1781,7 +1814,7 @@ fn test_timestamp_boundaries_and_extremes() {
     a_inv.conditions.as_mut().unwrap().not_before = Some(ts("2025-03-04T21:10:00Z"));
     a_inv.conditions.as_mut().unwrap().not_on_or_after = Some(ts("2025-03-04T21:00:00Z"));
     assert!(matches!(
-        sp.validate_assertion_at(&a_inv, expected, None, now),
+        sp.validate_assertion_at(&a_inv, expected, now),
         Err(Error::AssertionInvalidValidityWindow)
     ));
 
@@ -1792,21 +1825,21 @@ fn test_timestamp_boundaries_and_extremes() {
         .unwrap()
         .not_before = Some(ts("2025-03-04T21:00:00Z"));
     assert!(matches!(
-        sp.validate_assertion_at(&a_sc_nb, expected, None, now),
-        Err(Error::AssertionInvalidValidityWindow)
+        sp.validate_assertion_at(&a_sc_nb, expected, now),
+        Err(Error::AssertionSubjectConfirmationNotBeforeForbidden)
     ));
 
     let mut a_no_authn: Assertion = valid_xml.parse().unwrap();
     a_no_authn.authn_statements.clear();
     assert!(matches!(
-        sp.validate_assertion_at(&a_no_authn, expected, None, now),
+        sp.validate_assertion_at(&a_no_authn, expected, now),
         Err(Error::AssertionMissingAuthnStatement)
     ));
 
     let mut a_sess_exp: Assertion = valid_xml.parse().unwrap();
     a_sess_exp.authn_statements[0].session_not_on_or_after = Some(now);
     assert!(matches!(
-        sp.validate_assertion_at(&a_sess_exp, expected, None, now),
+        sp.validate_assertion_at(&a_sess_exp, expected, now),
         Err(Error::AssertionSessionExpired { .. })
     ));
 
@@ -1820,21 +1853,21 @@ fn test_timestamp_boundaries_and_extremes() {
         .unwrap()
         .not_on_or_after = Some(Timestamp::MAX);
     let info = sp_skew
-        .validate_assertion_at(&a_max_window, expected, None, now)
+        .validate_assertion_at(&a_max_window, expected, now)
         .unwrap();
     assert_eq!(info.replay_until, Timestamp::MAX);
 
     let mut a_max_issue: Assertion = valid_xml.parse().unwrap();
     a_max_issue.issue_instant = Timestamp::MAX;
     assert!(matches!(
-        sp_skew.validate_assertion_at(&a_max_issue, expected, None, now),
+        sp_skew.validate_assertion_at(&a_max_issue, expected, now),
         Err(Error::AssertionIssuedInFuture { .. })
     ));
 
     let mut a_min_issue: Assertion = valid_xml.parse().unwrap();
     a_min_issue.issue_instant = Timestamp::MIN;
     assert!(matches!(
-        sp_skew.validate_assertion_at(&a_min_issue, expected, None, now),
+        sp_skew.validate_assertion_at(&a_min_issue, expected, now),
         Err(Error::AssertionExpired { .. })
     ));
 
@@ -1843,14 +1876,14 @@ fn test_timestamp_boundaries_and_extremes() {
     a_skew_past_ok.issue_instant = ts("2025-03-04T21:00:30Z");
     assert!(
         sp_skew
-            .validate_assertion_at(&a_skew_past_ok, expected, None, now)
+            .validate_assertion_at(&a_skew_past_ok, expected, now)
             .is_ok()
     );
 
     let mut a_skew_past_expired: Assertion = valid_xml.parse().unwrap();
     a_skew_past_expired.issue_instant = ts("2025-03-04T21:00:29Z");
     assert!(matches!(
-        sp_skew.validate_assertion_at(&a_skew_past_expired, expected, None, now),
+        sp_skew.validate_assertion_at(&a_skew_past_expired, expected, now),
         Err(Error::AssertionExpired { .. })
     ));
 
@@ -1858,14 +1891,14 @@ fn test_timestamp_boundaries_and_extremes() {
     a_skew_future_ok.issue_instant = ts("2025-03-04T21:08:00Z");
     assert!(
         sp_skew
-            .validate_assertion_at(&a_skew_future_ok, expected, None, now)
+            .validate_assertion_at(&a_skew_future_ok, expected, now)
             .is_ok()
     );
 
     let mut a_skew_future_bad: Assertion = valid_xml.parse().unwrap();
     a_skew_future_bad.issue_instant = ts("2025-03-04T21:08:01Z");
     assert!(matches!(
-        sp_skew.validate_assertion_at(&a_skew_future_bad, expected, None, now),
+        sp_skew.validate_assertion_at(&a_skew_future_bad, expected, now),
         Err(Error::AssertionIssuedInFuture { .. })
     ));
 }
@@ -1896,10 +1929,7 @@ fn test_decrypt_assertion_direct() {
     let response: Response = include_str!("../../test_vectors/response_encrypted.xml")
         .parse()
         .unwrap();
-    let res = response
-        .encrypted_assertion
-        .unwrap()
-        .decrypt_to_xml(&key, false);
+    let res = response.encrypted_assertion.unwrap().decrypt_to_xml(&key);
     #[cfg(feature = "sha1")]
     {
         let decrypted_xml = res.expect("direct decryption should succeed");
@@ -3062,7 +3092,7 @@ fn test_empty_issuer_format_whitespace_status_and_empty_in_response_to() {
     let mut a_empty_fmt: Assertion = assertion_xml.parse().unwrap();
     a_empty_fmt.issuer.format = Some(String::new());
     assert!(matches!(
-        sp.validate_assertion_at(&a_empty_fmt, ExpectedRequest::IdpInitiated, None, now),
+        sp.validate_assertion_at(&a_empty_fmt, ExpectedRequest::IdpInitiated, now),
         Err(Error::InvalidIssuerFormat { format }) if format.is_empty()
     ));
 
@@ -3164,7 +3194,7 @@ fn test_conditions_equal_bounds_and_second_valid_bearer_confirmation() {
     a_eq.conditions.as_mut().unwrap().not_before = Some(now);
     a_eq.conditions.as_mut().unwrap().not_on_or_after = Some(now);
     assert!(matches!(
-        sp.validate_assertion_at(&a_eq, ExpectedRequest::One("req-1"), None, now),
+        sp.validate_assertion_at(&a_eq, ExpectedRequest::One("req-1"), now),
         Err(Error::AssertionInvalidValidityWindow)
     ));
 
@@ -3189,7 +3219,7 @@ fn test_conditions_equal_bounds_and_second_valid_bearer_confirmation() {
     .parse()
     .unwrap();
     let info_exp = sp
-        .validate_assertion_at(&expired_first, ExpectedRequest::One("req-1"), None, now)
+        .validate_assertion_at(&expired_first, ExpectedRequest::One("req-1"), now)
         .expect("second valid bearer confirmation should satisfy validation");
     assert_eq!(info_exp.matched_confirmation_index, 1);
     assert_eq!(info_exp.not_on_or_after, ts("2025-03-04T21:15:00Z"));
@@ -3216,7 +3246,7 @@ fn test_conditions_equal_bounds_and_second_valid_bearer_confirmation() {
     .parse()
     .unwrap();
     let info_rec = sp
-        .validate_assertion_at(&wrong_recip_first, ExpectedRequest::One("req-1"), None, now)
+        .validate_assertion_at(&wrong_recip_first, ExpectedRequest::One("req-1"), now)
         .expect("second valid bearer confirmation should satisfy validation");
     assert_eq!(info_rec.matched_confirmation_index, 1);
     assert_eq!(info_rec.not_on_or_after, ts("2025-03-04T21:15:00Z"));
@@ -3274,14 +3304,15 @@ fn test_signed_post_with_policy_1024_bit_rsa() {
     ));
 
     let policy_1024 = SignaturePolicy::default().with_min_rsa_bits(1024);
-    let html = req
+    let binding = req
         .signed_post_with_policy("relay-1024", &creds, &policy_1024)
         .expect("signed_post_with_policy should accept 1024-bit RSA when policy allows it");
-    let marker = r#"name="SAMLRequest" value=""#;
-    let start = html.find(marker).unwrap() + marker.len();
-    let end = start + html[start..].find('"').unwrap();
-    let decoded_xml =
-        String::from_utf8(general_purpose::STANDARD.decode(&html[start..end]).unwrap()).unwrap();
+    let decoded_xml = String::from_utf8(
+        general_purpose::STANDARD
+            .decode(&binding.saml_request)
+            .unwrap(),
+    )
+    .unwrap();
     assert!(decoded_xml.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
 
     let verified = verify_and_extract_signed(&decoded_xml, &[sp_cert()], &policy_1024).unwrap();
@@ -3877,7 +3908,7 @@ fn test_cert_cache_skips_ca_in_bundled_chain_and_enforces_validity() {
         vec![ca_cert, leaf_rsa.clone(), ca_cert_2]
     );
     let active = sp_check.active_idp_certs_at(mid).unwrap();
-    assert!(matches!(active, ActiveCerts::Filtered { .. }));
+    assert!(matches!(active, ActiveCerts::Contiguous { offset: 1, .. }));
     assert_eq!(active.as_slice(), std::slice::from_ref(&leaf_rsa));
     assert_eq!(active.cert_with_global_index(0), (1, leaf_rsa));
     assert_eq!(sp_check.idp_signing_cert(1), Some(&idp_cert()));
@@ -3911,7 +3942,7 @@ fn test_post_binding_payload_and_html_escape_crlf() {
         .unwrap();
     let creds = SigningCredentials::new(idp_private_key(), idp_cert()).unwrap();
 
-    let payload_empty = req.post_payload("").unwrap();
+    let payload_empty = req.post("").unwrap();
     assert_eq!(payload_empty.action, "https://idp.example.com/sso");
     assert_eq!(payload_empty.relay_state, None);
     let decoded = String::from_utf8(
@@ -3922,19 +3953,19 @@ fn test_post_binding_payload_and_html_escape_crlf() {
     .unwrap();
     assert!(decoded.starts_with("<?xml "));
 
-    let payload_with_relay = req.post_payload("line1\r\nline2").unwrap();
+    let payload_with_relay = req.post("line1\r\nline2").unwrap();
     assert_eq!(
         payload_with_relay.relay_state.as_deref(),
         Some("line1\r\nline2")
     );
-    let html = req.post("line1\r\nline2").unwrap();
+    let html = payload_with_relay.to_html_form();
     assert!(html.contains(r#"value="line1&#x0D;&#x0A;line2""#));
     assert_eq!(
         super::authn_request::html_escape("a\rb\nc&\"'<>"),
         "a&#x0D;b&#x0A;c&amp;&quot;&#x27;&lt;&gt;"
     );
 
-    let signed_payload = req.signed_post_payload("rs", &creds).unwrap();
+    let signed_payload = req.signed_post("rs", &creds).unwrap();
     assert_eq!(signed_payload.relay_state.as_deref(), Some("rs"));
     let signed_xml = String::from_utf8(
         general_purpose::STANDARD
@@ -3971,10 +4002,10 @@ fn test_signed_redirect_default_policy_and_signed_redirect_with() {
         ))
     ));
 
-    // signed_redirect_with succeeds with explicit 1024-bit policy and RsaSha384.
+    // signed_redirect_with_policy succeeds with explicit 1024-bit policy and RsaSha384.
     let policy_1024 = SignaturePolicy::default().with_min_rsa_bits(1024);
     let signed_1024 = req
-        .signed_redirect_with("rs", &rsa_1024, SignatureAlgorithm::RsaSha384, &policy_1024)
+        .signed_redirect_with_policy("rs", &rsa_1024, SignatureAlgorithm::RsaSha384, &policy_1024)
         .unwrap();
     let verifier_1024 = UrlVerifier::from_certificate(&sp_cert())
         .unwrap()
@@ -3988,7 +4019,7 @@ fn test_signed_redirect_default_policy_and_signed_redirect_with() {
 
     // 3072-bit RSA key with RsaSha384 under default policy.
     let signed_384 = req
-        .signed_redirect_with(
+        .signed_redirect_with_policy(
             "rs",
             &idp_private_key(),
             SignatureAlgorithm::RsaSha384,
@@ -4073,10 +4104,10 @@ fn test_empty_audience_restriction_whitespace_irt_and_future_authn_instant() {
         .as_mut()
         .unwrap()
         .audience_restrictions[0]
-        .audience
+        .audiences
         .clear();
     assert!(matches!(
-        sp.validate_assertion_at(&empty_aud_ast, ExpectedRequest::IdpInitiated, None, now),
+        sp.validate_assertion_at(&empty_aud_ast, ExpectedRequest::IdpInitiated, now),
         Err(Error::AssertionConditionAudienceRestrictionFailed { .. })
     ));
 
@@ -4101,7 +4132,7 @@ fn test_empty_audience_restriction_whitespace_irt_and_future_authn_instant() {
     .parse()
     .unwrap();
     assert!(matches!(
-        sp.validate_assertion_at(&future_authn, ExpectedRequest::IdpInitiated, None, now),
+        sp.validate_assertion_at(&future_authn, ExpectedRequest::IdpInitiated, now),
         Err(Error::AssertionAuthnInstantInFuture { time }) if time == ts("2025-03-04T21:08:01Z")
     ));
 
@@ -4116,7 +4147,7 @@ fn test_empty_audience_restriction_whitespace_irt_and_future_authn_instant() {
     .parse()
     .unwrap();
     assert!(
-        sp.validate_assertion_at(&skew_authn, ExpectedRequest::IdpInitiated, None, now)
+        sp.validate_assertion_at(&skew_authn, ExpectedRequest::IdpInitiated, now)
             .is_ok()
     );
 }
@@ -4541,22 +4572,6 @@ fn test_case3_multi_key_all_fail_and_prefer_signed_selection() {
         sp_strict.parse_xml_response_at(&resp_c1_unsigned, ExpectedRequest::One("req-mk"), now),
         Err(Error::AssertionNotSigned)
     ));
-
-    // Direct check of candidate selection: unsigned-then-signed upgrades only when prefer_signed=true,
-    // and signed-then-unsigned keeps the first signed candidate.
-    let mut tracker = crate::ext::DecryptionCandidateTracker::new(true, true);
-    assert!(!tracker.record_valid(SecretString::from("unsigned"), false));
-    assert!(!tracker.record_valid(SecretString::from("signed-1"), true));
-    assert!(!tracker.record_valid(SecretString::from("signed-2"), true));
-    assert!(!tracker.record_valid(SecretString::from("unsigned-2"), false));
-    let (best_xml, best_sig) = tracker.finish().unwrap();
-    assert_eq!((best_xml.as_str(), best_sig), ("signed-1", true));
-
-    let mut tracker_no_pref = crate::ext::DecryptionCandidateTracker::new(false, false);
-    assert!(tracker_no_pref.record_valid(SecretString::from("unsigned"), false));
-    assert!(tracker_no_pref.record_valid(SecretString::from("signed"), true));
-    let (best_xml, best_sig) = tracker_no_pref.finish().unwrap();
-    assert_eq!((best_xml.as_str(), best_sig), ("unsigned", false));
 }
 
 #[test]
@@ -4576,7 +4591,7 @@ fn test_assertion_missing_authn_instant_and_reserved_param_display_and_reexports
     .unwrap();
     missing_authn.authn_statements[0].authn_instant = None;
     assert!(matches!(
-        sp.validate_assertion_at(&missing_authn, ExpectedRequest::IdpInitiated, None, now),
+        sp.validate_assertion_at(&missing_authn, ExpectedRequest::IdpInitiated, now),
         Err(Error::AssertionMissingAuthnInstant)
     ));
 
@@ -4594,7 +4609,7 @@ fn test_assertion_missing_authn_instant_and_reserved_param_display_and_reexports
     second_stmt.authn_instant = None;
     second_missing.authn_statements.push(second_stmt);
     assert!(matches!(
-        sp.validate_assertion_at(&second_missing, ExpectedRequest::IdpInitiated, None, now),
+        sp.validate_assertion_at(&second_missing, ExpectedRequest::IdpInitiated, now),
         Err(Error::AssertionMissingAuthnInstant)
     ));
 
@@ -4617,7 +4632,7 @@ fn test_assertion_missing_authn_instant_and_reserved_param_display_and_reexports
         "a b!"
     );
     let _ = crate::crypto::decrypt_assertion_value_bytes;
-    let _ = crate::crypto::decrypt_assertion_value_bytes_ct;
+    let _ = crate::crypto::decrypt_assertion_value_bytes_with_rng::<crate::crypto::SystemRng>;
 }
 
 #[test]
@@ -4783,9 +4798,12 @@ fn test_r13_hash_case1b_unbound_prefix_xml_ws_and_post_errors() {
         ),
         "r-r13-unbound",
     );
+    // Case 1b unsigned inner EncryptedAssertion with an unbound namespace prefix is rejected
+    // during strict XML Namespaces 1.0 candidate inspection (collapsing to DecryptionFailed).
+    assert!(unbound_assertion.parse::<Assertion>().is_err());
     assert!(matches!(
         sp.parse_xml_response_at(&resp_unbound, ExpectedRequest::One("req-r13"), now),
-        Err(Error::ParseSamlAssertion(_))
+        Err(Error::DecryptionFailed)
     ));
 
     // U+00A0 (non-XML whitespace) on Destination and Issuer is NOT trimmed.
@@ -4828,12 +4846,7 @@ fn test_r13_hash_case1b_unbound_prefix_xml_ws_and_post_errors() {
     let mut assertion_nbsp_issuer: Assertion = plain_assertion.parse().unwrap();
     assertion_nbsp_issuer.issuer.value = Some(format!("{IDP_ENTITY_ID}\u{00a0}"));
     assert!(matches!(
-        sp.validate_assertion_at(
-            &assertion_nbsp_issuer,
-            ExpectedRequest::One("req-r13"),
-            None,
-            now
-        ),
+        sp.validate_assertion_at(&assertion_nbsp_issuer, ExpectedRequest::One("req-r13"), now),
         Err(Error::AssertionIssuerMismatch { .. })
     ));
 
@@ -4986,5 +4999,976 @@ fn test_case_1b_max_xml_nodes_boundary() {
             now
         ),
         Err(Error::DecryptionFailed)
+    ));
+}
+
+#[test]
+fn test_response_issuer_required_on_signed_and_encrypted_but_optional_on_case2() {
+    let key = sp_private_key();
+    let sp = sp_with_decryption(DecryptionConfig::new(key.clone()).unwrap());
+    let now = ts("2025-03-04T21:05:00Z");
+
+    let assertion_xml = sample_assertion_xml(
+        "a-miss-iss",
+        "2025-03-04T21:05:00Z",
+        Some("req-iss"),
+        &default_conditions_xml(),
+        default_authn_statement_xml(),
+    );
+
+    // Case 1: signed outer Response without <Issuer> -> MissingResponseIssuer.
+    let signed_no_issuer_unsigned = format!(
+        r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="r-no-iss" Version="2.0" IssueInstant="2025-03-04T21:05:00Z" Destination="{SP_ACS_URL}" InResponseTo="req-iss">
+  {sig_tmpl}
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+  {assertion_xml}
+</samlp:Response>"#,
+        sig_tmpl = signature_template("r-no-iss"),
+    );
+    let signed_no_issuer = sign_xml(
+        &signed_no_issuer_unsigned,
+        &idp_private_key(),
+        &SignaturePolicy::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        sp.parse_xml_response_at(&signed_no_issuer, ExpectedRequest::One("req-iss"), now),
+        Err(Error::MissingResponseIssuer)
+    ));
+
+    // Case 3: unsigned outer Response with <EncryptedAssertion> and no <Issuer> -> MissingResponseIssuer.
+    let signed_assertion = sign_after_first_issuer(&assertion_xml, "a-miss-iss");
+    let (sym_key, payload) = encrypt_gcm::<Aes128Gcm>(16, &signed_assertion);
+    let wrapped = rsa_wrap_oaep_sha256(&key, &sym_key);
+    let enc_assertion = wrap_encrypted_assertion_oaep256(&wrapped, XMLENC_AES128_GCM, &payload);
+    let case3_no_issuer = format!(
+        r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="r-c3-no-iss" Version="2.0" IssueInstant="2025-03-04T21:05:00Z" Destination="{SP_ACS_URL}" InResponseTo="req-iss">
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+  {enc_assertion}
+</samlp:Response>"#
+    );
+    assert!(matches!(
+        sp.parse_xml_response_at(&case3_no_issuer, ExpectedRequest::One("req-iss"), now),
+        Err(Error::MissingResponseIssuer)
+    ));
+
+    // Case 2: unsigned plaintext Response wrapping a signed Assertion with omitted <Response>/<Issuer> -> accepted.
+    let case2_no_issuer = format!(
+        r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="r-c2-no-iss" Version="2.0" IssueInstant="2025-03-04T21:05:00Z" Destination="{SP_ACS_URL}" InResponseTo="req-iss">
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+  {signed_assertion}
+</samlp:Response>"#
+    );
+    let verified = sp
+        .parse_xml_response_at(&case2_no_issuer, ExpectedRequest::One("req-iss"), now)
+        .expect("Case 2 unsigned plaintext Response without Issuer must still be accepted");
+    assert_eq!(verified.response_id(), None);
+    assert!(!verified.response_was_signed());
+    assert!(verified.assertion_was_signed());
+}
+
+#[test]
+fn test_assertion_missing_authn_context_rejected() {
+    let sp = base_sp();
+    let now = ts("2025-03-04T21:05:00Z");
+
+    // Sole AuthnStatement missing <AuthnContext> is rejected.
+    let missing_ctx: Assertion = sample_assertion_xml(
+        "a-no-ctx",
+        "2025-03-04T21:05:00Z",
+        Some("req-ctx"),
+        &default_conditions_xml(),
+        r#"<saml:AuthnStatement AuthnInstant="2025-03-04T21:05:00Z"/>"#,
+    )
+    .parse()
+    .unwrap();
+    assert!(matches!(
+        sp.validate_assertion_at(&missing_ctx, ExpectedRequest::One("req-ctx"), now),
+        Err(Error::AssertionMissingAuthnContext)
+    ));
+
+    // Second AuthnStatement missing <AuthnContext> is also rejected.
+    let two_stmts = format!(
+        "{}\n  <saml:AuthnStatement AuthnInstant=\"2025-03-04T21:05:00Z\"/>",
+        default_authn_statement_xml()
+    );
+    let second_missing_ctx: Assertion = sample_assertion_xml(
+        "a-no-ctx-2",
+        "2025-03-04T21:05:00Z",
+        Some("req-ctx"),
+        &default_conditions_xml(),
+        &two_stmts,
+    )
+    .parse()
+    .unwrap();
+    assert!(matches!(
+        sp.validate_assertion_at(&second_missing_ctx, ExpectedRequest::One("req-ctx"), now),
+        Err(Error::AssertionMissingAuthnContext)
+    ));
+}
+
+#[test]
+fn test_verified_assertion_subject_confirmation_data_and_trimmed_accessors() {
+    let sp = base_sp();
+    let now = ts("2025-03-04T21:05:00Z");
+
+    let assertion_xml = format!(
+        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="a-trim" Version="2.0" IssueInstant="2025-03-04T21:05:00Z">
+  <saml:Issuer>{IDP_ENTITY_ID}</saml:Issuer>
+  <saml:Subject>
+    <saml:NameID Format="  urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress  ">alice@example.com</saml:NameID>
+    <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+      <saml:SubjectConfirmationData NotOnOrAfter="2025-03-04T21:15:00Z" Recipient="{SP_ACS_URL}" InResponseTo="req-trim" Address="198.51.100.7"/>
+    </saml:SubjectConfirmation>
+  </saml:Subject>
+  {cond}
+  <saml:AuthnStatement AuthnInstant="2025-03-04T21:05:00Z">
+    <saml:AuthnContext>
+      <saml:AuthnContextClassRef>
+        urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport
+      </saml:AuthnContextClassRef>
+    </saml:AuthnContext>
+  </saml:AuthnStatement>
+</saml:Assertion>"#,
+        cond = default_conditions_xml()
+    );
+    let signed = sign_after_first_issuer(
+        &sample_response_xml(
+            "r-trim",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            Some("req-trim"),
+            &assertion_xml,
+        ),
+        "r-trim",
+    );
+    let verified = sp
+        .parse_xml_response_at(&signed, ExpectedRequest::One("req-trim"), now)
+        .unwrap();
+    assert!(verified.response_was_signed());
+    assert_eq!(verified.response_id(), Some("r-trim"));
+    assert_eq!(
+        verified.subject_name_id_format(),
+        Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
+    );
+    assert_eq!(
+        verified.authn_context_class_ref(),
+        Some("urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport")
+    );
+    let scd = verified.subject_confirmation_data();
+    assert_eq!(scd.recipient.as_deref(), Some(SP_ACS_URL));
+    assert_eq!(scd.in_response_to.as_deref(), Some("req-trim"));
+    assert_eq!(scd.address.as_deref(), Some("198.51.100.7"));
+    assert_eq!(scd.not_on_or_after, Some(ts("2025-03-04T21:15:00Z")));
+
+    // Whitespace-only NameID/@Format and AuthnContextClassRef normalize to None.
+    let blank_xml = assertion_xml
+        .replace(
+            "  urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress  ",
+            "   ",
+        )
+        .replace(
+            "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport",
+            "  \t\n ",
+        );
+    let signed_blank = sign_after_first_issuer(
+        &sample_response_xml(
+            "r-blank",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            Some("req-trim"),
+            &blank_xml,
+        ),
+        "r-blank",
+    );
+    let verified_blank = sp
+        .parse_xml_response_at(&signed_blank, ExpectedRequest::One("req-trim"), now)
+        .unwrap();
+    assert_eq!(verified_blank.subject_name_id_format(), None);
+    assert_eq!(verified_blank.authn_context_class_ref(), None);
+}
+
+#[test]
+fn test_builder_signing_policy_and_entity_id_length_validation() {
+    let creds = SigningCredentials::new(idp_private_key(), idp_cert()).unwrap();
+
+    // authn_requests_signed(true) without signing_credentials -> MissingSigningCredentials.
+    assert!(matches!(
+        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .authn_requests_signed(true)
+            .build_config(),
+        Err(ConfigError::MissingSigningCredentials)
+    ));
+    assert!(
+        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .signing_credentials(creds)
+            .authn_requests_signed(true)
+            .build_config()
+            .is_ok()
+    );
+
+    // require_assertions_signed(true) with want_assertions_signed(false) -> ConflictingAssertionSigningPolicy.
+    assert!(matches!(
+        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .want_assertions_signed(false)
+            .require_assertions_signed(true)
+            .build_config(),
+        Err(ConfigError::ConflictingAssertionSigningPolicy)
+    ));
+    assert!(
+        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .require_assertions_signed(true)
+            .build_config()
+            .is_ok()
+    );
+
+    // SAML 2.0 1,024-character entityID limit (counted in Unicode scalar values, after trimming).
+    let max_sp_entity_id = format!("  {}  ", "é".repeat(1024));
+    let cfg = ServiceProvider::builder(max_sp_entity_id, SP_ACS_URL)
+        .build_config()
+        .expect("1024 Unicode chars must be accepted for SP entityID");
+    assert_eq!(cfg.entity_id().chars().count(), 1024);
+
+    let too_long_sp = "é".repeat(1025);
+    assert!(matches!(
+        ServiceProvider::builder(too_long_sp, SP_ACS_URL).build_config(),
+        Err(ConfigError::EntityIdTooLong {
+            actual: 1025,
+            max: 1024,
+        })
+    ));
+
+    let max_idp_entity_id = "é".repeat(1024);
+    let ok_idp = idp_metadata_with_cert(&max_idp_entity_id, &idp_cert_b64());
+    assert!(
+        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .build_with_idp(ok_idp)
+            .is_ok()
+    );
+
+    let too_long_idp = idp_metadata_with_cert(&"é".repeat(1025), &idp_cert_b64());
+    assert!(matches!(
+        ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL).build_with_idp(too_long_idp),
+        Err(ConfigError::IdpEntityIdTooLong {
+            actual: 1025,
+            max: 1024,
+        })
+    ));
+}
+
+#[test]
+fn test_metadata_cbc_opt_in_name_id_format_and_encryption_cert_chains() {
+    let now = ts("2025-03-04T00:00:00Z");
+
+    // Dedicated encryption keys (no SigningCredentials) with primary and fallback intermediate chains.
+    let dec = DecryptionConfig::new(sp_private_key())
+        .unwrap()
+        .with_certificate(sp_cert())
+        .unwrap()
+        .with_intermediates([ec_cert()])
+        .with_fallback_key_and_certificate_chain(idp_private_key(), idp_cert(), [ec_cert()])
+        .unwrap()
+        .allow_unsigned_cbc(true);
+
+    let cfg = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .decryption(dec)
+        .authn_name_id_format(NameIdFormat::Persistent)
+        .build_config()
+        .unwrap();
+
+    let md = cfg.metadata_at(now).unwrap();
+    let sso = &md.sp_sso_descriptors[0];
+    assert_eq!(
+        sso.name_id_formats,
+        vec![NameIdFormat::Persistent.uri().to_owned()]
+    );
+    assert_eq!(sso.key_descriptors.len(), 2);
+    assert_eq!(
+        sso.key_descriptors[0].key_use.as_deref(),
+        Some("encryption")
+    );
+    assert_eq!(
+        sso.key_descriptors[0].key_info.x509_data[0].certificates,
+        vec![sp_cert().to_base64(), ec_cert().to_base64()]
+    );
+    assert_eq!(
+        sso.key_descriptors[1].key_use.as_deref(),
+        Some("encryption")
+    );
+    assert_eq!(
+        sso.key_descriptors[1].key_info.x509_data[0].certificates,
+        vec![idp_cert().to_base64(), ec_cert().to_base64()]
+    );
+
+    let expected_methods = vec![
+        EncryptionMethod::new(XMLENC_AES128_GCM),
+        EncryptionMethod::new(XMLENC_AES192_GCM),
+        EncryptionMethod::new(XMLENC_AES256_GCM),
+        EncryptionMethod::new(XMLENC_AES128_CBC),
+        EncryptionMethod::new(XMLENC_AES192_CBC),
+        EncryptionMethod::new(XMLENC_AES256_CBC),
+        EncryptionMethod::rsa_oaep_sha256(),
+        #[cfg(feature = "sha1")]
+        EncryptionMethod::new(XMLENC_RSA_OAEP_MGF1P),
+    ];
+    assert_eq!(sso.key_descriptors[0].encryption_methods, expected_methods);
+    assert_eq!(sso.key_descriptors[1].encryption_methods, expected_methods);
+
+    // Metadata XML round-trips <md:NameIDFormat> and structured rsa_oaep_sha256() parameters.
+    let xml = md.to_xml().unwrap();
+    let parsed: EntityDescriptor = xml.parse().unwrap();
+    let parsed_sso = &parsed.sp_sso_descriptors[0];
+    assert_eq!(parsed_sso.name_id_formats, sso.name_id_formats);
+    assert_eq!(
+        parsed_sso.key_descriptors[0].encryption_methods,
+        expected_methods
+    );
+}
+
+#[test]
+fn test_sp_config_make_authn_request_transient_allow_create_and_force_authn() {
+    let now = ts("2025-03-04T21:05:00Z");
+
+    // Default ForceAuthn(false) omits ForceAuthn; Transient omits AllowCreate (Core Errata E14).
+    let cfg_transient = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .authn_name_id_format(NameIdFormat::Transient)
+        .build_config()
+        .unwrap();
+    let req_transient = cfg_transient
+        .make_authn_request_at("https://idp.example.com/sso", now)
+        .unwrap();
+    assert_eq!(req_transient.force_authn, None);
+    let policy = req_transient.name_id_policy.as_ref().unwrap();
+    assert_eq!(
+        policy.format.as_deref(),
+        Some(NameIdFormat::Transient.uri())
+    );
+    assert_eq!(policy.allow_create, None);
+    let xml_transient = req_transient.to_xml().unwrap();
+    assert!(!xml_transient.contains("ForceAuthn="));
+    assert!(!xml_transient.contains("AllowCreate="));
+
+    // ForceAuthn(true) emits ForceAuthn="true"; non-Transient format emits AllowCreate="true".
+    let cfg_email = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .force_authn(true)
+        .authn_name_id_format(NameIdFormat::EmailAddress)
+        .build_config()
+        .unwrap();
+    let req_email = cfg_email
+        .make_authn_request_at("https://idp.example.com/sso", now)
+        .unwrap();
+    assert_eq!(req_email.force_authn, Some(true));
+    let email_policy = req_email.name_id_policy.as_ref().unwrap();
+    assert_eq!(
+        email_policy.format.as_deref(),
+        Some(NameIdFormat::EmailAddress.uri())
+    );
+    assert_eq!(email_policy.allow_create, Some(true));
+    let xml_email = req_email.to_xml().unwrap();
+    assert!(xml_email.contains(r#"ForceAuthn="true""#));
+    assert!(xml_email.contains(r#"AllowCreate="true""#));
+}
+
+#[test]
+fn test_idp_slo_endpoint_as_ref_bindings_and_sp_binding_helpers() {
+    let now = ts("2025-03-04T21:05:00Z");
+    let expiry = ts("2025-03-05T00:00:00Z");
+    let custom_binding = "urn:example:custom-binding";
+    let idp_xml = format!(
+        r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="{IDP_ENTITY_ID}" validUntil="2025-03-05T00:00:00Z">
+  <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:KeyDescriptor use="signing"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{cert}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>
+    <md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.com/slo/req" ResponseLocation="https://idp.example.com/slo/resp"/>
+    <md:SingleLogoutService Binding="{custom_binding}" Location="https://idp.example.com/slo/custom"/>
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.com/sso/redirect"/>
+    <md:SingleSignOnService Binding="{custom_binding}" Location="https://idp.example.com/sso/custom"/>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>"#,
+        cert = idp_cert_b64()
+    );
+    let idp: EntityDescriptor = idp_xml.parse().unwrap();
+
+    // Test impl AsRef<str> on idp_sso_url*, idp_slo_url*, and idp_slo_endpoint* (preserving ResponseLocation).
+    let creds_1024 = SigningCredentials::new(sp_private_key(), sp_cert()).unwrap();
+    let policy_1024 = SignaturePolicy::default().with_min_rsa_bits(1024);
+
+    let sp_unsigned = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .signing_credentials(creds_1024.clone())
+        .signature_policy(policy_1024.clone())
+        .build_with_idp(idp.clone())
+        .unwrap();
+
+    assert_eq!(
+        sp_unsigned.idp_sso_url_at(Binding::HttpRedirect, now),
+        Some("https://idp.example.com/sso/redirect")
+    );
+    assert_eq!(
+        sp_unsigned.idp_sso_url_at(custom_binding, now),
+        Some("https://idp.example.com/sso/custom")
+    );
+    assert_eq!(
+        sp_unsigned.idp_slo_url_at(Binding::HttpRedirect, now),
+        Some("https://idp.example.com/slo/req")
+    );
+    assert_eq!(
+        sp_unsigned.idp_slo_url_at(custom_binding, now),
+        Some("https://idp.example.com/slo/custom")
+    );
+    let slo_ep = sp_unsigned
+        .idp_slo_endpoint_at(Binding::HttpRedirect, now)
+        .unwrap();
+    assert_eq!(slo_ep.location, "https://idp.example.com/slo/req");
+    assert_eq!(
+        slo_ep.response_location.as_deref(),
+        Some("https://idp.example.com/slo/resp")
+    );
+    assert_eq!(
+        sp_unsigned
+            .idp_slo_endpoint_at(Binding::HttpRedirect.uri(), now)
+            .unwrap(),
+        slo_ep
+    );
+    assert!(
+        sp_unsigned
+            .idp_slo_endpoint_at(Binding::HttpRedirect, expiry)
+            .is_none()
+    );
+    assert!(
+        sp_unsigned
+            .idp_slo_url_at(Binding::HttpRedirect, expiry)
+            .is_none()
+    );
+
+    // SP binding helpers when authn_requests_signed(false): unsigned even if signing_credentials exist.
+    let req = sp_unsigned
+        .make_authn_request_at("https://idp.example.com/sso/redirect", now)
+        .unwrap();
+    let post_unsigned = sp_unsigned.post_authn_request(&req, "rs").unwrap();
+    let post_unsigned_xml = String::from_utf8(
+        general_purpose::STANDARD
+            .decode(&post_unsigned.saml_request)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!post_unsigned_xml.contains("<ds:Signature"));
+    let redir_unsigned = sp_unsigned.redirect_authn_request(&req, "rs").unwrap();
+    assert!(!redir_unsigned.contains("SigAlg="));
+    assert!(!redir_unsigned.contains("Signature="));
+
+    // SP binding helpers when authn_requests_signed(true): reuse signing_credentials + signature_policy.
+    let sp_signed = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .signing_credentials(creds_1024)
+        .authn_requests_signed(true)
+        .signature_policy(policy_1024.clone())
+        .build_with_idp(idp)
+        .unwrap();
+    assert!(sp_signed.authn_requests_signed());
+
+    let post_signed = sp_signed.post_authn_request(&req, "rs").unwrap();
+    let post_signed_xml = String::from_utf8(
+        general_purpose::STANDARD
+            .decode(&post_signed.saml_request)
+            .unwrap(),
+    )
+    .unwrap();
+    let verified_post =
+        verify_and_extract_signed(&post_signed_xml, &[sp_cert()], &policy_1024).unwrap();
+    assert!(verified_post.root_was_signed());
+    assert_eq!(verified_post.root_local_name(), "AuthnRequest");
+
+    let redir_signed = sp_signed.redirect_authn_request(&req, "rs").unwrap();
+    let verifier_1024 = UrlVerifier::from_certificate(&sp_cert())
+        .unwrap()
+        .with_policy(policy_1024);
+    let verified_redir = verifier_1024.verify_request_url(&redir_signed).unwrap();
+    assert_eq!(verified_redir.raw_relay_state(), Some("rs"));
+}
+
+#[test]
+fn test_relay_state_80_byte_limit_saml_encoding_and_post_html_escaping() {
+    let sp = base_sp();
+    let now = ts("2025-03-04T21:05:00Z");
+    let creds = SigningCredentials::new(idp_private_key(), idp_cert()).unwrap();
+    let key = idp_private_key();
+
+    let mut req = sp
+        .make_authn_request_at("https://idp.example.com/sso", now)
+        .unwrap();
+
+    // 80 ASCII bytes and 40 2-byte UTF-8 chars (80 bytes) are accepted.
+    for ok_rs in ["a".repeat(80), "é".repeat(40)] {
+        assert_eq!(ok_rs.len(), 80);
+        assert!(req.post(&ok_rs).is_ok());
+        assert!(req.signed_post(&ok_rs, &creds).is_ok());
+        assert!(req.redirect(&ok_rs).is_ok());
+        let signed_url = req.signed_redirect(&ok_rs, &key).unwrap();
+        let verifier = UrlVerifier::from_certificate(&idp_cert()).unwrap();
+        verifier.verify_request_url(&signed_url).unwrap();
+    }
+
+    // 81 ASCII bytes and 41 2-byte UTF-8 chars (82 bytes) are rejected on POST and Redirect.
+    for (bad_rs, expected_len) in [("a".repeat(81), 81usize), ("é".repeat(41), 82usize)] {
+        assert!(matches!(
+            req.post(&bad_rs),
+            Err(Error::RelayStateTooLong { actual }) if actual == expected_len
+        ));
+        assert!(matches!(
+            req.signed_post(&bad_rs, &creds),
+            Err(Error::RelayStateTooLong { actual }) if actual == expected_len
+        ));
+        assert!(matches!(
+            req.redirect(&bad_rs),
+            Err(Error::RelayStateTooLong { actual }) if actual == expected_len
+        ));
+        assert!(matches!(
+            req.signed_redirect(&bad_rs, &key),
+            Err(Error::RelayStateTooLong { actual }) if actual == expected_len
+        ));
+    }
+
+    // SAMLEncoding (exact, case-variant, and percent-encoded) rejected on redirect & signed_redirect.
+    for bad_dest in [
+        "https://idp.example.com/sso?SAMLEncoding=urn:example",
+        "https://idp.example.com/sso?samlencoding=urn:example",
+        "https://idp.example.com/sso?%53AMLEncoding=urn:example",
+    ] {
+        req.destination = Some(bad_dest.to_owned());
+        assert!(matches!(
+            req.redirect(""),
+            Err(Error::DestinationContainsReservedParams(_))
+        ));
+        assert!(matches!(
+            req.signed_redirect("", &key),
+            Err(Error::DestinationContainsReservedParams(_))
+        ));
+    }
+
+    // PostBinding::to_html_form escapes action, saml_request, and relay_state.
+    let binding = PostBinding {
+        action: r#"https://idp.example.com/sso?a=1&b="2"'<3>"#.to_owned(),
+        saml_request: r#"bad"'><&value"#.to_owned(),
+        relay_state: Some("r&<>\"'\r\n".to_owned()),
+    };
+    let html = binding.to_html_form();
+    assert!(html.contains(
+        r#"action="https://idp.example.com/sso?a=1&amp;b=&quot;2&quot;&#x27;&lt;3&gt;""#
+    ));
+    assert!(html.contains(r#"name="SAMLRequest" value="bad&quot;&#x27;&gt;&lt;&amp;value""#));
+    assert!(html.contains(r#"name="RelayState" value="r&amp;&lt;&gt;&quot;&#x27;&#x0D;&#x0A;""#));
+
+    // Empty or None relay_state omits the RelayState form control.
+    let no_rs = PostBinding {
+        action: "https://idp.example.com/sso".to_owned(),
+        saml_request: "AAAA".to_owned(),
+        relay_state: None,
+    };
+    assert!(!no_rs.to_html_form().contains("RelayState"));
+    let empty_rs = PostBinding {
+        relay_state: Some(String::new()),
+        ..no_rs
+    };
+    assert!(!empty_rs.to_html_form().contains("RelayState"));
+
+    // signed_redirect_with_policy enforces total URL length limit.
+    let huge_dest = format!("https://idp.example.com/sso/{}", "x".repeat(25_000));
+    req.destination = Some(huge_dest);
+    let tight_policy = SignaturePolicy::default().with_max_xml_bytes(1024);
+    assert!(matches!(
+        req.signed_redirect_with_policy(
+            "rs",
+            &key,
+            samael_core::algorithms::SignatureAlgorithm::RsaSha256,
+            &tight_policy,
+        ),
+        Err(Error::UrlSign(
+            samael_crypto::UrlVerifierError::InvalidRedirectUrl(_)
+        ))
+    ));
+}
+
+#[test]
+fn test_post_relay_state_rejects_unpaired_cr_or_lf_and_allows_paired_crlf() {
+    let sp = base_sp();
+    let now = ts("2025-03-04T21:05:00Z");
+    let creds = SigningCredentials::new(idp_private_key(), idp_cert()).unwrap();
+    let key = idp_private_key();
+    let verifier = UrlVerifier::from_certificate(&idp_cert()).unwrap();
+
+    let req = sp
+        .make_authn_request_at("https://idp.example.com/sso", now)
+        .unwrap();
+
+    let seventy_nine_plus_lf = format!("{}\n", "a".repeat(79));
+    assert_eq!(seventy_nine_plus_lf.len(), 80);
+
+    // Unpaired \r or \n must be rejected on POST (unsigned and signed), but remain valid on
+    // HTTP-Redirect where bytes are percent-encoded.
+    let invalid_post_cases = [
+        seventy_nine_plus_lf.as_str(),
+        "\r",
+        "\n",
+        "trailing\r",
+        "pair\r\ntrailing\r",
+        "mid\rcr",
+        "mid\nlf",
+        "double\r\r\n",
+        "double\r\n\n",
+        "\n\r",
+    ];
+    for bad in invalid_post_cases {
+        assert!(
+            matches!(req.post(bad), Err(Error::InvalidPostRelayState)),
+            "expected InvalidPostRelayState for post({bad:?})"
+        );
+        assert!(
+            matches!(
+                req.signed_post(bad, &creds),
+                Err(Error::InvalidPostRelayState)
+            ),
+            "expected InvalidPostRelayState for signed_post({bad:?})"
+        );
+        assert!(
+            req.redirect(bad).is_ok(),
+            "HTTP-Redirect must still accept {bad:?}"
+        );
+        let signed_url = req
+            .signed_redirect(bad, &key)
+            .expect("signed HTTP-Redirect must still accept unpaired CR/LF");
+        let verified = verifier.verify_request_url(&signed_url).unwrap();
+        let decoded = percent_decode_form_strict(verified.raw_relay_state().unwrap()).unwrap();
+        assert_eq!(decoded, bad);
+    }
+
+    // Over-80-byte value with an unpaired newline still reports RelayStateTooLong first.
+    let eighty_plus_lf = format!("{}\n", "a".repeat(80));
+    assert!(matches!(
+        req.post(&eighty_plus_lf),
+        Err(Error::RelayStateTooLong { actual: 81 })
+    ));
+
+    // Paired \r\n within 80 bytes is accepted on POST and round-trips safely via HTML form.
+    let seventy_eight_plus_crlf = format!("{}\r\n", "a".repeat(78));
+    assert_eq!(seventy_eight_plus_crlf.len(), 80);
+    for valid_crlf in [
+        "line1\r\nline2",
+        "\r\n",
+        "\r\n\r\n",
+        &seventy_eight_plus_crlf,
+    ] {
+        let post_unsigned = req.post(valid_crlf).unwrap();
+        assert_eq!(post_unsigned.relay_state.as_deref(), Some(valid_crlf));
+        let html = post_unsigned.to_html_form();
+        let expected_escaped = valid_crlf.replace("\r\n", "&#x0D;&#x0A;");
+        let expected_attr = format!(r#"name="RelayState" value="{expected_escaped}""#);
+        assert!(
+            html.contains(&expected_attr),
+            "expected {expected_attr:?} in HTML form"
+        );
+        // Simulate HTML attribute decoding: entity references decode back to paired \r\n, which
+        // HTML form submission preserves without mutating length or bytes.
+        let round_tripped = expected_escaped
+            .replace("&#x0D;", "\r")
+            .replace("&#x0A;", "\n");
+        assert_eq!(round_tripped, valid_crlf);
+        assert!(round_tripped.len() <= 80);
+
+        let post_signed = req.signed_post(valid_crlf, &creds).unwrap();
+        assert_eq!(post_signed.relay_state.as_deref(), Some(valid_crlf));
+    }
+}
+
+#[test]
+fn test_issuer_qualifier_attributes_rejected_on_response_and_assertion() {
+    let sp = base_sp();
+    let now = ts("2025-03-04T21:05:00Z");
+
+    let assertion_xml = sample_assertion_xml(
+        "a-qual",
+        "2025-03-04T21:05:00Z",
+        None,
+        &default_conditions_xml(),
+        default_authn_statement_xml(),
+    );
+
+    // Baseline clean Response & Assertion (both omitted Format and explicit entity Format) pass.
+    let clean_resp = sample_response_xml(
+        "r-qual-ok",
+        "2025-03-04T21:05:00Z",
+        Some(SP_ACS_URL),
+        None,
+        &assertion_xml,
+    )
+    .replace(
+        "<saml:Issuer>",
+        &format!(r#"<saml:Issuer Format="{NAMEID_FORMAT_ENTITY}">"#),
+    );
+    let signed_clean = sign_after_first_issuer(&clean_resp, "r-qual-ok");
+    assert!(
+        sp.parse_xml_response_at(&signed_clean, ExpectedRequest::IdpInitiated, now)
+            .is_ok()
+    );
+
+    let qualifier_attrs = [
+        r#"NameQualifier="https://qual.example.com""#,
+        r#"NameQualifier="""#,
+        r#"SPNameQualifier="https://sp.example.com""#,
+        r#"SPProvidedID="alt-id""#,
+        &format!(r#"Format="{NAMEID_FORMAT_ENTITY}" NameQualifier="https://qual.example.com""#),
+        &format!(r#"Format="{NAMEID_FORMAT_ENTITY}" SPNameQualifier="https://sp.example.com""#),
+        &format!(r#"Format="{NAMEID_FORMAT_ENTITY}" SPProvidedID="alt-id""#),
+    ];
+
+    for attr in qualifier_attrs {
+        // Response <Issuer> with disallowed qualifier attribute.
+        let resp_xml = sample_response_xml(
+            "r-qual-bad",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            None,
+            &assertion_xml,
+        )
+        .replacen("<saml:Issuer>", &format!("<saml:Issuer {attr}>"), 1);
+        let signed_resp = sign_after_first_issuer(&resp_xml, "r-qual-bad");
+        assert!(
+            matches!(
+                sp.parse_xml_response_at(&signed_resp, ExpectedRequest::IdpInitiated, now),
+                Err(Error::InvalidIssuerQualifier)
+            ),
+            "expected InvalidIssuerQualifier on Response <Issuer {attr}>"
+        );
+
+        // Assertion <Issuer> with disallowed qualifier attribute (inside a clean Response).
+        let bad_assertion_xml =
+            assertion_xml.replacen("<saml:Issuer>", &format!("<saml:Issuer {attr}>"), 1);
+        let assertion: Assertion = bad_assertion_xml.parse().unwrap();
+        assert!(
+            matches!(
+                sp.validate_assertion_at(&assertion, ExpectedRequest::IdpInitiated, now),
+                Err(Error::InvalidIssuerQualifier)
+            ),
+            "expected InvalidIssuerQualifier on validate_assertion_at(<Issuer {attr}>)"
+        );
+
+        let resp_with_bad_assertion = sample_response_xml(
+            "r-qual-assert-bad",
+            "2025-03-04T21:05:00Z",
+            Some(SP_ACS_URL),
+            None,
+            &bad_assertion_xml,
+        );
+        let signed_resp_bad_assert =
+            sign_after_first_issuer(&resp_with_bad_assertion, "r-qual-assert-bad");
+        assert!(
+            matches!(
+                sp.parse_xml_response_at(
+                    &signed_resp_bad_assert,
+                    ExpectedRequest::IdpInitiated,
+                    now
+                ),
+                Err(Error::InvalidIssuerQualifier)
+            ),
+            "expected InvalidIssuerQualifier on Response->Assertion <Issuer {attr}>"
+        );
+    }
+}
+
+#[test]
+fn test_builder_rejects_encrypted_name_id_format() {
+    let idp = idp_metadata_with_cert(IDP_ENTITY_ID, &idp_cert_b64());
+
+    for raw in [
+        NAMEID_FORMAT_ENCRYPTED.to_owned(),
+        format!(" \t\n{NAMEID_FORMAT_ENCRYPTED}\r\n "),
+    ] {
+        assert!(matches!(
+            ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+                .authn_name_id_format(raw.clone())
+                .build_config(),
+            Err(ConfigError::UnsupportedNameIdFormat { format }) if format == NAMEID_FORMAT_ENCRYPTED
+        ));
+        assert!(matches!(
+            ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+                .authn_name_id_format(raw)
+                .build_with_idp(idp.clone()),
+            Err(ConfigError::UnsupportedNameIdFormat { format }) if format == NAMEID_FORMAT_ENCRYPTED
+        ));
+    }
+
+    // Supported formats continue to build cleanly.
+    let cfg = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .authn_name_id_format(NameIdFormat::Persistent)
+        .build_config()
+        .unwrap();
+    assert_eq!(
+        cfg.authn_name_id_format(),
+        Some(NameIdFormat::Persistent.uri())
+    );
+}
+
+#[test]
+fn test_signed_redirect_enforces_max_xml_bytes_on_compressible_request() {
+    let sp = base_sp();
+    let now = ts("2025-03-04T21:05:00Z");
+    let key = idp_private_key();
+    let verifier = UrlVerifier::from_certificate(&idp_cert()).unwrap();
+
+    let mut req = sp
+        .make_authn_request_at("https://idp.example.com/sso", now)
+        .unwrap();
+    // Highly compressible attribute: uncompressed XML > 4 KiB, deflated URL < 500 bytes.
+    req.provider_name = Some("A".repeat(4096));
+
+    let uncompressed_xml = req.to_xml_with_signature(None, false).unwrap();
+    assert!(uncompressed_xml.len() > 4096);
+    let unsigned_url = req.redirect("rs").unwrap();
+    assert!(
+        unsigned_url.len() < 1024,
+        "expected compressible request URL to be < 1024 bytes, got {}",
+        unsigned_url.len()
+    );
+
+    // Tight policy below uncompressed XML size (even though compressed URL fits easily).
+    let tight_policy = SignaturePolicy::default().with_max_xml_bytes(1024);
+    assert!(matches!(
+        req.signed_redirect_with_policy(
+            "rs",
+            &key,
+            samael_core::algorithms::SignatureAlgorithm::RsaSha256,
+            &tight_policy,
+        ),
+        Err(Error::Crypto(CryptoError::InputTooLarge { actual, max: 1024 })) if actual > 1024
+    ));
+
+    // Zero byte limit rejects immediately.
+    let zero_policy = SignaturePolicy::default().with_max_xml_bytes(0);
+    assert!(matches!(
+        req.signed_redirect_with_policy(
+            "rs",
+            &key,
+            samael_core::algorithms::SignatureAlgorithm::RsaSha256,
+            &zero_policy,
+        ),
+        Err(Error::Crypto(CryptoError::InputTooLarge { actual, max: 0 })) if actual > 0
+    ));
+
+    // Exact uncompressed length boundary: xml.len() - 1 fails, xml.len() succeeds.
+    let just_under = SignaturePolicy::default().with_max_xml_bytes(uncompressed_xml.len() - 1);
+    assert!(matches!(
+        req.signed_redirect_with_policy(
+            "rs",
+            &key,
+            samael_core::algorithms::SignatureAlgorithm::RsaSha256,
+            &just_under,
+        ),
+        Err(Error::Crypto(CryptoError::InputTooLarge { actual, max }))
+            if max == uncompressed_xml.len() - 1 && actual > max
+    ));
+
+    let exact_policy = SignaturePolicy::default().with_max_xml_bytes(uncompressed_xml.len());
+    let signed_url = req
+        .signed_redirect_with_policy(
+            "rs",
+            &key,
+            samael_core::algorithms::SignatureAlgorithm::RsaSha256,
+            &exact_policy,
+        )
+        .unwrap();
+    verifier
+        .with_policy(exact_policy)
+        .verify_request_url(&signed_url)
+        .unwrap();
+
+    // SpConfig::redirect_authn_request also enforces the configured policy.
+    let creds = SigningCredentials::new(idp_private_key(), idp_cert()).unwrap();
+    let cfg = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .signing_credentials(creds)
+        .authn_requests_signed(true)
+        .signature_policy(tight_policy)
+        .build_config()
+        .unwrap();
+    assert!(matches!(
+        cfg.redirect_authn_request(&req, "rs"),
+        Err(Error::Crypto(CryptoError::InputTooLarge { actual, max: 1024 })) if actual > 1024
+    ));
+}
+
+#[test]
+fn test_sp_config_post_and_redirect_authn_request() {
+    let now = ts("2025-03-04T21:05:00Z");
+    let creds_1024 = SigningCredentials::new(sp_private_key(), sp_cert()).unwrap();
+    let policy_1024 = SignaturePolicy::default().with_min_rsa_bits(1024);
+
+    // Unsigned SpConfig: emits unsigned POST and Redirect even when signing_credentials are set.
+    let cfg_unsigned = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .signing_credentials(creds_1024.clone())
+        .build_config()
+        .unwrap();
+    let req = cfg_unsigned
+        .make_authn_request_at("https://idp.example.com/sso", now)
+        .unwrap();
+
+    let post_unsigned = cfg_unsigned.post_authn_request(&req, "rs").unwrap();
+    let post_unsigned_rng = cfg_unsigned
+        .post_authn_request_with_rng(&req, "rs", &mut SystemRng)
+        .unwrap();
+    assert_eq!(post_unsigned, post_unsigned_rng);
+    let post_unsigned_xml = String::from_utf8(
+        general_purpose::STANDARD
+            .decode(&post_unsigned.saml_request)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!post_unsigned_xml.contains("<ds:Signature"));
+
+    let redir_unsigned = cfg_unsigned.redirect_authn_request(&req, "rs").unwrap();
+    let redir_unsigned_rng = cfg_unsigned
+        .redirect_authn_request_with_rng(&req, "rs", &mut SystemRng)
+        .unwrap();
+    assert_eq!(redir_unsigned, redir_unsigned_rng);
+    assert!(!redir_unsigned.contains("SigAlg="));
+    assert!(!redir_unsigned.contains("Signature="));
+
+    // Signed SpConfig: signs POST and Redirect using signing_credentials and signature_policy.
+    let cfg_signed = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .signing_credentials(creds_1024)
+        .authn_requests_signed(true)
+        .signature_policy(policy_1024.clone())
+        .build_config()
+        .unwrap();
+
+    for post_signed in [
+        cfg_signed.post_authn_request(&req, "rs").unwrap(),
+        cfg_signed
+            .post_authn_request_with_rng(&req, "rs", &mut SystemRng)
+            .unwrap(),
+    ] {
+        let xml = String::from_utf8(
+            general_purpose::STANDARD
+                .decode(&post_signed.saml_request)
+                .unwrap(),
+        )
+        .unwrap();
+        let verified = verify_and_extract_signed(&xml, &[sp_cert()], &policy_1024).unwrap();
+        assert!(verified.root_was_signed());
+        assert_eq!(verified.root_local_name(), "AuthnRequest");
+    }
+
+    let verifier_1024 = UrlVerifier::from_certificate(&sp_cert())
+        .unwrap()
+        .with_policy(policy_1024);
+    for redir_signed in [
+        cfg_signed.redirect_authn_request(&req, "rs").unwrap(),
+        cfg_signed
+            .redirect_authn_request_with_rng(&req, "rs", &mut SystemRng)
+            .unwrap(),
+    ] {
+        let verified = verifier_1024.verify_request_url(&redir_signed).unwrap();
+        assert_eq!(verified.raw_relay_state(), Some("rs"));
+    }
+
+    // SpConfig::post_authn_request also enforces POST RelayState CR/LF rules.
+    assert!(matches!(
+        cfg_signed.post_authn_request(&req, "bad\nlf"),
+        Err(Error::InvalidPostRelayState)
     ));
 }

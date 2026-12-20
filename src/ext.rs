@@ -144,13 +144,12 @@ pub use sign_ext::{AuthnRequestSignExt, SignXmlError};
 
 #[cfg(feature = "xmlenc")]
 mod xmlenc_ext {
-    use samael_core::algorithms::{ContentEncryptionAlgorithm, KeyTransportAlgorithm};
+    use samael_core::algorithms::ContentEncryptionAlgorithm;
     use samael_core::ns::{DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, XMLENC_ELEMENT_TYPE};
-    use samael_core::traits::non_empty_trimmed;
     use samael_crypto::{
         CryptoError, EntropySource, KeyTransportParams, PrivateKey, SecretString, SystemRng,
-        decode_encrypted_value, decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes,
-        decrypt_assertion_value_bytes_ct_with_rng,
+        decode_encrypted_value, decrypt_assertion_key_info_with_rng,
+        decrypt_assertion_value_bytes_with_rng,
     };
     use samael_schema::{
         EncryptedAssertion, EncryptedKey, MAX_ENCRYPTED_KEYS,
@@ -182,14 +181,11 @@ mod xmlenc_ext {
         /// an unauthenticated `EncryptedAssertion` encrypted with AES-CBC exposes callers to
         /// XML-Enc CBC chosen-ciphertext / padding timing oracles.
         ///
-        /// Setting `allow_rsa_1_5` to `true` additionally requires the `rsa-1-5` Cargo
-        /// feature and must only be used when the outer `Response` is already authenticated
-        /// by a valid IdP signature.
-        fn decrypt_to_xml(
-            &self,
-            key: &PrivateKey,
-            allow_rsa_1_5: bool,
-        ) -> Result<SecretString, CryptoError>;
+        /// Legacy RSA PKCS#1 v1.5 (`xmlenc#rsa-1_5`) key transport is rejected. If you must
+        /// interoperate with a legacy IdP that sends `rsa-1_5`, enable the `rsa-1-5` Cargo
+        /// feature and call `decrypt_to_xml_allowing_rsa_1_5` only after verifying an outer
+        /// IdP signature.
+        fn decrypt_to_xml(&self, key: &PrivateKey) -> Result<SecretString, CryptoError>;
 
         /// Like [`Self::decrypt_to_xml`], drawing RSA blinding and constant-time fallback
         /// randomness from `rng` instead of [`SystemRng`].
@@ -198,7 +194,34 @@ mod xmlenc_ext {
         fn decrypt_to_xml_with_rng<R: EntropySource + ?Sized>(
             &self,
             key: &PrivateKey,
-            allow_rsa_1_5: bool,
+            rng: &mut R,
+        ) -> Result<SecretString, CryptoError>
+        where
+            Self: Sized;
+
+        /// Like [`Self::decrypt_to_xml`], additionally permitting legacy RSA PKCS#1 v1.5
+        /// (`xmlenc#rsa-1_5`) key transport.
+        ///
+        /// # Security warning
+        ///
+        /// Only call this method after authenticating the enclosing `Response` with a valid
+        /// IdP signature.
+        #[cfg(feature = "rsa-1-5")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "rsa-1-5")))]
+        fn decrypt_to_xml_allowing_rsa_1_5(
+            &self,
+            key: &PrivateKey,
+        ) -> Result<SecretString, CryptoError>;
+
+        /// Like [`Self::decrypt_to_xml_allowing_rsa_1_5`], drawing RSA blinding and
+        /// constant-time fallback randomness from `rng` instead of [`SystemRng`].
+        ///
+        /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
+        #[cfg(feature = "rsa-1-5")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "rsa-1-5")))]
+        fn decrypt_to_xml_allowing_rsa_1_5_with_rng<R: EntropySource + ?Sized>(
+            &self,
+            key: &PrivateKey,
             rng: &mut R,
         ) -> Result<SecretString, CryptoError>
         where
@@ -206,30 +229,54 @@ mod xmlenc_ext {
     }
 
     impl EncryptedAssertionExt for EncryptedAssertion {
-        fn decrypt_to_xml(
-            &self,
-            key: &PrivateKey,
-            allow_rsa_1_5: bool,
-        ) -> Result<SecretString, CryptoError> {
-            self.decrypt_to_xml_with_rng(key, allow_rsa_1_5, &mut SystemRng)
+        fn decrypt_to_xml(&self, key: &PrivateKey) -> Result<SecretString, CryptoError> {
+            self.decrypt_to_xml_with_rng(key, &mut SystemRng)
         }
 
         fn decrypt_to_xml_with_rng<R: EntropySource + ?Sized>(
             &self,
             key: &PrivateKey,
-            allow_rsa_1_5: bool,
             rng: &mut R,
         ) -> Result<SecretString, CryptoError> {
             let prepared = prepare_encrypted_assertion(self)?;
             let mut rng = rng;
             let (xml, _has_signature) = decrypt_prepared_assertion_xml(
                 &prepared,
-                key,
-                allow_rsa_1_5,
+                [key],
+                false,
                 true,
                 false,
                 DEFAULT_MAX_XML_DEPTH,
-                DEFAULT_MAX_XML_NODES,
+                DEFAULT_MAX_XML_NODES.saturating_sub(1),
+                &mut rng,
+            )?;
+            Ok(xml)
+        }
+
+        #[cfg(feature = "rsa-1-5")]
+        fn decrypt_to_xml_allowing_rsa_1_5(
+            &self,
+            key: &PrivateKey,
+        ) -> Result<SecretString, CryptoError> {
+            self.decrypt_to_xml_allowing_rsa_1_5_with_rng(key, &mut SystemRng)
+        }
+
+        #[cfg(feature = "rsa-1-5")]
+        fn decrypt_to_xml_allowing_rsa_1_5_with_rng<R: EntropySource + ?Sized>(
+            &self,
+            key: &PrivateKey,
+            rng: &mut R,
+        ) -> Result<SecretString, CryptoError> {
+            let prepared = prepare_encrypted_assertion(self)?;
+            let mut rng = rng;
+            let (xml, _has_signature) = decrypt_prepared_assertion_xml(
+                &prepared,
+                [key],
+                true,
+                true,
+                false,
+                DEFAULT_MAX_XML_DEPTH,
+                DEFAULT_MAX_XML_NODES.saturating_sub(1),
                 &mut rng,
             )?;
             Ok(xml)
@@ -247,7 +294,7 @@ mod xmlenc_ext {
 
     /// Tracks decrypted assertion candidates and error precedence across `<xenc:EncryptedKey>`
     /// entries or configured decryption keys.
-    pub(crate) struct DecryptionCandidateTracker {
+    struct DecryptionCandidateTracker {
         best_valid: Option<(SecretString, bool)>,
         saw_supported_key: bool,
         unsupported_key_method: Option<String>,
@@ -257,7 +304,7 @@ mod xmlenc_ext {
     }
 
     impl DecryptionCandidateTracker {
-        pub(crate) const fn new(constant_candidate_count: bool, prefer_signed: bool) -> Self {
+        const fn new(constant_candidate_count: bool, prefer_signed: bool) -> Self {
             Self {
                 best_valid: None,
                 saw_supported_key: false,
@@ -270,7 +317,7 @@ mod xmlenc_ext {
 
         /// Records a valid decrypted assertion candidate and returns `true` when the caller
         /// may stop evaluating remaining candidates.
-        pub(crate) fn record_valid(&mut self, xml: SecretString, is_signed: bool) -> bool {
+        fn record_valid(&mut self, xml: SecretString, is_signed: bool) -> bool {
             self.saw_supported_key = true;
             let should_store = match &self.best_valid {
                 None => true,
@@ -282,18 +329,18 @@ mod xmlenc_ext {
             !self.constant_candidate_count && (!self.prefer_signed || is_signed)
         }
 
-        pub(crate) fn record_unsupported_key_method(&mut self, method: String) {
+        fn record_unsupported_key_method(&mut self, method: String) {
             self.unsupported_key_method.get_or_insert(method);
         }
 
-        pub(crate) fn record_other_error(&mut self, err: CryptoError) {
+        fn record_other_error(&mut self, err: CryptoError) {
             self.saw_supported_key = true;
             if let CryptoError::RandomGenerationFailed(msg) = err {
                 self.last_rng_err = Some(msg);
             }
         }
 
-        pub(crate) fn finish(self) -> Result<(SecretString, bool), CryptoError> {
+        fn finish(self) -> Result<(SecretString, bool), CryptoError> {
             if let Some(valid) = self.best_valid {
                 if self.prefer_signed
                     && !valid.1
@@ -338,8 +385,8 @@ mod xmlenc_ext {
         let nested = ed
             .key_info
             .as_ref()
-            .map_or(&[][..], |ki| ki.encrypted_key.as_slice());
-        let sibling = ea.encrypted_key.as_slice();
+            .map_or(&[][..], |ki| ki.encrypted_keys.as_slice());
+        let sibling = ea.encrypted_keys.as_slice();
         let total = nested.len().saturating_add(sibling.len());
         if total == 0 || total > MAX_ENCRYPTED_KEYS {
             return Err(CryptoError::DecryptionFailed);
@@ -363,9 +410,9 @@ mod xmlenc_ext {
     /// is `true`, the first candidate with `has_direct_signature == true` wins over any earlier
     /// unsigned candidate (falling back to the first unsigned candidate if none is signed).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decrypt_prepared_assertion_xml(
+    pub(crate) fn decrypt_prepared_assertion_xml<'k>(
         prepared: &PreparedEncryptedAssertion<'_>,
-        key: &PrivateKey,
+        keys: impl IntoIterator<Item = &'k PrivateKey>,
         allow_rsa_1_5: bool,
         constant_candidate_count: bool,
         prefer_signed: bool,
@@ -375,74 +422,66 @@ mod xmlenc_ext {
     ) -> Result<(SecretString, bool), CryptoError> {
         let mut tracker = DecryptionCandidateTracker::new(constant_candidate_count, prefer_signed);
 
-        for candidate in prepared.nested.iter().chain(prepared.sibling.iter()) {
-            let Some((cipher_value, em)) = candidate
-                .cipher_data
-                .as_ref()
-                .and_then(|cd| cd.cipher_value.as_ref())
-                .zip(candidate.encryption_method.as_ref())
-            else {
-                continue;
-            };
-            let Some(method_uri) = em.algorithm.as_deref() else {
-                continue;
-            };
+        'keys: for key in keys {
+            for candidate in prepared.nested.iter().chain(prepared.sibling.iter()) {
+                let Some((cipher_value, em)) = candidate
+                    .cipher_data
+                    .as_ref()
+                    .and_then(|cd| cd.cipher_value.as_ref())
+                    .zip(candidate.encryption_method.as_ref())
+                else {
+                    continue;
+                };
 
-            let is_rsa_1_5 = KeyTransportAlgorithm::from_uri(method_uri)
-                == Some(KeyTransportAlgorithm::RsaPkcs1v15);
-            let params = KeyTransportParams::new(method_uri)
-                .with_digest_method(em.digest_method.as_ref().map(|dm| dm.algorithm.uri()))
-                .with_oaep_params(if is_rsa_1_5 {
-                    em.oaep_params.as_deref()
-                } else {
-                    non_empty_trimmed(em.oaep_params.as_deref())
-                })
-                .with_mgf(em.mgf.as_ref().map(|m| m.algorithm.as_str()))
-                .with_allow_rsa_1_5(cfg!(feature = "rsa-1-5") && allow_rsa_1_5);
+                let params = KeyTransportParams::new(&em.algorithm)
+                    .with_digest_method(em.digest_method.as_ref().map(|dm| dm.algorithm.uri()))
+                    .with_oaep_params(em.oaep_params.as_deref())
+                    .with_mgf(em.mgf.as_ref().map(|m| m.algorithm.uri()))
+                    .with_allow_rsa_1_5(cfg!(feature = "rsa-1-5") && allow_rsa_1_5);
 
-            match decrypt_assertion_key_info_with_rng(&cipher_value.value, &params, key, rng) {
-                Ok(cek) => {
-                    let plaintext_res = if is_rsa_1_5 || constant_candidate_count {
-                        decrypt_assertion_value_bytes_ct_with_rng(
+                match decrypt_assertion_key_info_with_rng(&cipher_value.value, &params, key, rng) {
+                    Ok(cek) => {
+                        match decrypt_assertion_value_bytes_with_rng(
                             &prepared.decoded_value,
                             prepared.value_alg,
                             &cek,
                             rng,
-                        )
-                    } else {
-                        decrypt_assertion_value_bytes(
-                            &prepared.decoded_value,
-                            prepared.value_alg,
-                            &cek,
-                        )
-                    };
-                    if let Ok(pt_bytes) = plaintext_res
-                        && let Ok(xml) = SecretString::try_from_bytes(pt_bytes)
-                        && let Ok(has_sig) =
-                            inspect_single_assertion_root_with_limits(&xml, max_depth, max_nodes)
-                    {
-                        if tracker.record_valid(xml, has_sig) {
-                            break;
+                        ) {
+                            Ok(pt_bytes) => {
+                                if let Ok(xml) = SecretString::try_from_bytes(pt_bytes)
+                                    && let Ok(has_sig) = inspect_single_assertion_root_with_limits(
+                                        &xml, max_depth, max_nodes,
+                                    )
+                                {
+                                    if tracker.record_valid(xml, has_sig) {
+                                        break 'keys;
+                                    }
+                                } else {
+                                    tracker.record_other_error(CryptoError::DecryptionFailed);
+                                }
+                            }
+                            Err(err) => tracker.record_other_error(err),
                         }
-                    } else {
-                        tracker.record_other_error(CryptoError::DecryptionFailed);
                     }
-                }
-                Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
-                    tracker.record_unsupported_key_method(method);
-                }
-                Err(err) => {
-                    tracker.record_other_error(err);
-                    // When evaluating all candidates without early exit, run constant-time
-                    // content decryption even on key-unwrap failure so GHASH/AES work does not
-                    // distinguish OAEP failure from a mismatched or malformed CEK.
-                    if constant_candidate_count {
-                        let _ = decrypt_assertion_value_bytes_ct_with_rng(
-                            &prepared.decoded_value,
-                            prepared.value_alg,
-                            &[],
-                            rng,
-                        );
+                    Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { method }) => {
+                        tracker.record_unsupported_key_method(method);
+                    }
+                    Err(err) => {
+                        tracker.record_other_error(err);
+                        // When evaluating all candidates without early exit, run constant-time
+                        // content decryption even on key-unwrap failure so GHASH/AES work does not
+                        // distinguish OAEP failure from a mismatched or malformed CEK.
+                        if constant_candidate_count
+                            && let Err(rng_err @ CryptoError::RandomGenerationFailed(_)) =
+                                decrypt_assertion_value_bytes_with_rng(
+                                    &prepared.decoded_value,
+                                    prepared.value_alg,
+                                    &[],
+                                    rng,
+                                )
+                        {
+                            tracker.record_other_error(rng_err);
+                        }
                     }
                 }
             }
@@ -661,6 +700,23 @@ mod xmlenc_ext {
             }
         }
 
+        #[test]
+        fn decryption_candidate_tracker_prefers_first_signed_when_configured() {
+            let mut tracker = DecryptionCandidateTracker::new(true, true);
+            assert!(!tracker.record_valid(SecretString::from("unsigned"), false));
+            assert!(!tracker.record_valid(SecretString::from("signed-1"), true));
+            assert!(!tracker.record_valid(SecretString::from("signed-2"), true));
+            assert!(!tracker.record_valid(SecretString::from("unsigned-2"), false));
+            let (best_xml, best_sig) = tracker.finish().unwrap();
+            assert_eq!((best_xml.as_str(), best_sig), ("signed-1", true));
+
+            let mut tracker_no_pref = DecryptionCandidateTracker::new(false, false);
+            assert!(tracker_no_pref.record_valid(SecretString::from("unsigned"), false));
+            assert!(tracker_no_pref.record_valid(SecretString::from("signed"), true));
+            let (best_xml, best_sig) = tracker_no_pref.finish().unwrap();
+            assert_eq!((best_xml.as_str(), best_sig), ("unsigned", false));
+        }
+
         #[hegel::test]
         fn decryption_candidate_tracker_matches_oracle(tc: TestCase) {
             let constant_candidate_count = tc.draw(gs::booleans());
@@ -680,6 +736,4 @@ mod xmlenc_ext {
 #[cfg(feature = "xmlenc")]
 pub use xmlenc_ext::EncryptedAssertionExt;
 #[cfg(feature = "sp")]
-pub(crate) use xmlenc_ext::{
-    DecryptionCandidateTracker, decrypt_prepared_assertion_xml, prepare_encrypted_assertion,
-};
+pub(crate) use xmlenc_ext::{decrypt_prepared_assertion_xml, prepare_encrypted_assertion};

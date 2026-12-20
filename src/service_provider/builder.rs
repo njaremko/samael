@@ -1,6 +1,7 @@
 //! Validated builders for [`DecryptionConfig`], [`SpConfig`], and [`ServiceProvider`].
 
 use jiff::SignedDuration;
+use samael_core::ns::{MAX_ENTITY_ID_CHARS, NAMEID_FORMAT_ENCRYPTED};
 use samael_core::timing::{DEFAULT_MAX_CLOCK_SKEW, DEFAULT_MAX_ISSUE_DELAY, TimingPolicy};
 use samael_core::traits::non_empty_trimmed;
 use samael_core::url::validate_http_endpoint_url;
@@ -150,11 +151,31 @@ impl DecryptionConfig {
     /// already configured, or [`ConfigError::DecryptionCertificateMismatch`] if `certificate`'s
     /// public key does not match `private_key`.
     pub fn with_fallback_key_and_certificate(
-        mut self,
+        self,
         private_key: PrivateKey,
         certificate: Certificate,
     ) -> Result<Self, ConfigError> {
-        self.push_key(private_key, Some(certificate), Vec::new(), true)?;
+        self.with_fallback_key_and_certificate_chain(private_key, certificate, Vec::new())
+    }
+
+    /// Appends a fallback RSA decryption private key, matching X.509 encryption certificate, and
+    /// intermediate certificates for key rotation, up to [`MAX_DECRYPTION_KEYS`] total keys
+    /// including the primary key.
+    ///
+    /// Generated SP metadata emits an additional `<md:KeyDescriptor use="encryption">` carrying
+    /// `certificate` followed by `intermediates`, allowing SPs with dedicated encryption keys
+    /// (and no [`SigningCredentials`]) to publish complete encryption certificate chains.
+    /// Returns [`ConfigError::UnsupportedDecryptionKeyAlgorithm`] for non-RSA keys,
+    /// [`ConfigError::TooManyDecryptionKeys`] once [`MAX_DECRYPTION_KEYS`] keys are already
+    /// configured, or [`ConfigError::DecryptionCertificateMismatch`] if `certificate`'s public
+    /// key does not match `private_key`.
+    pub fn with_fallback_key_and_certificate_chain(
+        mut self,
+        private_key: PrivateKey,
+        certificate: Certificate,
+        intermediates: impl Into<Vec<Certificate>>,
+    ) -> Result<Self, ConfigError> {
+        self.push_key(private_key, Some(certificate), intermediates.into(), true)?;
         Ok(self)
     }
 
@@ -324,7 +345,14 @@ impl ServiceProviderBuilder {
         self
     }
 
-    /// Sets the requested `<saml2p:NameIDPolicy Format="..."/>` URI for outgoing `AuthnRequest`s.
+    /// Sets the requested `<saml2p:NameIDPolicy Format="..."/>` URI for outgoing `AuthnRequest`s
+    /// and `<md:NameIDFormat>` advertised in generated SP metadata.
+    ///
+    /// Accepts either a raw URI string or a [`samael_metadata::NameIdFormat`]. Empty or
+    /// whitespace-only values are rejected with [`ConfigError::EmptyNameIdFormat`], and
+    /// `urn:oasis:names:tc:SAML:2.0:nameid-format:encrypted` is rejected with
+    /// [`ConfigError::UnsupportedNameIdFormat`] because `<saml2:EncryptedID>` decryption is
+    /// unsupported.
     #[must_use]
     pub fn authn_name_id_format(mut self, value: impl Into<String>) -> Self {
         self.authn_name_id_format = Some(value.into());
@@ -342,7 +370,8 @@ impl ServiceProviderBuilder {
         self
     }
 
-    /// Sets the `ForceAuthn` attribute on outgoing `AuthnRequest`s (default: `false`).
+    /// Sets whether outgoing `AuthnRequest`s emit `ForceAuthn="true"` (default: `false`,
+    /// which omits the `ForceAuthn` attribute).
     ///
     /// Callers requiring fresh authentication should also compare
     /// [`super::VerifiedAssertion::authn_instant`] against the outgoing request's issuance time,
@@ -353,8 +382,13 @@ impl ServiceProviderBuilder {
         self
     }
 
-    /// Sets the `AuthnRequestsSigned` attribute advertised in generated SP metadata
-    /// (default: `false`).
+    /// Sets the `AuthnRequestsSigned` attribute advertised in generated SP metadata and
+    /// controls whether [`SpConfig::post_authn_request`], [`SpConfig::redirect_authn_request`],
+    /// [`ServiceProvider::post_authn_request`], and [`ServiceProvider::redirect_authn_request`]
+    /// sign outgoing requests (default: `false`).
+    ///
+    /// Setting this to `true` requires [`Self::signing_credentials`]; otherwise
+    /// [`Self::build_config`] returns [`ConfigError::MissingSigningCredentials`].
     #[must_use]
     pub fn authn_requests_signed(mut self, value: bool) -> Self {
         self.authn_requests_signed = value;
@@ -367,7 +401,9 @@ impl ServiceProviderBuilder {
     /// This flag is advertised in metadata only and is not enforced on incoming signed
     /// `Response`s, which accept unsigned inner `Assertion`s per SAML 2.0 Profiles §4.1.4.2.
     /// To require every accepted `Assertion` to carry its own verified signature, also call
-    /// [`Self::require_assertions_signed`].
+    /// [`Self::require_assertions_signed`]. Setting `want_assertions_signed(false)` together
+    /// with `require_assertions_signed(true)` is rejected with
+    /// [`ConfigError::ConflictingAssertionSigningPolicy`].
     #[must_use]
     pub fn want_assertions_signed(mut self, value: bool) -> Self {
         self.want_assertions_signed = value;
@@ -391,8 +427,10 @@ impl ServiceProviderBuilder {
     /// delivered inside a signed outer `Response` (default: `false`).
     ///
     /// When `true`, a signed outer `Response` wrapping an unsigned plain or encrypted `Assertion`
-    /// fails with [`super::Error::AssertionNotSigned`]. See [`Self::want_assertions_signed`] for
-    /// the separate metadata flag.
+    /// fails with [`super::Error::AssertionNotSigned`]. Requires `want_assertions_signed(true)`
+    /// (the default); combining `require_assertions_signed(true)` with
+    /// `want_assertions_signed(false)` fails [`Self::build_config`] with
+    /// [`ConfigError::ConflictingAssertionSigningPolicy`].
     #[must_use]
     pub fn require_assertions_signed(mut self, require: bool) -> Self {
         self.require_assertions_signed = require;
@@ -432,10 +470,12 @@ impl ServiceProviderBuilder {
     /// Sets the XML digital signature verification policy (default: [`SignaturePolicy::default`]).
     ///
     /// This policy also bounds `max_xml_bytes` and `max_canonical_bytes` during incoming response
-    /// decoding and parsing. It is **not** automatically applied to outgoing
+    /// decoding and parsing, and is applied automatically by [`SpConfig::post_authn_request`],
+    /// [`SpConfig::redirect_authn_request`], [`ServiceProvider::post_authn_request`], and
+    /// [`ServiceProvider::redirect_authn_request`]. Direct calls to
     /// [`super::AuthnRequestBindingExt::signed_post`] or
-    /// [`super::AuthnRequestBindingExt::signed_redirect`] calls (use the `_with_policy` / `_with`
-    /// variants when a custom signing policy is needed).
+    /// [`super::AuthnRequestBindingExt::signed_redirect`] use [`SignaturePolicy::default`]
+    /// unless the `_with_policy` variants are used.
     #[must_use]
     pub fn signature_policy(mut self, value: SignaturePolicy) -> Self {
         self.signature_policy = value;
@@ -447,6 +487,13 @@ impl ServiceProviderBuilder {
         let entity_id = non_empty_trimmed(Some(&self.entity_id))
             .ok_or(ConfigError::EmptyEntityId)?
             .to_owned();
+        let entity_id_chars = entity_id.chars().count();
+        if entity_id_chars > MAX_ENTITY_ID_CHARS {
+            return Err(ConfigError::EntityIdTooLong {
+                actual: entity_id_chars,
+                max: MAX_ENTITY_ID_CHARS,
+            });
+        }
 
         validate_http_endpoint_url(&self.acs_url).map_err(ConfigError::InvalidAcsUrl)?;
 
@@ -454,13 +501,25 @@ impl ServiceProviderBuilder {
             validate_http_endpoint_url(slo_url).map_err(ConfigError::InvalidSloUrl)?;
         }
 
+        if self.authn_requests_signed && self.signing_credentials.is_none() {
+            return Err(ConfigError::MissingSigningCredentials);
+        }
+
+        if self.require_assertions_signed && !self.want_assertions_signed {
+            return Err(ConfigError::ConflictingAssertionSigningPolicy);
+        }
+
         let authn_name_id_format = self
             .authn_name_id_format
             .as_deref()
             .map(|raw| {
-                non_empty_trimmed(Some(raw))
-                    .ok_or(ConfigError::EmptyNameIdFormat)
-                    .map(str::to_owned)
+                let trimmed = non_empty_trimmed(Some(raw)).ok_or(ConfigError::EmptyNameIdFormat)?;
+                if trimmed == NAMEID_FORMAT_ENCRYPTED {
+                    return Err(ConfigError::UnsupportedNameIdFormat {
+                        format: trimmed.to_owned(),
+                    });
+                }
+                Ok(trimmed.to_owned())
             })
             .transpose()?;
 

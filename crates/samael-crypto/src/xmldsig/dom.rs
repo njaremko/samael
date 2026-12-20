@@ -374,7 +374,7 @@ impl<'d> Node<'d> {
     }
 
     #[inline]
-    pub(crate) fn children(self) -> impl Iterator<Item = Node<'d>> {
+    pub(crate) fn children(self) -> Children<'d> {
         let next = match self.data().kind {
             NodeKind::Root { first_child } | NodeKind::Element { first_child, .. } => first_child,
             NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Pi(_) => NodeId::NONE,
@@ -425,7 +425,7 @@ impl<'d> Node<'d> {
 }
 
 #[derive(Clone, Debug)]
-struct Children<'d> {
+pub(super) struct Children<'d> {
     doc: &'d XmlDoc<'d>,
     next: NodeId,
 }
@@ -704,16 +704,27 @@ fn resolve_xml_str<'a>(input: &'a str, arena: &'a str, s: XmlStr) -> &'a str {
     }
 }
 
+// Canonical XML 1.0 §2.1 forbids relative namespaces. Test the RFC 3986 scheme
+// on the normalized value, not on the source spelling of character references.
+fn has_uri_scheme(uri: &str) -> bool {
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 #[inline]
 fn push_arena_str(arena: &mut String, s: &str, max_arena: usize) -> XmlStr {
     if s.is_empty() {
         return XmlStr::EMPTY;
     }
-    debug_assert!(arena.len() <= i32::MAX as usize);
+    assert!(arena.len() <= i32::MAX as usize);
     let start = arena.len() as u32;
     reserve_str_capped(arena, s.len(), 64, max_arena);
     arena.push_str(s);
-    debug_assert!(arena.len() <= max_arena);
+    assert!(arena.len() <= max_arena);
     XmlStr {
         start_and_tag: start | ARENA_BIT,
         len: s.len() as u32,
@@ -775,6 +786,9 @@ struct DomBuilder<'a> {
     open_stack: Vec<OpenFrame>,
     ns_scope: ScopedNsMap<'a, u32>,
     uri_intern: UriInterner,
+    // `AttrScratch` drops byte storage above 64 KiB. An `=`-dense 4 MiB input retains
+    // only the initial four nodes (4 × 44 B on 64-bit); unsigned probes omit nodes
+    // and namespace declarations entirely, scoping up to 1,024 live namespace URIs.
     attr_scratch: AttrScratch,
     tag_xmlns: Vec<PendingXmlns<'a>>,
     root_last_child: NodeId,
@@ -926,6 +940,7 @@ impl<'a> DomBuilder<'a> {
             return Ok(false);
         }
         let max_arena = self.input.len();
+        assert!(self.arena.len() <= i32::MAX as usize);
         match self.pending_text {
             PendingText::None => {
                 let start = self.arena.len() as u32;
@@ -970,7 +985,7 @@ impl<'a> DomBuilder<'a> {
         }
         if self.begin_arena_text::<BUILD_DOM>(raw.len())? {
             push_text_with_cr(&mut self.arena, raw, first_cr);
-            debug_assert!(self.arena.len() <= self.input.len());
+            assert!(self.arena.len() <= self.input.len());
         }
         Ok(())
     }
@@ -978,7 +993,7 @@ impl<'a> DomBuilder<'a> {
     fn append_text_char<const BUILD_DOM: bool>(&mut self, ch: char) -> Result<(), CryptoError> {
         if self.begin_arena_text::<BUILD_DOM>(ch.len_utf8())? {
             self.arena.push(ch);
-            debug_assert!(self.arena.len() <= self.input.len());
+            assert!(self.arena.len() <= self.input.len());
         }
         Ok(())
     }
@@ -1067,6 +1082,11 @@ impl<'a> DomBuilder<'a> {
             attr_scratch,
             |xmlns_prefix, uri| {
                 bump_total_attrs(&total_attrs_cell, max_total_attrs)?;
+                if !uri.is_empty() && !has_uri_scheme(&uri) {
+                    return Err(ParseError::InvalidValue(
+                        "relative namespace URI".to_owned(),
+                    ));
+                }
                 let (prefix_start, prefix_len) = match xmlns_prefix {
                     Some("xml") => return Ok(()),
                     None => (0, 0),
@@ -1258,7 +1278,7 @@ impl<'a> DomBuilder<'a> {
     }
 
     fn into_doc(self) -> XmlDoc<'a> {
-        debug_assert!(self.arena.len() <= self.input.len());
+        assert!(self.arena.len() <= self.input.len());
         XmlDoc {
             input: self.input,
             arena: self.arena,
@@ -1509,7 +1529,7 @@ mod tests {
         let mut xml = String::with_capacity(10_000 * 24 + 8);
         xml.push_str("<r>");
         for i in 0..10_000 {
-            let _ = write!(xml, "<e xmlns=\"\r{i}\"/>");
+            let _ = write!(xml, "<e xmlns=\"urn:\r{i}\"/>");
         }
         xml.push_str("</r>");
 

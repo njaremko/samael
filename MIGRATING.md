@@ -56,7 +56,7 @@ let secret = SecretBytes::from(raw_bytes);           // redacted Debug, ZeroizeO
 ```
 
 - `Certificate::from_pem` strictly rejects non-`CERTIFICATE` PEM block labels (such as `TRUSTED CERTIFICATE`), leading text, trailing data, and OpenSSL bag attributes outside PEM markers with `CryptoError::InvalidPem`. Use `from_der` or `from_base64` for raw DER or `<ds:X509Certificate>` text.
-- `PrivateKey` also exposes `from_pkcs8_der`, `from_rsa_pkcs1_der`, `from_ec_sec1_der`, `generate(KeySpec)`, `to_pkcs8_der`, `to_pkcs8_pem`, and `public_key()`. `PublicKey` exposes `from_pem`, `from_spki_der`, `from_rsa_pem`/`from_rsa_der`, `from_ec_pem`/`from_ec_der`, and `to_spki_pem`.
+- `PrivateKey` also exposes `from_pkcs8_der`, `from_rsa_pkcs1_der`, `from_ec_sec1_der`, `generate(KeySpec)`, `to_pkcs8_der`, `to_pkcs8_pem`, and `public_key()`. `PublicKey` exposes `from_pem`, `from_spki_der`, and `to_spki_pem`.
 - `SecretBytes` and `SecretString` hide their inner buffer, redact `Debug`, compare in constant time, and implement `ZeroizeOnDrop` (`SecretString` implements `TryFrom<SecretBytes>`).
 - `CertificateParams` moved to `samael-crypto` (re-exported at root, `prelude`, and `samael::idp`), is `#[non_exhaustive]` (construct via `CertificateParams::new`), and sits behind `cert-builder`.
 - Replace `chrono::DateTime<Utc>` and `chrono::Duration` with `samael::Timestamp` and `samael::SignedDuration` (`jiff`).
@@ -106,7 +106,7 @@ let sp_b = config.with_idp(idp_metadata_b)?;
 
 ## 4. Creating and sending `AuthnRequest`s
 
-`make_authentication_request` is now `make_authn_request`, and `ServiceProvider::{sso,slo}_binding_location(&str)` are now `idp_{sso,slo}_url(Binding)` (plus `*_at` variants; `EntityDescriptor` and `IdpSsoDescriptor` also provide `{sso,slo}_binding_location_at` and `{sso,slo}_binding_location_ignoring_expiry`). Signing and binding methods moved onto the sealed extension traits `AuthnRequestSignExt` (`schema` + `crypto`) and `AuthnRequestBindingExt` (`sp`), both included in `samael::prelude::*`.
+`make_authentication_request` is now `make_authn_request` (on both `SpConfig` and `ServiceProvider`), and `ServiceProvider::{sso,slo}_binding_location(&str)` are now `idp_{sso,slo}_url(impl AsRef<str>)` (plus `idp_slo_endpoint{,_at}` returning `Option<&Endpoint>` to preserve `ResponseLocation`; `EntityDescriptor` and `IdpSsoDescriptor` also provide `{sso,slo}_binding_location_at` and `{sso,slo}_binding_location_ignoring_expiry`). Signing and binding methods moved onto the sealed extension traits `AuthnRequestSignExt` (`schema` + `crypto`) and `AuthnRequestBindingExt` (`sp`), both included in `samael::prelude::*`.
 
 ```rust
 // Before (0.0.x)
@@ -123,14 +123,18 @@ use samael::prelude::*;
 
 let sso = sp.idp_sso_url(Binding::HttpRedirect).ok_or("missing SSO URL")?;
 let req = sp.make_authn_request(sso)?;
-let html: String = req.post("relay")?;
-let signed_html: String = req.signed_post("relay", &creds)?;
+let post: PostBinding = req.post("relay")?;
+let html: String = post.to_html_form();
+let signed_post: PostBinding = req.signed_post("relay", &creds)?;
 let url: String = req.redirect("relay")?;
 let signed_url: String = req.signed_redirect("relay", &key)?;
+// Or use `ServiceProvider` helpers directly to reuse `signing_credentials`, `signature_policy`, and `authn_requests_signed`:
+let _sp_url: String = sp.redirect_authn_request(&req, "relay")?;
+let _sp_post: PostBinding = sp.post_authn_request(&req, "relay")?;
 let signed_xml: String = req.to_signed_xml(&creds)?;
 ```
 
-Missing `destination` now returns `Err(SpError::MissingDestination)` instead of `Ok(None)`, and redirect helpers return `String` rather than `url::Url`. Use `post_payload` / `signed_post_payload` (returning `Result<PostBinding, SpError>`) to render your own form without inline script. Outgoing `signed_post` and `signed_redirect` use `SignaturePolicy::default()`, not `sp.signature_policy()`; pass a custom policy via `signed_post_with_policy`, `signed_redirect_with` (or `signed_redirect_with_alg_policy_and_rng`), or `to_signed_xml_with_policy`.
+Missing `destination` now returns `Err(SpError::MissingDestination)` instead of `Ok(None)`, outbound `RelayState` enforces the SAML 2.0 80-byte limit (`SpError::RelayStateTooLong`), and redirect helpers return `String` rather than `url::Url`. `post` / `signed_post` return `Result<PostBinding, SpError>` (call `.to_html_form()` to render an auto-submitting HTML form, or access `.action`, `.saml_request`, and `.relay_state` directly). Outgoing `AuthnRequestBindingExt` helpers use `SignaturePolicy::default()`, not `sp.signature_policy()`; prefer `sp.post_authn_request` / `sp.redirect_authn_request`, or pass a custom policy via `signed_post_with_policy`, `signed_redirect_with_policy` (or `signed_redirect_with_alg_policy_and_rng`), or `to_signed_xml_with_policy`.
 
 ## 5. Verifying SAML responses
 
@@ -154,13 +158,13 @@ let subject = verified.subject_name_id();
 let email = verified.attribute("email");
 let raw: &Assertion = &verified; // Deref<Target = Assertion>
 
-// Low-level decryption (no signature verification; allows AES-CBC without outer signature):
-let plaintext: SecretString = encrypted.decrypt_to_xml(&key, false)?;
+// Low-level decryption (no signature verification; rejects `rsa-1_5`; allows AES-CBC without outer signature):
+let plaintext: SecretString = encrypted.decrypt_to_xml(&key)?;
 ```
 
 - `ExpectedRequest` variants: `One(&str)`, `AnyOf(&[&str])` (`&[]` fails closed), `IdpInitiated`, and `SpOrIdpInitiated { allowed_ids: &[&str] }`.
-- `VerifiedAssertion` implements `Deref<Target = Assertion>` and provides `assertion`, `into_assertion`, `assertion_id`, `replay_until`, `not_on_or_after`, `in_response_to`, `subject_name_id`, `subject_name_id_format`, `attributes`, `attribute`, `attribute_values`, `session_index`, `authn_instant` (returning `Timestamp` directly rather than `Option<Timestamp>`), `authn_context_class_ref`, `session_not_on_or_after`, `response_id` (`None` when the outer `Response` was unsigned), `response_was_signed`, `assertion_was_signed`, `was_encrypted`, `signing_cert`, and `signing_cert_index`.
-- `EncryptedAssertion::decrypt` is removed. Use `EncryptedAssertionExt::decrypt_to_xml(&key, allow_rsa_1_5)` (`schema` + `xmlenc`), which returns `Result<SecretString, CryptoError>`, evaluates all `<EncryptedKey>` candidates without early exit, and does not verify signatures.
+- `VerifiedAssertion` implements `Deref<Target = Assertion>` and provides `assertion`, `into_assertion`, `assertion_id`, `replay_until`, `not_on_or_after`, `in_response_to`, `subject_confirmation_data`, `subject_name_id`, `subject_name_id_format`, `attributes`, `attribute`, `attribute_values`, `session_index`, `authn_instant` (returning `Timestamp` directly rather than `Option<Timestamp>`), `authn_context_class_ref`, `session_not_on_or_after`, `response_id` (`None` when the outer `Response` was unsigned), `response_was_signed`, `assertion_was_signed`, `was_encrypted`, `signing_cert`, and `signing_cert_index`.
+- `EncryptedAssertion::decrypt` is removed. Use `EncryptedAssertionExt::decrypt_to_xml(&key)` (`schema` + `xmlenc`; or `decrypt_to_xml_allowing_rsa_1_5(&key)` with the `rsa-1-5` feature), which returns `Result<SecretString, CryptoError>`, evaluates all `<EncryptedKey>` candidates without early exit, and does not verify signatures.
 
 ## 6. Identity Provider and `SpMetadata`
 
@@ -194,12 +198,11 @@ let signed_xml = signed_response.to_string()?;
 use samael::prelude::*;
 
 let idp = IdentityProvider::new(SigningCredentials::new(idp_key, idp_cert)?);
-// Or: IdentityProvider::with_self_signed(idp_key, &CertificateParams::new("idp", "idp", 365))?
+// Or: IdentityProvider::with_self_signed(idp_key, &CertificateParams::new("idp", 365))?
 
 let sp = SpMetadata::from_xml(&sp_xml)?;
 let validated = UnverifiedAuthnRequest::from_post(&req_b64)? // or `from_redirect_url(&url)?` / `from_redirect_query(&query)?` / `from_xml(&req_xml)?`
-    .verify_with_sp(&sp, &SignaturePolicy::default())?       // or `verify_with_cert` / `verify_with_certs`
-    .validate(&sp, sso_url, TimingPolicy::default())?;
+    .verify_and_validate(&sp, sso_url)?;                     // or `verify_with_sp` + `validate`, or `validate_unsigned`
 
 let attrs = [ResponseAttribute::new("email", "alice@example.com")];
 let params = AuthnResponseParams::for_request("https://idp.example.com", &validated, "alice@example.com")
@@ -208,11 +211,11 @@ let _template = idp.build_response_template(&params)?; // or `build_response_tem
 let signed_xml = idp.sign_authn_response(&params)?;
 ```
 
-- `IdentityProvider::new` is infallible and accepts `SigningCredentials` (so signing certificates are no longer passed per call). `PrivateKey::generate` + `IdentityProvider::with_self_signed{,_at}` (or `SigningCredentials::generate_self_signed{,_at}`) replace `generate_new` + `create_certificate`.
-- `IdentityProvider::sign_authn_response` now accepts `&AuthnResponseParams` (`#[non_exhaustive]`, `Copy`, built via `new` or `for_request` and builder setters) and returns the signed XML `String` directly instead of re-parsing into `Response`. `ResponseAttribute` is `Copy` with `new`, `many`, and `from_required`.
-- `UnverifiedAuthnRequest.request` is now private; use `unverified_issuer()` or `into_unverified_request()`. `UnverifiedAuthnRequest` adds `from_post{,_with_max_bytes}`, `from_redirect_{url,query}{,_with_max_bytes}` (with `IdpError::RedirectVerification`, `unverified_raw_relay_state()`, and `raw_relay_state()` on `VerifiedAuthnRequest` / `ValidatedAuthnRequest`; `idp` includes pure-Rust `flate2`/`miniz_oxide`), `has_signature()`, and `into_owned()`. `try_verify_*` is renamed to `verify_*` and takes `&SignaturePolicy`; `verify_self_signed` returns `SelfSignedAuthnRequest`, promoted via `trust_with(|cert| ...)`. `IdpError::InvalidCertificateEncoding(CryptoError)` wraps its underlying `CryptoError` (match `InvalidCertificateEncoding(_)`).
-- `VerifiedAuthnRequest::validate` (and `validate_at`) consumes `self`, takes `&SpMetadata` and a validated `TimingPolicy` (default `90s` issue delay, `180s` clock skew; accepts `[now - delay - skew, now + skew]`), and returns `ValidatedAuthnRequest` with getters (`request()`, `into_request()`, `sp_entity_id()`, `acs_url()`, `acs_binding()`, `signing_cert()`, `signing_cert_index()`, `raw_relay_state()`, `is_redirect()`) plus `Deref<Target = AuthnRequest>` and `ToXml`.
-- `SpMetadata` (`from_xml` bounded to `DEFAULT_MAX_XML_BYTES`, `from_descriptor`, `TryFrom<EntityDescriptor>`, `with_enforce_certificate_validity`) replaces `SPMetadataExtractor` and returns concrete `IdpError`: `entity_id()` is infallible, `acs()` returns `Result<&IndexedEndpoint, IdpError>`, `acs_for_request` takes `&AuthnRequest` (the 3-argument form is `acs_for_request_params`), `signing_certs{,_at}` / `signing_cert` replace `verification_cert`, and `required_attributes{,_at}` returns `Result<Vec<RequiredAttribute>, IdpError>` (propagating `MetadataExpired`).
+- `IdentityProvider::new` is infallible and accepts `SigningCredentials` (so signing certificates are no longer passed per call), with optional `.with_signature_policy(...)`. `PrivateKey::generate` + `IdentityProvider::with_self_signed{,_at}` (or `SigningCredentials::generate_self_signed{,_at}`) replace `generate_new` + `create_certificate`.
+- `IdentityProvider::sign_authn_response` (and `sign_authn_response_with_rng`) accepts `&AuthnResponseParams` (`#[non_exhaustive]`, `Copy`, built via `new`, `for_request(issuer, validated, subject_name_id)`, or `for_sp{,_at}(issuer, sp, subject_name_id[, now])` with `.signing(ResponseSigning)` and `.authn_instant(Timestamp)`) and returns the signed XML `String` directly instead of re-parsing into `Response`. `for_request` and `for_sp{,_at}` default to `ResponseSigning::ResponseAndAssertion` when SP metadata sets `WantAssertionsSigned="true"`; `for_request` enforces `NameIDPolicy` (`Format` and `SPNameQualifier`, rejecting `nameid-format:encrypted`) and exact `RequestedAuthnContext` fulfillment (rejecting exact `AuthnContextDeclRef` requests since the builder emits `AuthnContextClassRef`). `ResponseAttribute` is `Copy` with `new`, `many`, and `from_required`.
+- `UnverifiedAuthnRequest.request` is private; use `unverified_request()`, `unverified_issuer()`, or `into_unverified_request()`. `UnverifiedAuthnRequest` adds `from_post{,_with_max_bytes}`, `from_redirect_{url,query}{,_with_max_bytes}` (with `SAMLEncoding` validation, `IdpError::RedirectVerification`, `unverified_raw_relay_state()`, and `raw_relay_state()` on `VerifiedAuthnRequest` / `ValidatedAuthnRequest`), `has_signature()`, `into_owned()`, and consuming `verify_and_validate{,_at,_with_policy_at}` and `validate_unsigned{,_at,_with_timing_at}` (when SP metadata does not require signed requests). `try_verify_*` is renamed to `verify_*` and takes `&SignaturePolicy`; `verify_self_signed` returns `SelfSignedAuthnRequest`, promoted via `trust_with(|req, cert| ...)`. `IdpError::InvalidCertificateEncoding(CryptoError)` wraps its underlying `CryptoError`.
+- `VerifiedAuthnRequest::validate` (and `validate_at`) consumes `self`, enforces that `verify_with_sp` requests are validated against the same SP entity ID, takes `&SpMetadata` and a validated `TimingPolicy` (default `90s` issue delay, `180s` clock skew; accepts `[now - delay - skew, now + skew]`), and returns `ValidatedAuthnRequest` with getters (`request()`, `into_request()`, `is_signed()`, `request_id()`, `force_authn()`, `is_passive()`, `name_id_policy()`, `requested_authn_context()`, `sp_entity_id()`, `acs_url()`, `acs_binding()`, `signing_cert()`, `signing_cert_index()`, `raw_relay_state()`, `is_redirect()`) plus `Deref<Target = AuthnRequest>` and `ToXml`.
+- `SpMetadata` (`from_xml` bounded to `DEFAULT_MAX_XML_BYTES`, `from_descriptor`, `TryFrom<EntityDescriptor>`, cheap `with_certificate_validity_enforced`) replaces `SPMetadataExtractor` and returns concrete `IdpError`: `entity_id()` is infallible, `acs()` returns `Result<&IndexedEndpoint, IdpError>`, `acs_for_request` takes `&AuthnRequest` (the 3-argument form is `acs_for_request_params`), `wants_assertions_signed{,_at}` and `authn_requests_signed{,_at}` expose SP signing preferences, `signing_certs{,_at}` / `signing_cert` replace `verification_cert`, and `required_attributes{,_at}` / `required_attributes_for_request{,_at}` return `Result<Vec<RequiredAttribute>, IdpError>` (with `friendly_name` and `MetadataExpired` propagation).
 
 ## 7. HTTP-Redirect URL signing and verification
 
@@ -227,7 +230,7 @@ let verifier = UrlVerifier::from_x509(&cert_der)?;
 let ok: bool = verifier.verify_signed_request_url(&signed)?;
 
 // After (0.1.0)
-use samael::prelude::*;
+use samael::{prelude::*, sign_url};
 
 let signed: String = sign_url(&unsigned_url, &key)?;
 let verifier = UrlVerifier::from_certificate(&cert)?; // or `new` (infallible, no `?`), `from_certificates`, `from_public_keys`
@@ -240,14 +243,14 @@ let key_idx = verified.matched_key_index();
 
 ## 8. XML serialization, bounded parsing, and errors
 
-- **Streaming `ToXml` and `XmlWriter`:** Legacy `ToXml<'a>` (`TryFrom<Event>` / `to_string()`) is replaced by the streaming `ToXml` trait (`write_xml`, `write_xml_document`, `to_vec`, `to_xml`, `to_xml_document`, `to_writer`, `to_writer_document`, returning `Result<_, XmlWriteError>` and never emitting duplicate `<?xml ...?>` declarations). `write_xml` and `write_xml_document` take `&mut XmlWriter<W>` instead of `quick_xml::Writer<W>`, leaving zero `0.x` third-party types in the public API.
-- **Bounded parsing and `metadata::de` removal:** `samael::metadata::de` is removed. `FromStr` (`.parse()`) is unbounded and unified on `ParseError`. For untrusted XML, call `from_xml_with_max_bytes` (for example `EntityDescriptor::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES)?`, where `DEFAULT_MAX_XML_BYTES` is `4 MiB` and exported from `samael::ns`, `metadata`, `schema`, and `crypto`) on `EntityDescriptor`, `EntitiesDescriptor`, `EntityDescriptorType`, `Response`, `Assertion`, `AuthnRequest`, `LogoutRequest`, or `LogoutResponse` — or use `SpMetadata::from_xml`, `UnverifiedAuthnRequest::from_xml`, or `ServiceProvider`.
-- **Node, fragment, namespace, and signature-policy limits:** XML deserialization caps element count at `DEFAULT_MAX_XML_NODES` (`131_072`, returning `ParseError::MaxNodesExceeded { max }`), role descriptors at `MAX_ROLE_DESCRIPTORS_PER_ENTITY` (`64` per role kind), contact people at `MAX_CONTACT_PEOPLE_PER_ENTITY` (`64`), `SubjectConfirmation` elements at `MAX_SUBJECT_CONFIRMATIONS` (`32`), `AuthnStatement` elements at `MAX_AUTHN_STATEMENTS` (`64`), and `EncryptedKey` lists at `MAX_ENCRYPTED_KEYS` (`8`) per list during deserialization (`8` combined during decryption). Unprefixed child elements under bound-namespace parents, `remd`-namespaced elements, and cross-namespace known elements are treated as foreign during deserialization. ACS/SLO endpoints reject `#fragment` with `UrlError::FragmentNotAllowed` (redirect destinations still allow fragments). `SignaturePolicy::default()` enforces SHA-256+, `min_rsa_bits = 2048`, and Exclusive C14N 1.0 by default; `EcdsaSha224`, `DsaSha256`, and `Sha256RsaMGF1` are dropped, and `SignatureAlgorithm` adds `ALL` and `encoded_uri()`.
-- **Boxed metadata fields, iterative `Drop`, and schema/metadata updates:** `EntityDescriptorType::EntitiesDescriptor(Box<EntitiesDescriptor>)`, `EntityDescriptorType::EntityDescriptor(Box<EntityDescriptor>)`, `EntitiesDescriptor.signature`, `EntityDescriptor.{signature, organization, affiliation_descriptor}`, and all six role descriptors' `signature`, `extensions`, and `organization` fields are now boxed (`Option<Box<...>>`). `EntitiesDescriptor` and `StatusCode` implement iterative `Drop` (use `let mut d = EntitiesDescriptor::default();` with field assignment instead of `..Default::default()`). `EntityDescriptorIterator` traverses depth-first (DFS); `IdpSsoDescriptor.signature` changed from `Option<String>` to `Option<Box<Signature>>`; role descriptor `cache_duration` changed from `Option<usize>` to `Option<String>`; `Option<Vec<T>>` fields across metadata/schema are normalized to `Vec<T>`; `EncryptedAssertion.encrypted_key` and `EncryptedKeyInfo.encrypted_key` are `Vec<EncryptedKey>`; `EncryptedKeyInfo.ds` is removed; and `RetrievalMethod` implements `Default`.
+- **Streaming `ToXml`, `ToXmlDocument`, and `XmlWriter`:** Legacy `ToXml<'a>` (`TryFrom<Event>` / `to_string()`) is replaced by streaming `ToXml` (`write_xml`, `to_vec`, `to_xml`, `to_writer`) and `ToXmlDocument` (`write_xml_document`, `to_xml_document`, `to_writer_document`), returning `Result<_, XmlWriteError>`, validating XML 1.0 characters, and never emitting duplicate `<?xml ...?>` declarations. Writers take `&mut XmlWriter<W>` instead of `quick_xml::Writer<W>`, leaving zero `0.x` third-party types in the public API.
+- **Bounded parsing and `metadata::de` removal:** `samael::metadata::de` is removed. `FromStr` (`.parse()`) is unbounded and unified on `ParseError`. For untrusted XML, call `from_xml` (bounded at `DEFAULT_MAX_XML_BYTES`, 4 MiB) or `from_xml_with_max_bytes` on `EntityDescriptor`, `EntitiesDescriptor`, `EntityDescriptorType`, `Response`, `Assertion`, `AuthnRequest`, `LogoutRequest`, or `LogoutResponse` — or use `SpMetadata::from_xml`, `UnverifiedAuthnRequest::from_xml`, or `ServiceProvider`.
+- **Node, fragment, namespace, and signature-policy limits:** XML deserialization caps element count at `DEFAULT_MAX_XML_NODES` (`131_072`, returning `ParseError::MaxNodesExceeded { max }`), role descriptors at `MAX_ROLE_DESCRIPTORS_PER_ENTITY` (`64` per role kind), contact people at `MAX_CONTACT_PEOPLE_PER_ENTITY` (`64`), `SubjectConfirmation` elements at `MAX_SUBJECT_CONFIRMATIONS` (`32`), `AuthnStatement` elements at `MAX_AUTHN_STATEMENTS` (`64`), and `EncryptedKey` lists at `MAX_ENCRYPTED_KEYS` (`8`) per list during deserialization (`8` combined during decryption). Children without a namespace under bound-namespace parents, `remd`-namespaced elements, and cross-namespace known elements are treated as foreign during deserialization. ACS/SLO endpoints reject `#fragment` with `UrlError::FragmentNotAllowed` (redirect destinations still allow fragments). `SignaturePolicy::default()` enforces SHA-256+, `min_rsa_bits = 2048`, and Exclusive C14N 1.0 by default; `EcdsaSha224`, `DsaSha256`, and `Sha256RsaMGF1` are dropped, and `SignatureAlgorithm` adds `ALL` and `encoded_uri()`.
+- **Boxed metadata fields, iterative `Drop`, and schema/metadata updates:** `EntityDescriptorType::EntitiesDescriptor(Box<EntitiesDescriptor>)`, `EntityDescriptorType::EntityDescriptor(Box<EntityDescriptor>)`, `EntitiesDescriptor.signature`, `EntityDescriptor.{signature, organization, affiliation_descriptor}`, and all six role descriptors' `signature`, `extensions`, and `organization` fields are now boxed (`Option<Box<...>>`). `EntitiesDescriptor` and `StatusCode` implement iterative `Drop` (use `let mut d = EntitiesDescriptor::default();` with field assignment instead of `..Default::default()`). `EntitiesDescriptor::iter()` yields `(&EntityDescriptor, Option<Timestamp>)` depth-first (propagating ancestor `validUntil`); `EntityDescriptor.entity_id`, `Attribute.name`, `Response.status`, `StatusCode.value`, `SubjectConfirmation.method`, and `Logout{Request,Response}` required attributes are non-optional; `IdpSsoDescriptor.signature` changed from `Option<String>` to `Option<Box<Signature>>`; role descriptor `cache_duration` changed from `Option<usize>` to `Option<String>`; `Option<Vec<T>>` fields across metadata/schema are normalized to `Vec<T>`; `EncryptedAssertion.encrypted_keys` and `EncryptedKeyInfo.encrypted_keys` are `Vec<EncryptedKey>`; `EncryptedKeyInfo.ds` is removed; `RetrievalMethod` implements `Default`; `AttributeValue.value` distinguishes explicit `xsi:nil="true"` (`None`) from empty text (`Some("")`) and preserves custom `xsi:type` namespaces in Clark notation (`{uri}LocalName`); `NameIdFormat` uses `uri()`/`from_uri()` and renamed variants (`Unspecified`, `EmailAddress`, `X509SubjectName`, `WindowsDomainQualifiedName`, `Kerberos`, `Entity`, `Persistent`, `Transient`); `StatusDetail` exposes `has_elements: bool` instead of `content`; `LogoutRequest` requires a principal `NameID`; `AuthnContext` requires at least one of `AuthnContextClassRef`, `AuthnContextDecl`, or `AuthnContextDeclRef`; and `SpConfig` exposes `post_authn_request{,_with_rng}` and `redirect_authn_request{,_with_rng}` alongside `ServiceProvider`.
 - **Metadata signing certificate cap:** `samael::MAX_METADATA_SIGNING_CERTS` (`128`, exported under `sp` or `idp`) is enforced (`ConfigError::TooManyIdpSigningCertificates { actual, max }` / `IdpError::TooManyCertificates`).
-- **Typed `#[non_exhaustive]` errors with opaque payloads:** `SpError` (`service_provider::Error`), `IdpError` (`idp::Error`), and `UrlVerifierError` are typed `Send + Sync + 'static` `#[non_exhaustive]` errors (replacing `Box<dyn Error>` returns and third-party payloads with opaque variants such as `ParseError::Xml(String)`, `crypto::Base64DecodeError::Invalid(String)`, `UrlVerifierError::InvalidBase64(String)`, `UrlVerifierError::InvalidUrl(UrlError)`, `UrlVerifierError::InvalidRedirectUrl(String)`, and `SpError::InvalidDestinationUrl(UrlError)`):
+- **Typed `#[non_exhaustive]` errors with opaque payloads:** `SpError` (`service_provider::Error`), `IdpError` (`idp::Error`), and `UrlVerifierError` are typed `Send + Sync + 'static` `#[non_exhaustive]` errors (replacing `Box<dyn Error>` returns and third-party payloads with opaque variants such as `ParseError::Xml(String)`, `crypto::Base64DecodeError::Invalid(String)`, `UrlVerifierError::InvalidBase64(String)`, `UrlVerifierError::InvalidUrl(UrlError)`, `UrlVerifierError::InvalidRedirectUrl(String)`, `UrlVerifierError::RelayStateTooLong { actual }`, and `SpError::InvalidDestinationUrl(UrlError)`):
   - `SpError::ResponseBadStatusCode` is now `{ code, sub_code, message }` (`Display` omits `message` to avoid logging untrusted IdP text).
-  - `SpError::AssertionMissingAuthnInstant` rejects `<AuthnStatement>` elements without `AuthnInstant`; `SpError::InvalidIssuerFormat` rejects non-`entity` `<Issuer Format="...">`.
+  - `SpError::AssertionMissingAuthnInstant` rejects `<AuthnStatement>` elements without `AuthnInstant`; `SpError::InvalidIssuerFormat` rejects non-`entity` `<Issuer Format="...">`, `SpError::InvalidIssuerQualifier` rejects `NameQualifier`/`SPNameQualifier`/`SPProvidedID` on entity-format issuers, and `SpError::InvalidPostRelayState` rejects unpaired `\r`/`\n` in outbound HTTP-POST `RelayState`.
   - `SpError` timestamp fields now hold `Timestamp` instead of `String` (including `MetadataExpired { valid_until: Timestamp }`).
   - `ServiceProvider::idp_signing_certs` / `idp_signing_certs_at` now return `Result<Vec<Certificate>, SpError>` (`Err(SpError::MissingIdpSigningCertificates)` when no active signing certificates remain, rather than `Ok(None)`).
   - `IdpError::InvalidCertificateEncoding(CryptoError)` wraps the source `CryptoError`.
@@ -269,7 +272,7 @@ let key_idx = verified.matched_key_index();
 | `ServiceProvider::make_authentication_request` | `make_authn_request{,_at}` |
 | `ServiceProvider::parse_{base64,xml}_response{,_with_mode}` | `parse_{post,xml}_response{,_at}` (returning `VerifiedAssertion`) |
 | `AuthnRequest::{to_signed_xml, post, redirect, signed_redirect}` | `AuthnRequestSignExt` / `AuthnRequestBindingExt` |
-| `AuthnRequest::issuer_at()` | `AuthnRequest::issued_at()` (returning `Timestamp`) |
+| `AuthnRequest::issuer_at()` | `AuthnRequest.issue_instant` (`Timestamp` field) |
 | `EncryptedAssertion::decrypt` | `EncryptedAssertionExt::decrypt_to_xml` (returning `Result<SecretString, CryptoError>`) |
 | `IdentityProvider::{from_rsa_private_key_der, generate_new, create_certificate}` | `IdentityProvider::new(SigningCredentials)` / `with_self_signed{,_at}` |
 | `IdentityProvider::sign_authn_response(7 args) -> Result<Response, ...>` | `IdentityProvider::sign_authn_response(&AuthnResponseParams) -> Result<String, IdpError>` |
@@ -279,8 +282,8 @@ let key_idx = verified.matched_key_index();
 | `UrlVerifier::from_{x509, x509_cert_pem, rsa_*, ec_*}` | `UrlVerifier::{new, from_certificate, from_certificates, from_public_keys}` |
 | `UrlVerifier::verify_signed_{request,response}_url` | `verify_{request,response}_url` (returns `VerifiedRedirectQuery` with `raw_payload` / `raw_relay_state`) |
 | `UrlVerifier::verify_percent_encoded_*_uri_string` | `verify_{request,response}_url` / `verify_{request,response}_query` |
-| `traits::ToXml<'a>` (`TryFrom<Event>` / `to_string()`) | streaming `ToXml` (`write_xml(&mut XmlWriter<W>)`, `to_xml()`, `to_xml_document()`) |
-| `metadata::de::from_str` | `FromStr` (`.parse()`) or `from_xml_with_max_bytes` |
+| `traits::ToXml<'a>` (`TryFrom<Event>` / `to_string()`) | streaming `ToXml` (`write_xml(&mut XmlWriter<W>)`, `to_xml()`) + `ToXmlDocument` (`to_xml_document()`) |
+| `metadata::de::from_str` | `from_xml` (4 MiB bounded), `from_xml_with_max_bytes`, or `FromStr` (`.parse()`) |
 | `service_provider::Error::FailedToValidateSignature` / `FailedToDecryptAssertion` | `SpError::SignatureValidation` / `DecryptionFailed` |
 | `service_provider::Error::MissingPrivateKeySP` | `SpError::MissingDecryptionKey` |
 | `service_provider::Error::FailedToParseSaml{Response,Assertion}` | `SpError::ParseSaml{Response,Assertion}` |

@@ -10,17 +10,17 @@ use samael_core::ns::{
 };
 use samael_core::timing::{IssueInstantStatus, TimingPolicy};
 use samael_core::traits::{
-    ParseError, ToXml, XmlWriteError, XmlWriter, deserialize_xml_bounded,
+    ParseError, ToXml, ToXmlDocument, XmlWriteError, XmlWriter, deserialize_xml_bounded,
     deserialize_xml_bounded_strict_root, is_valid_ncname, non_empty_trimmed, reserve_capped,
     trim_xml_ws,
 };
 use samael_core::url::percent_decode_form_strict;
 use samael_crypto::{
     Certificate, CryptoError, RedirectRequestParts, SignaturePolicy, UrlVerifierError, VerifiedXml,
-    extract_redirect_request_query, extract_redirect_request_url, verify_and_extract_self_signed,
-    verify_and_extract_signed, verify_redirect_request_parts,
+    default_policy, extract_redirect_request_query, extract_redirect_request_url,
+    verify_and_extract_self_signed, verify_and_extract_signed, verify_redirect_request_parts,
 };
-use samael_schema::AuthnRequest;
+use samael_schema::{AuthnRequest, NameIdPolicy, RequestedAuthnContext};
 
 use super::error::Error;
 use super::sp_metadata::SpMetadata;
@@ -74,40 +74,50 @@ pub struct SelfSignedAuthnRequest {
     signing_cert: Certificate,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RequestData {
+    request: AuthnRequest,
+    raw_relay_state: Option<String>,
+    is_redirect: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifiedSignature {
+    cert: Certificate,
+    metadata_index: Option<usize>,
+}
+
 /// A cryptographically verified `AuthnRequest`, deserialized strictly from either the
 /// verified pre-digest XML bytes of a root-signed document or an HTTP-Redirect query whose
 /// detached signature verified.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VerifiedAuthnRequest {
-    request: AuthnRequest,
-    signing_cert: Certificate,
-    signing_cert_index: Option<usize>,
-    raw_relay_state: Option<String>,
-    is_redirect: bool,
+    data: RequestData,
+    signature: VerifiedSignature,
+    verified_sp_entity_id: Option<String>,
 }
 
-/// A cryptographically verified `AuthnRequest` that has also passed SAML 2.0
-/// semantic validation against trusted SP metadata.
+/// An `AuthnRequest` that passed SAML 2.0 semantic validation against SP metadata.
+///
+/// [`Self::is_signed`] distinguishes verified signatures from requests accepted explicitly
+/// via [`UnverifiedAuthnRequest::validate_unsigned`]. Unsigned requests do not authenticate
+/// the issuer or protect the integrity of `RelayState`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ValidatedAuthnRequest {
-    request: AuthnRequest,
-    signing_cert: Certificate,
-    signing_cert_index: Option<usize>,
-    raw_relay_state: Option<String>,
-    is_redirect: bool,
-    sp_entity_id: String,
+    data: RequestData,
+    signature: Option<VerifiedSignature>,
     acs_url: String,
     acs_binding: String,
+    pub(super) wants_assertions_signed: bool,
 }
 
 fn deserialize_verified_authn_request(
     verified: &VerifiedXml,
     policy: &SignaturePolicy,
 ) -> Result<AuthnRequest, Error> {
-    if !verified.root_was_signed() {
-        return Err(Error::RootNotSigned);
-    }
-    if verified.root_namespace() != Some(SAML_PROTOCOL_NS)
+    // The verifier only permits a non-root signature on a Response, never an AuthnRequest.
+    if !verified.root_was_signed()
+        || verified.root_namespace() != Some(SAML_PROTOCOL_NS)
         || verified.root_local_name() != "AuthnRequest"
     {
         return Err(Error::UnexpectedRootElement);
@@ -123,6 +133,7 @@ fn verify_authn_request_xml(
 ) -> Result<(AuthnRequest, usize), Error> {
     let verified = verify_and_extract_signed(xml, certs, policy).map_err(|err| match err {
         CryptoError::MissingSignature => Error::NoSignature,
+        CryptoError::InvalidIdAttribute { .. } => Error::InvalidRequestId,
         CryptoError::EmptyCertificates => Error::NoCertificate,
         other => Error::Crypto(other),
     })?;
@@ -152,10 +163,13 @@ fn utf8_saml_request(bytes: Vec<u8>) -> Result<String, Error> {
 fn subslice_range(parent: &str, child: &str) -> Range<usize> {
     let parent_start = parent.as_ptr() as usize;
     let child_start = child.as_ptr() as usize;
-    debug_assert!(child_start >= parent_start);
-    let start = child_start - parent_start;
-    let end = start + child.len();
-    debug_assert!(end <= parent.len());
+    let start = child_start
+        .checked_sub(parent_start)
+        .expect("query component starts within query");
+    let end = start
+        .checked_add(child.len())
+        .expect("query component fits address space");
+    assert!(end <= parent.len());
     start..end
 }
 
@@ -167,28 +181,25 @@ fn map_redirect_verifier_error(err: UrlVerifierError) -> Error {
 }
 
 fn verify_authn_request_source(
-    source: RequestSource<'_>,
+    source: &RequestSource<'_>,
     parsed: AuthnRequest,
     certs: &[Certificate],
     policy: &SignaturePolicy,
-) -> Result<(AuthnRequest, usize, Option<String>, bool), Error> {
+) -> Result<(RequestData, usize), Error> {
     match source {
         RequestSource::Xml(xml) => {
-            let (request, idx) = verify_authn_request_xml(&xml, certs, policy)?;
-            Ok((request, idx, None, false))
+            let (request, idx) = verify_authn_request_xml(xml, certs, policy)?;
+            Ok((
+                RequestData {
+                    request,
+                    raw_relay_state: None,
+                    is_redirect: false,
+                },
+                idx,
+            ))
         }
         RequestSource::RedirectQuery(query) => {
-            let RedirectQuerySource {
-                raw_query,
-                input_len,
-                payload_range,
-                relay_state_range,
-                sig_alg_range,
-                signature_range,
-                xml_len,
-                xml_nodes,
-                xml_depth,
-            } = *query;
+            let xml_len = query.xml_len;
             if xml_len > policy.max_xml_bytes {
                 return Err(Error::Crypto(CryptoError::InputTooLarge {
                     actual: xml_len,
@@ -198,17 +209,17 @@ fn verify_authn_request_source(
             if certs.is_empty() {
                 return Err(Error::NoCertificate);
             }
-            if xml_nodes > policy.max_xml_nodes {
+            if query.xml_nodes > policy.max_xml_nodes {
                 return Err(Error::Crypto(CryptoError::TooManyXmlNodes {
                     max: policy.max_xml_nodes,
                 }));
             }
-            if xml_depth > policy.max_xml_depth {
+            if query.xml_depth > policy.max_xml_depth {
                 return Err(Error::Crypto(CryptoError::XmlDepthExceeded {
                     max: policy.max_xml_depth,
                 }));
             }
-            let (sa_range, sig_range) = match (sig_alg_range, signature_range) {
+            let (sa_range, sig_range) = match (&query.sig_alg_range, &query.signature_range) {
                 (None, None) => return Err(Error::NoSignature),
                 (Some(_), None) => {
                     return Err(Error::RedirectVerification(
@@ -223,29 +234,30 @@ fn verify_authn_request_source(
                 (Some(sa), Some(sig)) => (sa, sig),
             };
             if !is_valid_ncname(&parsed.id) {
-                return Err(Error::Crypto(CryptoError::InvalidIdAttribute {
-                    id: parsed.id,
-                }));
+                return Err(Error::InvalidRequestId);
             }
-            let raw_payload = &raw_query[payload_range];
-            let raw_relay_state = relay_state_range.map(|r| &raw_query[r]);
-            let raw_sig_alg = &raw_query[sa_range];
-            let raw_signature = &raw_query[sig_range];
+            let raw_query = &query.raw_query;
+            let raw_relay_state = query
+                .relay_state_range
+                .as_ref()
+                .map(|r| &raw_query[r.clone()]);
             let matched_idx = verify_redirect_request_parts(
-                input_len,
-                raw_payload,
+                query.input_len,
+                &raw_query[query.payload_range.clone()],
                 raw_relay_state,
-                raw_sig_alg,
-                raw_signature,
+                &raw_query[sa_range.clone()],
+                &raw_query[sig_range.clone()],
                 certs,
                 policy,
             )
             .map_err(map_redirect_verifier_error)?;
             Ok((
-                parsed,
+                RequestData {
+                    request: parsed,
+                    raw_relay_state: raw_relay_state.map(str::to_owned),
+                    is_redirect: true,
+                },
                 matched_idx,
-                raw_relay_state.map(str::to_owned),
-                true,
             ))
         }
     }
@@ -256,10 +268,6 @@ impl UnverifiedAuthnRequest<'static> {
     /// whitespace) bounded by [`DEFAULT_MAX_XML_BYTES`] and parses it as an unverified
     /// `AuthnRequest`.
     ///
-    /// A wrong bound root namespace is rejected during parsing, whereas an un-namespaced
-    /// `<AuthnRequest>` is accepted during unverified parsing and rejected during `verify_*`
-    /// (unlike `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`] immediately).
-    ///
     /// The returned value owns the decoded XML and does not borrow `saml_request_b64`.
     pub fn from_post(saml_request_b64: &str) -> Result<Self, Error> {
         Self::from_post_with_max_bytes(saml_request_b64, DEFAULT_MAX_XML_BYTES)
@@ -269,10 +277,6 @@ impl UnverifiedAuthnRequest<'static> {
     /// whitespace), rejecting payloads exceeding `max_bytes` decoded bytes (or excessive
     /// raw whitespace) with [`Error::ParseAuthnRequest`], and parses it as an unverified
     /// `AuthnRequest`.
-    ///
-    /// A wrong bound root namespace is rejected during parsing, whereas an un-namespaced
-    /// `<AuthnRequest>` is accepted during unverified parsing and rejected during `verify_*`
-    /// (unlike `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`] immediately).
     ///
     /// The returned value owns the decoded XML and does not borrow `saml_request_b64`.
     pub fn from_post_with_max_bytes(
@@ -300,8 +304,17 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         input_len: usize,
         max_bytes: usize,
     ) -> Result<Self, Error> {
-        let decoded_b64 = percent_decode_form_strict(parts.payload)
-            .map_err(|err| Error::RedirectVerification(UrlVerifierError::InvalidUrl(err)))?;
+        if let Some(raw) = parts.saml_encoding {
+            let encoding = percent_decode_form_strict(raw).map_err(UrlVerifierError::InvalidUrl)?;
+            if encoding != "urn:oasis:names:tc:SAML:2.0:bindings:URL-Encoding:DEFLATE" {
+                return Err(UrlVerifierError::InvalidRedirectUrl(
+                    "SAMLEncoding must specify the SAML 2.0 DEFLATE encoding".to_owned(),
+                )
+                .into());
+            }
+        }
+        let decoded_b64 =
+            percent_decode_form_strict(parts.payload).map_err(UrlVerifierError::InvalidUrl)?;
         if decoded_b64.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err(Error::ParseAuthnRequest(ParseError::InvalidValue(
                 "SAMLRequest: unexpected whitespace or unencoded '+' in Base64 payload".to_owned(),
@@ -384,7 +397,8 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     /// Applies the same strict query validation as [`samael_crypto::UrlVerifier`] (rejecting
     /// control/whitespace characters, `;`, duplicate or conflicting `SAMLRequest`/`SAMLResponse`
     /// parameters, and percent-encoded or non-canonical-case reserved SAML parameter names),
-    /// rejects raw `+` or whitespace inside `SAMLRequest`, rejects trailing bytes after the
+    /// accepts only DEFLATE for `SAMLEncoding` when present, rejects raw `+` or whitespace
+    /// inside `SAMLRequest`, rejects trailing bytes after the
     /// DEFLATE stream, requires the inflated root element to be explicitly bound to
     /// [`SAML_PROTOCOL_NS`], rejects unbound namespace prefixes on elements and attributes, and
     /// rejects embedded `<ds:Signature>` elements per SAML 2.0 Bindings §3.4.4.1.
@@ -430,10 +444,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     }
 
     /// Parses an unverified `AuthnRequest` XML document bounded by [`DEFAULT_MAX_XML_BYTES`],
-    /// rejecting documents whose root element is not a SAML 2.0 `AuthnRequest`. A wrong bound
-    /// root namespace is rejected during parsing, whereas an un-namespaced `<AuthnRequest>` is
-    /// accepted during unverified parsing and rejected during `verify_*` (unlike
-    /// `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`] immediately).
+    /// requiring the root `AuthnRequest` to be bound to [`SAML_PROTOCOL_NS`].
     ///
     /// For HTTP-Redirect `SAMLRequest` inputs, prefer [`Self::from_redirect_url`] or
     /// [`Self::from_redirect_query`]. Callers inflating HTTP-Redirect `SAMLRequest` payloads
@@ -445,10 +456,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
 
     /// Parses an unverified `AuthnRequest` XML document, rejecting inputs larger than
     /// `max_bytes` bytes or documents whose root element is not a SAML 2.0 `AuthnRequest` with
-    /// [`Error::ParseAuthnRequest`]. A wrong bound root namespace is rejected during parsing,
-    /// whereas an un-namespaced `<AuthnRequest>` is accepted during unverified parsing and
-    /// rejected during `verify_*` (unlike `from_redirect_*`, which requires [`SAML_PROTOCOL_NS`]
-    /// immediately).
+    /// [`Error::ParseAuthnRequest`].
     ///
     /// For HTTP-Redirect `SAMLRequest` inputs, prefer [`Self::from_redirect_url_with_max_bytes`]
     /// or [`Self::from_redirect_query_with_max_bytes`]. Callers inflating HTTP-Redirect
@@ -570,6 +578,94 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         }
     }
 
+    /// Validates an explicitly unsigned request with the default timing policy.
+    /// See [`Self::validate_unsigned_at`] for the signing and destination requirements.
+    pub fn validate_unsigned(
+        self,
+        sp: &SpMetadata,
+        expected_destination: &str,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        self.validate_unsigned_at(sp, expected_destination, Timestamp::now())
+    }
+
+    /// Validates an unsigned request at `now`. Rejects even partial signatures and SPs
+    /// declaring `AuthnRequestsSigned="true"`. An unsigned request may omit `Destination`;
+    /// a supplied destination must match (Bindings §3.4.5.2 and §3.5.5.2).
+    ///
+    /// Use only when local policy permits unauthenticated requests. Never use this as a
+    /// fallback after failed signature verification.
+    pub fn validate_unsigned_at(
+        self,
+        sp: &SpMetadata,
+        expected_destination: &str,
+        now: Timestamp,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        self.validate_unsigned_with_timing_at(
+            sp,
+            expected_destination,
+            TimingPolicy::default(),
+            now,
+        )
+    }
+
+    /// Like [`Self::validate_unsigned_at`], using `timing` to check the request's `IssueInstant`.
+    pub fn validate_unsigned_with_timing_at(
+        self,
+        sp: &SpMetadata,
+        expected_destination: &str,
+        timing: TimingPolicy,
+        now: Timestamp,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        if self.has_signature() {
+            return Err(Error::SignatureVerificationRequired);
+        }
+        if sp.authn_requests_signed_at(now)? {
+            return Err(Error::UnsignedRequestNotAllowed);
+        }
+        RequestData {
+            raw_relay_state: self.unverified_raw_relay_state().map(str::to_owned),
+            is_redirect: self.is_redirect(),
+            request: self.request,
+        }
+        .validate(None, sp, expected_destination, timing, now)
+    }
+
+    /// Verifies the signature against `sp` and validates the request with default policies.
+    pub fn verify_and_validate(
+        self,
+        sp: &SpMetadata,
+        expected_destination: &str,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        self.verify_and_validate_at(sp, expected_destination, Timestamp::now())
+    }
+
+    /// Like [`Self::verify_and_validate`], using one timestamp for verification and validation.
+    pub fn verify_and_validate_at(
+        self,
+        sp: &SpMetadata,
+        expected_destination: &str,
+        now: Timestamp,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        self.verify_and_validate_with_policy_at(sp, expected_destination, default_policy(), now)
+    }
+
+    /// Verifies with `policy` at `now` and validates with the default timing policy.
+    /// For custom timing, use [`Self::verify_with_sp_at`] and [`VerifiedAuthnRequest::validate_at`].
+    pub fn verify_and_validate_with_policy_at(
+        self,
+        sp: &SpMetadata,
+        expected_destination: &str,
+        policy: &SignaturePolicy,
+        now: Timestamp,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        self.verify_with_sp_at(sp, policy, now)?.validate_at(
+            sp,
+            expected_destination,
+            TimingPolicy::default(),
+            now,
+        )
+    }
+
     /// Verifies the request against the active signing certificates of `sp` at the
     /// current system timestamp.
     pub fn verify_with_sp(
@@ -581,7 +677,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     }
 
     /// Verifies the request against the active signing certificates of `sp` at `now`,
-    /// recording the matched certificate's stable global index in
+    /// recording the matched certificate's index in this metadata snapshot via
     /// [`VerifiedAuthnRequest::signing_cert_index`].
     pub fn verify_with_sp_at(
         self,
@@ -590,15 +686,16 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         now: Timestamp,
     ) -> Result<VerifiedAuthnRequest, Error> {
         let active = sp.active_signing_certs_at(now)?;
-        let (request, local_index, raw_relay_state, is_redirect) =
-            verify_authn_request_source(self.source, self.request, active.as_slice(), policy)?;
-        let (global_index, signing_cert) = active.cert_with_global_index(local_index);
+        let (data, local_index) =
+            verify_authn_request_source(&self.source, self.request, active.as_slice(), policy)?;
+        let (global_index, cert) = active.cert_with_global_index(local_index);
         Ok(VerifiedAuthnRequest {
-            request,
-            signing_cert,
-            signing_cert_index: Some(global_index),
-            raw_relay_state,
-            is_redirect,
+            data,
+            signature: VerifiedSignature {
+                cert,
+                metadata_index: Some(global_index),
+            },
+            verified_sp_entity_id: Some(sp.entity_id().to_owned()),
         })
     }
 
@@ -636,15 +733,14 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         certs: &[Certificate],
         policy: &SignaturePolicy,
     ) -> Result<VerifiedAuthnRequest, Error> {
-        let (request, signing_cert_index, raw_relay_state, is_redirect) =
-            verify_authn_request_source(self.source, self.request, certs, policy)?;
-        let signing_cert = certs[signing_cert_index].clone();
+        let (data, index) = verify_authn_request_source(&self.source, self.request, certs, policy)?;
         Ok(VerifiedAuthnRequest {
-            request,
-            signing_cert,
-            signing_cert_index: Some(signing_cert_index),
-            raw_relay_state,
-            is_redirect,
+            data,
+            signature: VerifiedSignature {
+                cert: certs[index].clone(),
+                metadata_index: None,
+            },
+            verified_sp_entity_id: None,
         })
     }
 
@@ -653,15 +749,18 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     /// returning the matching certificate.
     ///
     /// Returns [`SelfSignedAuthnRequest`] rather than [`VerifiedAuthnRequest`] because
-    /// the certificate is extracted from the untrusted XML itself. Always returns
-    /// [`Error::NoSignature`] for HTTP-Redirect inputs, which carry no embedded XML
-    /// `<ds:Signature>` or `<ds:KeyInfo>`.
+    /// the certificate is extracted from the untrusted XML itself. Signed HTTP-Redirect
+    /// requests lack embedded `KeyInfo` and return [`Error::SelfSignedVerificationRequiresXml`].
     pub fn verify_self_signed(
         self,
         policy: &SignaturePolicy,
     ) -> Result<SelfSignedAuthnRequest, Error> {
         let RequestSource::Xml(xml) = self.source else {
-            return Err(Error::NoSignature);
+            return Err(if self.has_signature() {
+                Error::SelfSignedVerificationRequiresXml
+            } else {
+                Error::NoSignature
+            });
         };
         let (verified, signing_cert) = verify_and_extract_self_signed(
             &xml,
@@ -670,6 +769,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         )
         .map_err(|err| match err {
             CryptoError::MissingSignature => Error::NoSignature,
+            CryptoError::InvalidIdAttribute { .. } => Error::InvalidRequestId,
             CryptoError::EmptyCertificates => Error::NoCertificate,
             CryptoError::TooManyCertificates { actual, max } => {
                 Error::TooManyCertificates { actual, max }
@@ -707,22 +807,27 @@ impl SelfSignedAuthnRequest {
 
     /// Promotes this request to a [`VerifiedAuthnRequest`] (preserving
     /// [`Self::signing_cert`] with `signing_cert_index() == None`) after `check` confirms
-    /// that [`Self::signing_cert`] is trusted.
+    /// that the embedded certificate is trusted for this request and its issuer.
     ///
     /// Callers must ensure `check` binds [`Self::signing_cert`] to the expected
     /// `sp.entity_id()` (unlike [`UnverifiedAuthnRequest::verify_with_sp`],
     /// [`VerifiedAuthnRequest::validate`] does not re-check that `signing_cert` belongs to `sp`).
     pub fn trust_with<E>(
         self,
-        check: impl FnOnce(&Certificate) -> Result<(), E>,
+        check: impl FnOnce(&AuthnRequest, &Certificate) -> Result<(), E>,
     ) -> Result<VerifiedAuthnRequest, E> {
-        check(&self.signing_cert)?;
+        check(&self.request, &self.signing_cert)?;
         Ok(VerifiedAuthnRequest {
-            request: self.request,
-            signing_cert: self.signing_cert,
-            signing_cert_index: None,
-            raw_relay_state: None,
-            is_redirect: false,
+            data: RequestData {
+                request: self.request,
+                raw_relay_state: None,
+                is_redirect: false,
+            },
+            signature: VerifiedSignature {
+                cert: self.signing_cert,
+                metadata_index: None,
+            },
+            verified_sp_entity_id: None,
         })
     }
 }
@@ -731,54 +836,56 @@ impl Deref for VerifiedAuthnRequest {
     type Target = AuthnRequest;
 
     fn deref(&self) -> &AuthnRequest {
-        &self.request
+        &self.data.request
     }
 }
 
 impl ToXml for VerifiedAuthnRequest {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        self.request.write_xml(writer)
+        self.data.request.write_xml(writer)
     }
 
     fn xml_size_hint(&self) -> usize {
-        self.request.xml_size_hint()
+        self.data.request.xml_size_hint()
     }
 }
+
+impl ToXmlDocument for VerifiedAuthnRequest {}
 
 impl VerifiedAuthnRequest {
     /// Returns a reference to the verified `AuthnRequest`.
     #[must_use]
     pub fn request(&self) -> &AuthnRequest {
-        &self.request
+        &self.data.request
     }
 
     /// Consumes this wrapper and returns the underlying `AuthnRequest`.
     #[must_use]
     pub fn into_request(self) -> AuthnRequest {
-        self.request
+        self.data.request
     }
 
     /// Returns the X.509 certificate that verified this request's signature.
     #[must_use]
     pub fn signing_cert(&self) -> &Certificate {
-        &self.signing_cert
+        &self.signature.cert
     }
 
-    /// Returns the index of the certificate that verified this request's signature, or
-    /// `None` when promoted via [`SelfSignedAuthnRequest::trust_with`].
+    /// Returns the certificate index only when verified against SP metadata. An ad-hoc
+    /// certificate list or [`SelfSignedAuthnRequest::trust_with`] has no metadata index.
     ///
-    /// When verified via [`UnverifiedAuthnRequest::verify_with_sp`] or
-    /// [`UnverifiedAuthnRequest::verify_with_sp_at`], this is the stable global index
-    /// accepted by [`SpMetadata::signing_cert`].
+    /// The index for [`SpMetadata::signing_cert`] is stable only within the [`SpMetadata`]
+    /// snapshot used for verification. Use [`Self::signing_cert`] to access the actual
+    /// certificate across metadata refreshes.
     #[must_use]
     pub fn signing_cert_index(&self) -> Option<usize> {
-        self.signing_cert_index
+        self.signature.metadata_index
     }
 
     /// Returns `true` if this request arrived via the HTTP-Redirect binding.
     #[must_use]
     pub const fn is_redirect(&self) -> bool {
-        self.is_redirect
+        self.data.is_redirect
     }
 
     /// Returns the verified raw percent-encoded `RelayState` query parameter for HTTP-Redirect
@@ -793,7 +900,7 @@ impl VerifiedAuthnRequest {
     /// `samael::crypto::percent_decode_form_strict`).
     #[must_use]
     pub fn raw_relay_state(&self) -> Option<&str> {
-        self.raw_relay_state.as_deref()
+        self.data.raw_relay_state.as_deref()
     }
 
     /// Performs SAML 2.0 semantic validation against trusted `sp` metadata at the current
@@ -813,7 +920,9 @@ impl VerifiedAuthnRequest {
     }
 
     /// Performs SAML 2.0 semantic validation against trusted `sp` metadata at `now`,
-    /// consuming `self` without cloning the underlying `AuthnRequest`.
+    /// consuming `self` without cloning the underlying `AuthnRequest`. Metadata-backed
+    /// verification requires the same SP entity ID here; signed requests must include
+    /// a matching `Destination`.
     ///
     /// Callers that obtained `self` without [`UnverifiedAuthnRequest::verify_with_sp`] (or
     /// [`UnverifiedAuthnRequest::verify_with_sp_at`]) must bind [`Self::signing_cert`] to
@@ -826,19 +935,34 @@ impl VerifiedAuthnRequest {
         timing: TimingPolicy,
         now: Timestamp,
     ) -> Result<ValidatedAuthnRequest, Error> {
-        let signing_cert = self.signing_cert;
-        let signing_cert_index = self.signing_cert_index;
-        let raw_relay_state = self.raw_relay_state;
-        let is_redirect = self.is_redirect;
-        let req = self.request;
+        if self
+            .verified_sp_entity_id
+            .as_deref()
+            .is_some_and(|id| id != sp.entity_id())
+        {
+            return Err(Error::VerifiedSpMismatch);
+        }
+        self.data
+            .validate(Some(self.signature), sp, expected_destination, timing, now)
+    }
+}
 
+impl RequestData {
+    fn validate(
+        self,
+        signature: Option<VerifiedSignature>,
+        sp: &SpMetadata,
+        expected_destination: &str,
+        timing: TimingPolicy,
+        now: Timestamp,
+    ) -> Result<ValidatedAuthnRequest, Error> {
+        let req = &self.request;
         if trim_xml_ws(&req.version) != "2.0" {
-            return Err(Error::InvalidProtocolVersion(req.version));
+            return Err(Error::InvalidProtocolVersion(self.request.version));
         }
-        if trim_xml_ws(&req.id).is_empty() {
-            return Err(Error::MissingRequestId);
+        if !is_valid_ncname(&req.id) {
+            return Err(Error::InvalidRequestId);
         }
-
         match timing.check_issue_instant(req.issue_instant, now) {
             IssueInstantStatus::Valid => {}
             IssueInstantStatus::Expired { .. } => return Err(Error::RequestExpired),
@@ -846,7 +970,11 @@ impl VerifiedAuthnRequest {
         }
 
         let expected = trim_xml_ws(expected_destination);
-        if expected.is_empty() || req.destination.as_deref().map(trim_xml_ws) != Some(expected) {
+        let destination_matches = match req.destination.as_deref() {
+            Some(actual) => trim_xml_ws(actual) == expected,
+            None => signature.is_none(),
+        };
+        if expected.is_empty() || !destination_matches {
             return Err(Error::DestinationMismatch);
         }
 
@@ -856,24 +984,30 @@ impl VerifiedAuthnRequest {
         {
             return Err(Error::InvalidIssuerFormat(format.to_owned()));
         }
-        let sp_entity_id = sp.entity_id();
-        if issuer.value.as_deref().map(trim_xml_ws) != Some(sp_entity_id) {
+        if issuer.name_qualifier.is_some()
+            || issuer.sp_name_qualifier.is_some()
+            || issuer.sp_provided_id.is_some()
+        {
+            return Err(Error::InvalidIssuerQualifier);
+        }
+        if issuer.value.as_deref().map(trim_xml_ws) != Some(sp.entity_id()) {
             return Err(Error::IssuerMismatch);
         }
+        if req
+            .subject
+            .as_ref()
+            .is_some_and(|s| !s.subject_confirmations.is_empty())
+        {
+            return Err(Error::UnexpectedSubjectConfirmation);
+        }
 
-        let acs = sp.acs_for_request_at(&req, now)?;
-        let acs_url = acs.location.clone();
-        let acs_binding = acs.binding.clone();
-
+        let acs = sp.acs_for_request_at(req, now)?;
         Ok(ValidatedAuthnRequest {
-            request: req,
-            signing_cert,
-            signing_cert_index,
-            raw_relay_state,
-            is_redirect,
-            sp_entity_id: sp_entity_id.to_owned(),
-            acs_url,
-            acs_binding,
+            data: self,
+            signature,
+            acs_url: trim_xml_ws(&acs.location).to_owned(),
+            acs_binding: trim_xml_ws(&acs.binding).to_owned(),
+            wants_assertions_signed: sp.wants_assertions_signed_at(now)?,
         })
     }
 }
@@ -882,65 +1016,104 @@ impl Deref for ValidatedAuthnRequest {
     type Target = AuthnRequest;
 
     fn deref(&self) -> &AuthnRequest {
-        &self.request
+        &self.data.request
     }
 }
 
 impl ToXml for ValidatedAuthnRequest {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        self.request.write_xml(writer)
+        self.data.request.write_xml(writer)
     }
 
     fn xml_size_hint(&self) -> usize {
-        self.request.xml_size_hint()
+        self.data.request.xml_size_hint()
     }
 }
 
+impl ToXmlDocument for ValidatedAuthnRequest {}
+
 impl ValidatedAuthnRequest {
-    /// Returns a reference to the verified and validated `AuthnRequest`.
+    /// Returns a reference to the validated `AuthnRequest`.
     #[must_use]
     pub fn request(&self) -> &AuthnRequest {
-        &self.request
+        &self.data.request
     }
 
     /// Consumes this wrapper and returns the underlying `AuthnRequest`.
     #[must_use]
     pub fn into_request(self) -> AuthnRequest {
-        self.request
+        self.data.request
     }
 
-    /// Returns the X.509 certificate that verified this request's signature, matching
-    /// [`VerifiedAuthnRequest::signing_cert`].
+    /// Whether a digital signature was verified for this request.
     #[must_use]
-    pub fn signing_cert(&self) -> &Certificate {
-        &self.signing_cert
+    pub fn is_signed(&self) -> bool {
+        self.signature.is_some()
     }
 
-    /// Returns the index of the certificate that verified this request's signature,
-    /// matching [`VerifiedAuthnRequest::signing_cert_index`].
+    /// Returns the verifying certificate, or `None` for an unsigned request.
+    #[must_use]
+    pub fn signing_cert(&self) -> Option<&Certificate> {
+        self.signature.as_ref().map(|signature| &signature.cert)
+    }
+
+    /// Returns the index for [`SpMetadata::signing_cert`] only for signatures verified
+    /// against SP metadata. The index is stable only within the [`SpMetadata`] snapshot
+    /// used for verification. Use [`Self::signing_cert`] to access the actual certificate
+    /// across metadata refreshes.
     #[must_use]
     pub fn signing_cert_index(&self) -> Option<usize> {
-        self.signing_cert_index
+        self.signature.as_ref()?.metadata_index
+    }
+
+    /// The validated request ID to use for `InResponseTo` and replay detection.
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        &self.data.request.id
+    }
+
+    /// Whether the SP requests fresh authentication (`ForceAuthn`, default `false`).
+    #[must_use]
+    pub fn force_authn(&self) -> bool {
+        self.data.request.force_authn.unwrap_or(false)
+    }
+
+    /// Whether the SP forbids visible user interaction (`IsPassive`, default `false`).
+    #[must_use]
+    pub fn is_passive(&self) -> bool {
+        self.data.request.is_passive.unwrap_or(false)
+    }
+
+    /// The SP's requested subject identifier policy, if present.
+    #[must_use]
+    pub fn name_id_policy(&self) -> Option<&NameIdPolicy> {
+        self.data.request.name_id_policy.as_ref()
+    }
+
+    /// The SP's requested authentication context, if present.
+    #[must_use]
+    pub fn requested_authn_context(&self) -> Option<&RequestedAuthnContext> {
+        self.data.request.requested_authn_context.as_ref()
     }
 
     /// Returns `true` if this request arrived via the HTTP-Redirect binding, matching
     /// [`VerifiedAuthnRequest::is_redirect`].
     #[must_use]
     pub const fn is_redirect(&self) -> bool {
-        self.is_redirect
+        self.data.is_redirect
     }
 
-    /// Returns the verified raw percent-encoded `RelayState` query parameter, matching
-    /// [`VerifiedAuthnRequest::raw_relay_state`].
+    /// The raw percent-encoded HTTP-Redirect `RelayState`, if supplied. It is protected
+    /// by a signature only when [`Self::is_signed`] is `true`.
     #[must_use]
     pub fn raw_relay_state(&self) -> Option<&str> {
-        self.raw_relay_state.as_deref()
+        self.data.raw_relay_state.as_deref()
     }
 
     /// Returns the validated SP `entityID`.
     #[must_use]
     pub fn sp_entity_id(&self) -> &str {
-        &self.sp_entity_id
+        trim_xml_ws(self.data.request.issuer_value().expect("validated issuer"))
     }
 
     /// Returns the resolved `AssertionConsumerService` location URL.
@@ -975,7 +1148,7 @@ mod test {
 
     #[cfg(feature = "sha1")]
     use super::UnverifiedAuthnRequest;
-    use super::VerifiedAuthnRequest;
+    use super::{RequestData, VerifiedAuthnRequest, VerifiedSignature};
 
     fn sample_verified_request(now: Timestamp) -> AuthnRequest {
         AuthnRequest {
@@ -995,11 +1168,16 @@ mod test {
         let signing_cert =
             Certificate::from_der(include_bytes!("../../test_vectors/sp_cert.der")).unwrap();
         VerifiedAuthnRequest {
-            request,
-            signing_cert,
-            signing_cert_index: Some(0),
-            raw_relay_state: None,
-            is_redirect: false,
+            data: RequestData {
+                request,
+                raw_relay_state: None,
+                is_redirect: false,
+            },
+            signature: VerifiedSignature {
+                cert: signing_cert,
+                metadata_index: None,
+            },
+            verified_sp_entity_id: None,
         }
     }
 
@@ -1093,7 +1271,7 @@ mod test {
         req_empty_id.id = "   ".to_owned();
         assert!(matches!(
             verified(req_empty_id).validate_at(&sp, dest, timing, now),
-            Err(Error::MissingRequestId)
+            Err(Error::InvalidRequestId)
         ));
 
         // Symmetric past tolerance: max_issue_delay (60s) + max_clock_skew (30s) = 90s.
@@ -1142,7 +1320,7 @@ mod test {
             .verify_with_cert(&cert, &policy)
             .expect("failed to verify authn request signature");
         assert_eq!(expected_verified.signing_cert(), &cert);
-        assert_eq!(expected_verified.signing_cert_index(), Some(0));
+        assert_eq!(expected_verified.signing_cert_index(), None);
         let verified_request_xml = expected_verified
             .to_xml()
             .expect("failed to serialize verified authn request");

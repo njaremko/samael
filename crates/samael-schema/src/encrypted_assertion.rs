@@ -1,29 +1,25 @@
-use std::collections::HashSet;
+use std::fmt;
 use std::io::Write;
 
-use quick_xml::Reader;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
-use samael_core::impl_xml_struct_deserialize;
+pub use samael_core::encryption::{EncryptionMethod, Mgf};
 use samael_core::key_info::KeyInfo;
 use samael_core::ns::{
-    DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, SAML_ASSERTION_NS, XML_DSIG_NS, XML_ENC_NS,
-    XML_ENC11_NS,
+    DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, SAML_ASSERTION_NS, XML_ENC_NS,
 };
-use samael_core::signature::DigestMethod;
 use samael_core::traits::{
-    AttrScratch, ParseError, ToXml, XmlWriteError, XmlWriter, find_subslice, is_doctype_read_error,
-    is_invalid_xml_comment, is_xml_whitespace, prepare_xml_str, push_opt_attr,
-    validate_xml_general_ref, validate_xml_pi, visit_valid_start_tag_attrs, write_all, write_opt,
-    write_text_element, write_text_elements,
+    IgnoredElement, ParseError, ToXml, XmlWriteError, XmlWriter,
+    deserialize_xml_strict_root_with_limits, push_opt_attr, push_xml_attr, set_unique_field,
+    write_all, write_opt, write_text_element,
 };
-use serde::Deserialize;
+use samael_core::{define_field_enum, impl_xml_struct_deserialize};
+use serde::{Deserialize, Deserializer, de};
 
 use crate::EncryptedKeyInfo;
 
 const NAME: &str = "saml2:EncryptedAssertion";
 const SCHEMA: (&str, &str) = ("xmlns:saml2", SAML_ASSERTION_NS);
 const XMLENC_SCHEMA: (&str, &str) = ("xmlns:xenc", XML_ENC_NS);
-const XMLENC11_SCHEMA: (&str, &str) = ("xmlns:xenc11", XML_ENC11_NS);
 
 /// Maximum number of `<xenc:EncryptedKey>` candidates accepted per `<saml2:EncryptedAssertion>`.
 pub const MAX_ENCRYPTED_KEYS: usize = 8;
@@ -32,41 +28,70 @@ fn cipher_method_pair<'a>(
     cipher_data: Option<&'a CipherData>,
     encryption_method: Option<&'a EncryptionMethod>,
 ) -> Option<(&'a CipherValue, &'a str)> {
-    cipher_data
-        .zip(encryption_method)
-        .and_then(|(cd, em)| cd.cipher_value.as_ref().zip(em.algorithm.as_deref()))
+    let cv = cipher_data?.cipher_value.as_ref()?;
+    let alg = encryption_method?.algorithm.as_str();
+    Some((cv, alg))
 }
 
 fn encrypted_key_pair(key: &EncryptedKey) -> Option<(&CipherValue, &str)> {
     cipher_method_pair(key.cipher_data.as_ref(), key.encryption_method.as_ref())
 }
 
-// Only consumed inside `visit_valid_start_tag_attrs`'s `on_xmlns` callback, which runs only
-// after `visit_valid_start_tag_attrs` validates `tag.name()` as a UTF-8 QName (no leading,
-// trailing, or multiple colons).
-fn split_qname(name: &[u8]) -> (Option<&[u8]>, &[u8]) {
-    match name.iter().position(|&b| b == b':') {
-        Some(idx) => (Some(&name[..idx]), &name[idx + 1..]),
-        None => (None, name),
-    }
+struct AssertionRootProbe {
+    has_direct_signature: bool,
 }
 
-fn ensure_inside_root(root_closed: bool, at_root_level: bool) -> Result<(), ParseError> {
-    if root_closed {
-        Err(ParseError::TrailingContent)
-    } else if at_root_level {
-        Err(ParseError::InvalidValue(
-            "unexpected node outside root element".to_owned(),
-        ))
-    } else {
-        Ok(())
+impl<'de> Deserialize<'de> for AssertionRootProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        define_field_enum! {
+            enum Field("an Assertion attribute or child element") {
+                "Signature" => Signature,
+            }
+        }
+
+        struct ProbeVisitor;
+
+        impl<'de> de::Visitor<'de> for ProbeVisitor {
+            type Value = AssertionRootProbe;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a SAML2 Assertion root element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut has_direct_signature = false;
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Signature => {
+                            has_direct_signature = true;
+                            let _ = map.next_value::<IgnoredElement>()?;
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(AssertionRootProbe {
+                    has_direct_signature,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("Assertion", &["Signature"], ProbeVisitor)
     }
 }
 
 /// Validates that `xml` contains exactly one SAML 2.0 `<Assertion>` root element
 /// with a valid XML 1.0 UTF-8 prolog (after stripping at most one leading UTF-8 BOM),
-/// no DTD, no duplicate or misplaced XML declaration, no trailing comment, and no
-/// non-whitespace text, PI, CDATA, or entity reference at depth 0.
+/// strict XML Namespaces 1.0 bindings, no DTD, no duplicate or misplaced XML declaration,
+/// and no trailing elements, comments, processing instructions, or non-whitespace content
+/// after the root element.
 ///
 /// Returns `Ok(true)` if and only if the root `<Assertion>` contains a direct-child
 /// `<Signature>` element in the XML Digital Signature namespace.
@@ -83,170 +108,15 @@ pub fn inspect_single_assertion_root_with_limits(
     max_depth: usize,
     max_nodes: u32,
 ) -> Result<bool, ParseError> {
-    let input = prepare_xml_str(xml)?;
-
-    let mut reader = Reader::from_str(input);
-    let mut root_seen = false;
-    let mut root_closed = false;
-    let mut decl_seen = false;
-    let mut seen_before_root = false;
-    let mut has_signature = false;
-    let mut elem_count: u32 = 0;
-    let mut dsig_prefixes: HashSet<Vec<u8>> = HashSet::new();
-    let mut xmlns_stack: Vec<usize> = Vec::new();
-    let mut in_scope_xmlns = 0usize;
-    let mut scratch = AttrScratch::default();
-
-    loop {
-        let prev_pos = reader.buffer_position() as usize;
-        let event = reader.read_event().map_err(|err| {
-            if is_doctype_read_error(input, prev_pos, &err) {
-                ParseError::DtdNotAllowed
-            } else {
-                ParseError::InvalidValue(err.to_string())
-            }
-        })?;
-        let is_empty = matches!(event, Event::Empty(_));
-        match event {
-            Event::Decl(_) => {
-                if root_closed {
-                    return Err(ParseError::TrailingContent);
-                }
-                if root_seen || decl_seen || seen_before_root {
-                    return Err(ParseError::InvalidXmlDeclaration(
-                        "duplicate or misplaced XML declaration".to_owned(),
-                    ));
-                }
-                decl_seen = true;
-            }
-            Event::DocType(_) => return Err(ParseError::DtdNotAllowed),
-            Event::Start(tag) | Event::Empty(tag) => {
-                if elem_count >= max_nodes {
-                    return Err(ParseError::MaxNodesExceeded { max: max_nodes });
-                }
-                elem_count += 1;
-                if root_closed {
-                    return Err(ParseError::TrailingContent);
-                }
-                let depth = xmlns_stack.len();
-                if depth >= max_depth {
-                    return Err(ParseError::MaxDepthExceeded { max: max_depth });
-                }
-                let tag_name = tag.name();
-                let (raw_prefix, raw_local) = split_qname(tag_name.as_ref());
-                let prefix_key = raw_prefix.unwrap_or(b"");
-                let is_root = !root_seen;
-                let is_assertion_local = is_root && raw_local == b"Assertion";
-                let check_sig = depth == 1 && !has_signature && raw_local == b"Signature";
-                let mut is_saml_assertion = false;
-                let mut own_sig_binding = None;
-                let (_, own) = visit_valid_start_tag_attrs(
-                    &tag,
-                    in_scope_xmlns,
-                    &mut scratch,
-                    |xmlns_prefix, uri| {
-                        let key = xmlns_prefix.unwrap_or("").as_bytes();
-                        let uri = uri.as_ref();
-                        if is_assertion_local {
-                            if key == prefix_key && uri == SAML_ASSERTION_NS {
-                                is_saml_assertion = true;
-                            }
-                            if !is_empty && uri == XML_DSIG_NS {
-                                dsig_prefixes.insert(key.to_vec());
-                            }
-                        } else if check_sig && key == prefix_key {
-                            own_sig_binding = Some(uri == XML_DSIG_NS);
-                        }
-                        Ok(())
-                    },
-                    |_, _, _| Ok(()),
-                )?;
-                if is_root {
-                    if !is_saml_assertion {
-                        return Err(ParseError::InvalidValue(
-                            "root element must be a SAML 2.0 Assertion".to_owned(),
-                        ));
-                    }
-                    root_seen = true;
-                    if is_empty {
-                        root_closed = true;
-                    }
-                } else if check_sig
-                    && own_sig_binding.unwrap_or_else(|| dsig_prefixes.contains(prefix_key))
-                {
-                    has_signature = true;
-                }
-                if !is_empty {
-                    xmlns_stack.push(own);
-                    in_scope_xmlns += own;
-                }
-            }
-            Event::End(_) => {
-                let Some(own) = xmlns_stack.pop() else {
-                    return Err(if root_closed {
-                        ParseError::TrailingContent
-                    } else {
-                        ParseError::InvalidValue("unexpected closing XML tag".to_owned())
-                    });
-                };
-                in_scope_xmlns -= own;
-                if xmlns_stack.is_empty() {
-                    root_closed = true;
-                }
-            }
-            Event::Text(text) => {
-                if find_subslice(text.as_ref(), b"]]>").is_some() {
-                    return Err(ParseError::InvalidValue(
-                        "literal ']]>' is not allowed in XML text".to_owned(),
-                    ));
-                }
-                if xmlns_stack.is_empty() {
-                    if !is_xml_whitespace(text.as_ref()) {
-                        return Err(if root_closed {
-                            ParseError::TrailingContent
-                        } else {
-                            ParseError::InvalidValue(
-                                "unexpected text before root element".to_owned(),
-                            )
-                        });
-                    }
-                    seen_before_root = true;
-                }
-            }
-            Event::Comment(comment) => {
-                if is_invalid_xml_comment(comment.as_ref()) {
-                    return Err(ParseError::InvalidValue(
-                        "invalid '--' or trailing '-' in XML comment".to_owned(),
-                    ));
-                }
-                if !root_seen {
-                    seen_before_root = true;
-                } else if root_closed {
-                    return Err(ParseError::TrailingContent);
-                }
-            }
-            Event::PI(pi) => {
-                validate_xml_pi(pi.as_ref())?;
-                ensure_inside_root(root_closed, xmlns_stack.is_empty())?;
-            }
-            Event::GeneralRef(r) => {
-                ensure_inside_root(root_closed, xmlns_stack.is_empty())?;
-                validate_xml_general_ref(r.as_ref())?;
-            }
-            Event::CData(_) => {
-                ensure_inside_root(root_closed, xmlns_stack.is_empty())?;
-            }
-            Event::Eof => {
-                return if root_seen && root_closed && xmlns_stack.is_empty() {
-                    Ok(has_signature)
-                } else {
-                    Err(ParseError::InvalidValue(
-                        "expected a complete SAML 2.0 Assertion root element".to_owned(),
-                    ))
-                };
-            }
-        }
-    }
+    let probe: AssertionRootProbe = deserialize_xml_strict_root_with_limits(
+        xml,
+        &["Assertion"],
+        SAML_ASSERTION_NS,
+        max_depth,
+        max_nodes,
+        false,
+    )?;
+    Ok(probe.has_direct_signature)
 }
 
 /// SAML 2.0 `<saml2:EncryptedAssertion>` element wrapping an encrypted assertion and transport keys.
@@ -255,7 +125,7 @@ pub struct EncryptedAssertion {
     /// Encrypted assertion payload (`<xenc:EncryptedData>`).
     pub data: Option<EncryptedData>,
     /// Sibling `<xenc:EncryptedKey>` elements carrying the wrapped content encryption key.
-    pub encrypted_key: Vec<EncryptedKey>,
+    pub encrypted_keys: Vec<EncryptedKey>,
 }
 
 impl_xml_struct_deserialize! {
@@ -267,7 +137,7 @@ impl_xml_struct_deserialize! {
             "EncryptedData" => data,
         }
         vec {
-            "EncryptedKey" => encrypted_key [max = MAX_ENCRYPTED_KEYS],
+            "EncryptedKey" => encrypted_keys [max = MAX_ENCRYPTED_KEYS],
         }
     }
 }
@@ -279,7 +149,7 @@ impl EncryptedAssertion {
         self.data
             .as_ref()
             .and_then(|ed| ed.key_info())
-            .or_else(|| self.encrypted_key.iter().find_map(encrypted_key_pair))
+            .or_else(|| self.encrypted_keys.iter().find_map(encrypted_key_pair))
     }
 
     /// Returns the encrypted payload's [`CipherValue`] and content encryption algorithm URI.
@@ -294,22 +164,24 @@ impl EncryptedAssertion {
         self.data
             .as_ref()
             .and_then(|ed| ed.encryption_method.as_ref())
-            .and_then(|em| em.algorithm.as_deref())
+            .map(|em| em.algorithm.as_str())
     }
 }
 
 impl ToXml for EncryptedAssertion {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let Some(data) = &self.data else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "EncryptedAssertion requires EncryptedData",
+            ));
+        };
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
 
-        writer.inner_mut().write_event(Event::Start(root))?;
-        write_opt(writer, self.data.as_ref())?;
-        write_all(writer, &self.encrypted_key)?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::Start(root))?;
+        data.write_xml(writer)?;
+        write_all(writer, &self.encrypted_keys)?;
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
@@ -351,7 +223,7 @@ impl EncryptedData {
     pub fn key_info(&self) -> Option<(&CipherValue, &str)> {
         self.key_info
             .as_ref()
-            .and_then(|k| k.encrypted_key.iter().find_map(encrypted_key_pair))
+            .and_then(|k| k.encrypted_keys.iter().find_map(encrypted_key_pair))
     }
 
     /// Returns this element's [`CipherValue`] and content encryption algorithm URI, if both are present.
@@ -363,86 +235,21 @@ impl EncryptedData {
 
 impl ToXml for EncryptedData {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let Some(cipher_data) = &self.cipher_data else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "EncryptedData requires CipherData",
+            ));
+        };
         let mut root = BytesStart::new(ED_NAME);
         root.push_attribute(XMLENC_SCHEMA);
         push_opt_attr(&mut root, "Id", self.id.as_deref());
         push_opt_attr(&mut root, "Type", self.ty.as_deref());
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_opt(writer, self.encryption_method.as_ref())?;
         write_opt(writer, self.key_info.as_ref())?;
-        write_opt(writer, self.cipher_data.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(ED_NAME)))?;
-        Ok(())
-    }
-}
-
-const MGF_NAME: &str = "xenc11:MGF";
-
-/// XML-Enc 1.1 `<xenc11:MGF>` element specifying the RSA-OAEP mask generation function.
-#[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub struct Mgf {
-    /// Mask generation function algorithm URI (`Algorithm`).
-    #[serde(rename = "@Algorithm")]
-    pub algorithm: String,
-}
-
-impl ToXml for Mgf {
-    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let mut root = BytesStart::new(MGF_NAME);
-        root.push_attribute(XMLENC11_SCHEMA);
-        root.push_attribute(("Algorithm", self.algorithm.as_str()));
-        writer.inner_mut().write_event(Event::Empty(root))?;
-        Ok(())
-    }
-}
-
-const EM_NAME: &str = "xenc:EncryptionMethod";
-const OAEP_PARAMS_NAME: &str = "xenc:OAEPparams";
-
-/// XML-Enc `<xenc:EncryptionMethod>` element describing an encryption algorithm and parameters.
-#[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub struct EncryptionMethod {
-    /// Encryption algorithm URI (`Algorithm`).
-    #[serde(rename = "@Algorithm")]
-    pub algorithm: Option<String>,
-    /// Digest algorithm used with RSA-OAEP key transport (`<ds:DigestMethod>`).
-    #[serde(rename = "DigestMethod")]
-    pub digest_method: Option<DigestMethod>,
-    /// Optional base64-encoded RSA-OAEP encoding parameters (`<xenc:OAEPparams>`).
-    #[serde(rename = "OAEPparams")]
-    pub oaep_params: Option<String>,
-    /// Optional XML-Enc 1.1 mask generation function for RSA-OAEP (`<xenc11:MGF>`).
-    #[serde(rename = "MGF")]
-    pub mgf: Option<Mgf>,
-}
-
-impl ToXml for EncryptionMethod {
-    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let mut root = BytesStart::new(EM_NAME);
-        root.push_attribute(XMLENC_SCHEMA);
-        if self.digest_method.is_some() {
-            root.push_attribute(("xmlns:ds", XML_DSIG_NS));
-        }
-        push_opt_attr(&mut root, "Algorithm", self.algorithm.as_deref());
-
-        writer.inner_mut().write_event(Event::Start(root))?;
-
-        // XML-Enc XSD EncryptionMethodType order: KeySize?, xenc:OAEPparams?, ##other*.
-        write_text_elements(
-            writer.inner_mut(),
-            OAEP_PARAMS_NAME,
-            self.oaep_params.as_slice(),
-        )?;
-        write_opt(writer, self.digest_method.as_ref())?;
-        write_opt(writer, self.mgf.as_ref())?;
-
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(EM_NAME)))?;
-        Ok(())
+        cipher_data.write_xml(writer)?;
+        writer.write_event(Event::End(BytesEnd::new(ED_NAME)))
     }
 }
 
@@ -458,15 +265,17 @@ pub struct CipherData {
 
 impl ToXml for CipherData {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let Some(cipher_value) = &self.cipher_value else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "CipherData requires CipherValue",
+            ));
+        };
         let mut root = BytesStart::new(CD_NAME);
         root.push_attribute(XMLENC_SCHEMA);
 
-        writer.inner_mut().write_event(Event::Start(root))?;
-        write_opt(writer, self.cipher_value.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(CD_NAME)))?;
-        Ok(())
+        writer.write_event(Event::Start(root))?;
+        cipher_value.write_xml(writer)?;
+        writer.write_event(Event::End(BytesEnd::new(CD_NAME)))
     }
 }
 
@@ -482,7 +291,167 @@ pub struct CipherValue {
 
 impl ToXml for CipherValue {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        write_text_element(writer.inner_mut(), CV_NAME, &self.value)
+        write_text_element(writer, CV_NAME, &self.value)
+    }
+}
+
+const REFERENCE_LIST_NAME: &str = "xenc:ReferenceList";
+const DATA_REFERENCE_NAME: &str = "xenc:DataReference";
+
+/// XML-Enc `<xenc:ReferenceList>` element identifying encrypted data associated with an
+/// [`EncryptedKey`].
+#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ReferenceList {
+    /// Target URIs from `<xenc:DataReference URI="..."/>` entries.
+    pub data_references: Vec<String>,
+    /// Whether unsupported reference entries (such as `<xenc:KeyReference>` or extension
+    /// child elements inside `<xenc:DataReference>`) were encountered during deserialization.
+    ///
+    /// When `true`, [`ToXml`] returns [`XmlWriteError::UnsupportedContent`].
+    pub has_unsupported_references: bool,
+}
+
+impl<'de> Deserialize<'de> for ReferenceList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DataReference {
+            uri: String,
+            has_children: bool,
+        }
+
+        impl<'de> Deserialize<'de> for DataReference {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                define_field_enum! {
+                    enum Field("a DataReference attribute or child element") {
+                        variants { Uri, ChildElement, Ignore }
+                        match {
+                            "@URI" => Field::Uri,
+                            "$text" | "$value" => Field::Ignore,
+                            other if other.starts_with('@') => Field::Ignore,
+                            _ => Field::ChildElement,
+                        }
+                    }
+                }
+
+                struct DataRefVisitor;
+
+                impl<'de> de::Visitor<'de> for DataRefVisitor {
+                    type Value = DataReference;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("an XML-Enc DataReference element")
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: de::MapAccess<'de>,
+                    {
+                        let mut uri: Option<String> = None;
+                        let mut has_children = false;
+                        while let Some(field) = map.next_key::<Field>()? {
+                            match field {
+                                Field::Uri => set_unique_field(&mut uri, &mut map, "@URI")?,
+                                Field::ChildElement => {
+                                    has_children = true;
+                                    let _ = map.next_value::<IgnoredElement>()?;
+                                }
+                                Field::Ignore => {
+                                    let _ = map.next_value::<de::IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        let uri = uri.ok_or_else(|| de::Error::missing_field("@URI"))?;
+                        Ok(DataReference { uri, has_children })
+                    }
+                }
+
+                deserializer.deserialize_struct("DataReference", &["@URI"], DataRefVisitor)
+            }
+        }
+
+        define_field_enum! {
+            enum Field("a ReferenceList child element") {
+                variants { DataReference, UnsupportedElement, Ignore }
+                match {
+                    "DataReference" => Field::DataReference,
+                    "$text" | "$value" => Field::Ignore,
+                    other if other.starts_with('@') => Field::Ignore,
+                    _ => Field::UnsupportedElement,
+                }
+            }
+        }
+
+        struct ReferenceListVisitor;
+
+        impl<'de> de::Visitor<'de> for ReferenceListVisitor {
+            type Value = ReferenceList;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an XML-Enc ReferenceList element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut data_references = Vec::new();
+                let mut has_unsupported_references = false;
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::DataReference => {
+                            let dr = map.next_value::<DataReference>()?;
+                            data_references.push(dr.uri);
+                            has_unsupported_references |= dr.has_children;
+                        }
+                        Field::UnsupportedElement => {
+                            has_unsupported_references = true;
+                            let _ = map.next_value::<IgnoredElement>()?;
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                if data_references.is_empty() && !has_unsupported_references {
+                    return Err(de::Error::custom(
+                        "ReferenceList must contain at least one DataReference or KeyReference",
+                    ));
+                }
+                Ok(ReferenceList {
+                    data_references,
+                    has_unsupported_references,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("ReferenceList", &["DataReference"], ReferenceListVisitor)
+    }
+}
+
+impl ToXml for ReferenceList {
+    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.has_unsupported_references {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ReferenceList contains unsupported reference elements",
+            ));
+        }
+        if self.data_references.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ReferenceList requires at least one DataReference",
+            ));
+        }
+        writer.write_event(Event::Start(BytesStart::new(REFERENCE_LIST_NAME)))?;
+        for uri in &self.data_references {
+            let mut elem = BytesStart::new(DATA_REFERENCE_NAME);
+            push_xml_attr(&mut elem, "URI", uri);
+            writer.write_event(Event::Empty(elem))?;
+        }
+        writer.write_event(Event::End(BytesEnd::new(REFERENCE_LIST_NAME)))
     }
 }
 
@@ -506,29 +475,36 @@ pub struct EncryptedKey {
     /// Container holding the wrapped key ciphertext (`<xenc:CipherData>`).
     #[serde(rename = "CipherData")]
     pub cipher_data: Option<CipherData>,
+    /// Optional list of encrypted data references wrapped with this key (`<xenc:ReferenceList>`).
+    #[serde(rename = "ReferenceList")]
+    pub reference_list: Option<ReferenceList>,
 }
 
 impl ToXml for EncryptedKey {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let Some(cipher_data) = &self.cipher_data else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "EncryptedKey requires CipherData",
+            ));
+        };
         let mut root = BytesStart::new(EK_NAME);
         root.push_attribute(XMLENC_SCHEMA);
         push_opt_attr(&mut root, "Id", self.id.as_deref());
         push_opt_attr(&mut root, "Recipient", self.recipient.as_deref());
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_opt(writer, self.encryption_method.as_ref())?;
         write_opt(writer, self.key_info.as_ref())?;
-        write_opt(writer, self.cipher_data.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(EK_NAME)))?;
-        Ok(())
+        cipher_data.write_xml(writer)?;
+        write_opt(writer, self.reference_list.as_ref())?;
+        writer.write_event(Event::End(BytesEnd::new(EK_NAME)))
     }
 }
 
 #[cfg(test)]
 mod test {
-    use samael_core::algorithms::{AlgorithmUri, DigestAlgorithm};
+    use samael_core::algorithms::{AlgorithmUri, DigestAlgorithm, MgfAlgorithm};
+    use samael_core::ns::XML_DSIG_NS;
     use samael_core::traits::{assert_strict_namespaces, deserialize_xml};
 
     use super::*;
@@ -536,13 +512,12 @@ mod test {
 
     #[test]
     fn test_encrypted_assertion_key_info() {
-        let response_xml = include_str!(concat!(
+        let response: Response = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../test_vectors/response_encrypted.xml",
-        ));
-        let response: Response = response_xml
-            .parse()
-            .expect("failed to parse response_encrypted.xml");
+        ))
+        .parse()
+        .expect("failed to parse response_encrypted.xml");
 
         let encrypted_assertion = response
             .encrypted_assertion
@@ -576,6 +551,9 @@ mod test {
       <xenc11:MGF Algorithm="http://www.w3.org/2009/xmlenc11#mgf1sha256"/>
     </xenc:EncryptionMethod>
     <xenc:CipherData><xenc:CipherValue>BBBB</xenc:CipherValue></xenc:CipherData>
+    <xenc:ReferenceList>
+      <xenc:DataReference URI="#ed1"/>
+    </xenc:ReferenceList>
   </xenc:EncryptedKey>
   <xenc:EncryptedKey Id="k2">
     <xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>
@@ -585,8 +563,8 @@ mod test {
 "##;
         let parsed: EncryptedAssertion =
             deserialize_xml(xml).expect("failed to parse EncryptedAssertion");
-        assert_eq!(parsed.encrypted_key.len(), 2);
-        let em = parsed.encrypted_key[0].encryption_method.as_ref().unwrap();
+        assert_eq!(parsed.encrypted_keys.len(), 2);
+        let em = parsed.encrypted_keys[0].encryption_method.as_ref().unwrap();
         assert_eq!(
             em.digest_method.as_ref().map(|dm| &dm.algorithm),
             Some(&AlgorithmUri::Known(DigestAlgorithm::Sha256))
@@ -597,8 +575,19 @@ mod test {
         );
         assert_eq!(em.oaep_params.as_deref(), Some("cGFyYW1z"));
         assert_eq!(
-            em.mgf.as_ref().map(|m| m.algorithm.as_str()),
+            em.mgf.as_ref().map(|m| &m.algorithm),
+            Some(&AlgorithmUri::Known(MgfAlgorithm::Mgf1Sha256))
+        );
+        assert_eq!(
+            em.mgf.as_ref().map(|m| m.algorithm.uri()),
             Some("http://www.w3.org/2009/xmlenc11#mgf1sha256")
+        );
+        assert_eq!(
+            parsed.encrypted_keys[0].reference_list,
+            Some(ReferenceList {
+                data_references: vec!["#ed1".to_owned()],
+                has_unsupported_references: false,
+            })
         );
 
         let serialized = parsed
@@ -615,6 +604,17 @@ mod test {
             oaep_pos < digest_pos && digest_pos < mgf_pos,
             "xenc:OAEPparams must precede ds:DigestMethod and xenc11:MGF per XML-Enc XSD"
         );
+        let k1_cipher_pos = serialized
+            .find("<xenc:CipherValue>BBBB</xenc:CipherValue>")
+            .expect("missing k1 CipherValue");
+        let ref_list_pos = serialized
+            .find("<xenc:ReferenceList>")
+            .expect("missing xenc:ReferenceList");
+        assert!(
+            k1_cipher_pos < ref_list_pos,
+            "xenc:ReferenceList must follow xenc:CipherData per XML-Enc XSD"
+        );
+        assert!(serialized.contains(r##"<xenc:DataReference URI="#ed1"/>"##));
         assert!(serialized.contains(r#"xmlns:ds="http://www.w3.org/2000/09/xmldsig#""#));
         assert_strict_namespaces(&serialized);
         let reparsed: EncryptedAssertion =
@@ -628,9 +628,58 @@ mod test {
             interleaved.data.as_ref().and_then(|d| d.id.as_deref()),
             Some("ed1")
         );
-        assert_eq!(interleaved.encrypted_key.len(), 2);
-        assert_eq!(interleaved.encrypted_key[0].id.as_deref(), Some("k1"));
-        assert_eq!(interleaved.encrypted_key[1].id.as_deref(), Some("k2"));
+        assert_eq!(interleaved.encrypted_keys.len(), 2);
+        assert_eq!(interleaved.encrypted_keys[0].id.as_deref(), Some("k1"));
+        assert_eq!(interleaved.encrypted_keys[1].id.as_deref(), Some("k2"));
+    }
+
+    #[test]
+    fn test_reference_list_unsupported_and_invalid_cases() {
+        let key_ref_xml = r##"<xenc:EncryptedKey xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"><xenc:CipherData><xenc:CipherValue>AA</xenc:CipherValue></xenc:CipherData><xenc:ReferenceList><xenc:DataReference URI="#ed1"/><xenc:KeyReference URI="#ek2"/></xenc:ReferenceList></xenc:EncryptedKey>"##;
+        let parsed: EncryptedKey = deserialize_xml(key_ref_xml).unwrap();
+        assert_eq!(
+            parsed.reference_list,
+            Some(ReferenceList {
+                data_references: vec!["#ed1".to_owned()],
+                has_unsupported_references: true,
+            })
+        );
+        assert!(matches!(
+            parsed.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ReferenceList contains unsupported reference elements"
+            ))
+        ));
+
+        let ext_child_xml = r##"<xenc:ReferenceList xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" xmlns:ext="urn:ext"><xenc:DataReference URI="#ed1"><ext:Extra/></xenc:DataReference></xenc:ReferenceList>"##;
+        let ext_parsed: ReferenceList = deserialize_xml(ext_child_xml).unwrap();
+        assert_eq!(ext_parsed.data_references, vec!["#ed1"]);
+        assert!(ext_parsed.has_unsupported_references);
+        assert!(matches!(
+            ext_parsed.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ReferenceList contains unsupported reference elements"
+            ))
+        ));
+
+        assert!(matches!(
+            deserialize_xml::<ReferenceList>(
+                r#"<xenc:ReferenceList xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"/>"#
+            ),
+            Err(ParseError::Xml(_))
+        ));
+        assert!(matches!(
+            deserialize_xml::<ReferenceList>(
+                r#"<xenc:ReferenceList xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"><xenc:DataReference/></xenc:ReferenceList>"#
+            ),
+            Err(ParseError::Xml(ref msg)) if msg.contains("missing field `@URI`")
+        ));
+        assert!(matches!(
+            ReferenceList::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ReferenceList requires at least one DataReference"
+            ))
+        ));
     }
 
     #[test]
@@ -656,7 +705,7 @@ mod test {
             r#"<saml2:EncryptedAssertion xmlns:saml2="{SAML_ASSERTION_NS}" xmlns:xenc="{XML_ENC_NS}">{keys_ok}</saml2:EncryptedAssertion>"#
         );
         let parsed: EncryptedAssertion = deserialize_xml(&ok_xml).unwrap();
-        assert_eq!(parsed.encrypted_key.len(), MAX_ENCRYPTED_KEYS);
+        assert_eq!(parsed.encrypted_keys.len(), MAX_ENCRYPTED_KEYS);
         assert_eq!(parsed.xml_size_hint(), 1024);
 
         let keys_over = "<xenc:EncryptedKey/>".repeat(MAX_ENCRYPTED_KEYS + 1);
@@ -677,9 +726,81 @@ mod test {
                 }),
                 ..EncryptedData::default()
             }),
-            encrypted_key: Vec::new(),
+            encrypted_keys: Vec::new(),
         };
         assert_eq!(large.xml_size_hint(), 1024 * 1024);
+    }
+
+    #[test]
+    fn test_xmlenc_serialization_rejects_missing_required_children() {
+        assert!(matches!(
+            EncryptedAssertion::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "EncryptedAssertion requires EncryptedData"
+            ))
+        ));
+        assert!(matches!(
+            EncryptedData::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "EncryptedData requires CipherData"
+            ))
+        ));
+        assert!(matches!(
+            EncryptedKey::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "EncryptedKey requires CipherData"
+            ))
+        ));
+        assert!(matches!(
+            CipherData::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "CipherData requires CipherValue"
+            ))
+        ));
+
+        let ed_missing_cv = EncryptedData {
+            cipher_data: Some(CipherData::default()),
+            ..EncryptedData::default()
+        };
+        assert!(matches!(
+            ed_missing_cv.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "CipherData requires CipherValue"
+            ))
+        ));
+
+        let ea_with_incomplete_key = EncryptedAssertion {
+            data: Some(EncryptedData {
+                cipher_data: Some(CipherData {
+                    cipher_value: Some(CipherValue {
+                        value: "AA==".to_owned(),
+                    }),
+                }),
+                ..EncryptedData::default()
+            }),
+            encrypted_keys: vec![EncryptedKey::default()],
+        };
+        assert!(matches!(
+            ea_with_incomplete_key.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "EncryptedKey requires CipherData"
+            ))
+        ));
+
+        let ref_list = ReferenceList {
+            data_references: vec!["#ed\t1\n\r".to_owned()],
+            has_unsupported_references: false,
+        };
+        let xml = ref_list.to_xml().unwrap();
+        let with_ns = xml.replacen(
+            "<xenc:ReferenceList>",
+            &format!(r#"<xenc:ReferenceList xmlns:xenc="{XML_ENC_NS}">"#),
+            1,
+        );
+        assert_eq!(
+            deserialize_xml::<ReferenceList>(&with_ns).unwrap(),
+            ref_list
+        );
     }
 
     #[test]
@@ -743,13 +864,13 @@ mod test {
             Err(ParseError::TrailingContent)
         ));
 
+        // Valid XML 1.0 prolog PIs are permitted per XML 1.0 §2.8, while trailing PIs remain rejected.
+        assert!(!inspect_single_assertion_root(&format!("<?pi?>{valid}")).unwrap());
+
         for case in [
-            "",
             "<Assertion/>",
             r#"<saml:Assertion xmlns:saml="urn:evil"/>"#,
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"/>"#,
-            &format!("<?pi?>{valid}"),
-            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">"#,
         ] {
             assert!(
                 matches!(
@@ -757,6 +878,15 @@ mod test {
                     Err(ParseError::InvalidValue(_))
                 ),
                 "expected InvalidValue for: {case}"
+            );
+        }
+        for case in [
+            "",
+            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">"#,
+        ] {
+            assert!(
+                matches!(inspect_single_assertion_root(case), Err(ParseError::Xml(_))),
+                "expected Xml error for: {case}"
             );
         }
         for case in [
@@ -837,7 +967,13 @@ mod test {
         let default_unbound_sig = r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns="http://www.w3.org/2000/09/xmldsig#"><Signature xmlns=""/></saml:Assertion>"#;
         assert!(!inspect_single_assertion_root(default_unbound_sig).unwrap());
 
-        let wrong_prefix_sig = r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><other:Signature/></saml:Assertion>"#;
+        let unbound_prefix_sig = r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><other:Signature/></saml:Assertion>"#;
+        assert!(matches!(
+            inspect_single_assertion_root(unbound_prefix_sig),
+            Err(ParseError::InvalidValue(_))
+        ));
+
+        let wrong_prefix_sig = r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:other="urn:other"><other:Signature/></saml:Assertion>"#;
         assert!(!inspect_single_assertion_root(wrong_prefix_sig).unwrap());
 
         let inherited_default_ns_sig = r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns="http://www.w3.org/2000/09/xmldsig#"><Signature/></saml:Assertion>"#;
@@ -1001,8 +1137,10 @@ mod test {
     #[test]
     fn test_inspect_single_assertion_root_many_shared_prefix_xmlns() {
         let base = "a".repeat(64);
-        let mut xml = format!(r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}""#);
-        for i in 0..255 {
+        let mut xml = format!(
+            r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}" xmlns:{base}_miss="urn:other""#
+        );
+        for i in 0..254 {
             xml.push_str(&format!(r#" xmlns:{base}_{i}="{XML_DSIG_NS}""#));
         }
         xml.push('>');
@@ -1014,7 +1152,7 @@ mod test {
 
         let hit = xml.replace(
             "</saml:Assertion>",
-            &format!("<{base}_254:Signature/></saml:Assertion>"),
+            &format!("<{base}_253:Signature/></saml:Assertion>"),
         );
         assert!(inspect_single_assertion_root(&hit).unwrap());
     }
@@ -1096,6 +1234,7 @@ mod test {
         use hegel::TestCase;
         use hegel::generators as gs;
         use samael_core::ns::{SAML_ASSERTION_NS, XML_DSIG_NS};
+        use samael_core::traits::ParseError;
 
         use super::inspect_single_assertion_root;
         use crate::test::props::draw_xml_like_string;
@@ -1222,6 +1361,7 @@ mod test {
             xml.push('>');
 
             let mut expected_has_sig = false;
+            let mut has_unbound_prefix = false;
             for child in &children {
                 let local = if child.is_signature {
                     "Signature"
@@ -1256,6 +1396,9 @@ mod test {
                         xml.push_str(&format!(r#" xmlns:{}="{uri}""#, child.prefix));
                     }
                 }
+                if !child.prefix.is_empty() && resolved.is_none() {
+                    has_unbound_prefix = true;
+                }
                 if child.is_signature && resolved == Some(XML_DSIG_NS) {
                     expected_has_sig = true;
                 }
@@ -1275,9 +1418,19 @@ mod test {
 
             xml.push_str(&format!("</{root_tag}>"));
 
-            let actual = inspect_single_assertion_root(&xml)
-                .unwrap_or_else(|err| panic!("unexpected error for {xml}: {err}"));
-            assert_eq!(actual, expected_has_sig, "xml: {xml}");
+            let actual = inspect_single_assertion_root(&xml);
+            if has_unbound_prefix {
+                assert!(
+                    matches!(actual, Err(ParseError::InvalidValue(_))),
+                    "expected InvalidValue for unbound prefix in xml: {xml}, got {actual:?}"
+                );
+            } else {
+                assert_eq!(
+                    actual.unwrap_or_else(|err| panic!("unexpected error for {xml}: {err}")),
+                    expected_has_sig,
+                    "xml: {xml}"
+                );
+            }
         }
     }
 }

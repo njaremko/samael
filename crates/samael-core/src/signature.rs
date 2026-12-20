@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use serde::Deserialize;
 
 use crate::algorithms::{AlgorithmUri, C14nAlgorithm, DigestAlgorithm, SignatureAlgorithm};
@@ -11,7 +11,8 @@ use crate::impl_xml_struct_deserialize;
 use crate::key_info::{KeyInfo, X509Data};
 use crate::ns::{TRANSFORM_ENVELOPED, XML_DSIG_NS, XML_EXC_C14N_NS};
 use crate::traits::{
-    ToXml, XmlWriteError, XmlWriter, push_opt_attr, write_all, write_opt, write_text_element,
+    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_xml_attr, write_all, write_opt,
+    write_text_element, write_xml_text,
 };
 
 const NAME: &str = "ds:Signature";
@@ -66,14 +67,14 @@ impl Signature {
             signed_info: SignedInfo {
                 id: None,
                 canonicalization_method: CanonicalizationMethod {
-                    algorithm: excl_c14n.to_owned(),
+                    algorithm: AlgorithmUri::Known(C14nAlgorithm::Exclusive),
                     inclusive_namespaces: None,
                 },
                 signature_method: SignatureMethod {
                     algorithm: AlgorithmUri::Known(sig_alg),
                     hmac_output_length: None,
                 },
-                reference: vec![Reference {
+                references: vec![Reference {
                     transforms: Some(Transforms {
                         transforms: vec![
                             Transform {
@@ -138,14 +139,11 @@ impl ToXml for Signature {
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
         push_opt_attr(&mut root, "Id", self.id.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         self.signed_info.write_xml(writer)?;
         self.signature_value.write_xml(writer)?;
         write_opt(writer, self.key_info.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
@@ -161,22 +159,20 @@ pub struct SignatureValue {
     /// Optional XML `Id` attribute identifying this `<ds:SignatureValue>` element.
     #[serde(rename = "@Id")]
     pub id: Option<String>,
-    /// Base64-encoded signature bytes, or `None` in an unsigned template or an empty or XML-whitespace-only element.
+    /// Base64-encoded signature bytes, or `None` in an unsigned template or an empty element.
     #[serde(rename = "$value")]
     pub base64_content: Option<String>,
 }
 
 impl ToXml for SignatureValue {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(SIGNATURE_VALUE_NAME);
         push_opt_attr(&mut root, "Id", self.id.as_deref());
         writer.write_event(Event::Start(root))?;
         if let Some(base64_content) = &self.base64_content {
-            writer.write_event(Event::Text(BytesText::new(base64_content)))?;
+            write_xml_text(writer, base64_content)?;
         }
-        writer.write_event(Event::End(BytesEnd::new(SIGNATURE_VALUE_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(SIGNATURE_VALUE_NAME)))
     }
 }
 
@@ -192,7 +188,7 @@ pub struct SignedInfo {
     /// Child `<ds:SignatureMethod>` identifying the signature algorithm.
     pub signature_method: SignatureMethod,
     /// One or more child `<ds:Reference>` elements identifying signed resources and digests.
-    pub reference: Vec<Reference>,
+    pub references: Vec<Reference>,
 }
 
 impl_xml_struct_deserialize! {
@@ -205,23 +201,25 @@ impl_xml_struct_deserialize! {
             "@Id" => id,
         }
         non_empty_vec {
-            "Reference" => reference,
+            "Reference" => references,
         }
     }
 }
 
 impl ToXml for SignedInfo {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.references.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "SignedInfo requires at least one Reference",
+            ));
+        }
         let mut root = BytesStart::new(SIGNED_INFO_NAME);
         push_opt_attr(&mut root, "Id", self.id.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         self.canonicalization_method.write_xml(writer)?;
         self.signature_method.write_xml(writer)?;
-        write_all(writer, &self.reference)?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(SIGNED_INFO_NAME)))?;
-        Ok(())
+        write_all(writer, &self.references)?;
+        writer.write_event(Event::End(BytesEnd::new(SIGNED_INFO_NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
@@ -241,12 +239,10 @@ pub struct InclusiveNamespaces {
 
 impl ToXml for InclusiveNamespaces {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(INCLUSIVE_NAMESPACES_NAME);
         root.push_attribute(("xmlns:ec", XML_EXC_C14N_NS));
-        root.push_attribute(("PrefixList", self.prefix_list.as_str()));
-        writer.write_event(Event::Empty(root))?;
-        Ok(())
+        push_xml_attr(&mut root, "PrefixList", self.prefix_list.as_str());
+        writer.write_event(Event::Empty(root))
     }
 }
 
@@ -255,9 +251,9 @@ const CANONICALIZATION_METHOD: &str = "ds:CanonicalizationMethod";
 /// XMLDSig `<ds:CanonicalizationMethod>` element specifying the XML canonicalization algorithm.
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct CanonicalizationMethod {
-    /// Canonicalization algorithm URI from the `Algorithm` attribute.
+    /// Canonicalization algorithm URI from the `Algorithm` attribute (known or preserved verbatim).
     #[serde(rename = "@Algorithm")]
-    pub algorithm: String,
+    pub algorithm: AlgorithmUri<C14nAlgorithm>,
     /// Optional child `<ec:InclusiveNamespaces>` parameter for Exclusive C14N.
     #[serde(rename = "InclusiveNamespaces")]
     pub inclusive_namespaces: Option<InclusiveNamespaces>,
@@ -266,17 +262,14 @@ pub struct CanonicalizationMethod {
 impl ToXml for CanonicalizationMethod {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(CANONICALIZATION_METHOD);
-        root.push_attribute(("Algorithm", self.algorithm.as_str()));
+        push_xml_attr(&mut root, "Algorithm", self.algorithm.uri());
         if let Some(inclusive_namespaces) = &self.inclusive_namespaces {
-            writer.inner_mut().write_event(Event::Start(root))?;
+            writer.write_event(Event::Start(root))?;
             inclusive_namespaces.write_xml(writer)?;
-            writer
-                .inner_mut()
-                .write_event(Event::End(BytesEnd::new(CANONICALIZATION_METHOD)))?;
+            writer.write_event(Event::End(BytesEnd::new(CANONICALIZATION_METHOD)))
         } else {
-            writer.inner_mut().write_event(Event::Empty(root))?;
+            writer.write_event(Event::Empty(root))
         }
-        Ok(())
     }
 }
 
@@ -291,14 +284,13 @@ pub struct SignatureMethod {
     pub algorithm: AlgorithmUri<SignatureAlgorithm>,
     /// Optional child `<ds:HMACOutputLength>` truncation length in bits for HMAC algorithms.
     #[serde(rename = "HMACOutputLength")]
-    pub hmac_output_length: Option<usize>,
+    pub hmac_output_length: Option<u32>,
 }
 
 impl ToXml for SignatureMethod {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(SIGNATURE_METHOD_NAME);
-        root.push_attribute(("Algorithm", self.algorithm.uri()));
+        push_xml_attr(&mut root, "Algorithm", self.algorithm.uri());
 
         if let Some(hmac_output_length) = self.hmac_output_length {
             writer.write_event(Event::Start(root))?;
@@ -307,12 +299,10 @@ impl ToXml for SignatureMethod {
                 HMAC_OUTPUT_LENGTH_NAME,
                 &hmac_output_length.to_string(),
             )?;
-            writer.write_event(Event::End(BytesEnd::new(SIGNATURE_METHOD_NAME)))?;
+            writer.write_event(Event::End(BytesEnd::new(SIGNATURE_METHOD_NAME)))
         } else {
-            writer.write_event(Event::Empty(root))?;
+            writer.write_event(Event::Empty(root))
         }
-
-        Ok(())
     }
 }
 
@@ -337,22 +327,18 @@ pub struct Transform {
 impl ToXml for Transform {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(TRANSFORM_NAME);
-        root.push_attribute(("Algorithm", self.algorithm.as_str()));
+        push_xml_attr(&mut root, "Algorithm", self.algorithm.as_str());
 
         if self.xpath.is_some() || self.inclusive_namespaces.is_some() {
-            writer.inner_mut().write_event(Event::Start(root))?;
+            writer.write_event(Event::Start(root))?;
             if let Some(xpath) = &self.xpath {
-                write_text_element(writer.inner_mut(), XPATH_NAME, xpath)?;
+                write_text_element(writer, XPATH_NAME, xpath)?;
             }
             write_opt(writer, self.inclusive_namespaces.as_ref())?;
-            writer
-                .inner_mut()
-                .write_event(Event::End(BytesEnd::new(TRANSFORM_NAME)))?;
+            writer.write_event(Event::End(BytesEnd::new(TRANSFORM_NAME)))
         } else {
-            writer.inner_mut().write_event(Event::Empty(root))?;
+            writer.write_event(Event::Empty(root))
         }
-
-        Ok(())
     }
 }
 
@@ -373,14 +359,14 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for Transforms {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        writer
-            .inner_mut()
-            .write_event(Event::Start(BytesStart::new(TRANSFORMS_NAME)))?;
+        if self.transforms.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Transforms requires at least one Transform",
+            ));
+        }
+        writer.write_event(Event::Start(BytesStart::new(TRANSFORMS_NAME)))?;
         write_all(writer, &self.transforms)?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(TRANSFORMS_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(TRANSFORMS_NAME)))
     }
 }
 
@@ -396,11 +382,9 @@ pub struct DigestMethod {
 
 impl ToXml for DigestMethod {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(DIGEST_METHOD);
-        root.push_attribute(("Algorithm", self.algorithm.uri()));
-        writer.write_event(Event::Empty(root))?;
-        Ok(())
+        push_xml_attr(&mut root, "Algorithm", self.algorithm.uri());
+        writer.write_event(Event::Empty(root))
     }
 }
 
@@ -409,20 +393,18 @@ const DIGEST_VALUE_NAME: &str = "ds:DigestValue";
 /// XMLDSig `<ds:DigestValue>` element holding the base64-encoded resource digest.
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DigestValue {
-    /// Base64-encoded digest bytes, or `None` in an unsigned template or an empty or XML-whitespace-only element.
+    /// Base64-encoded digest bytes, or `None` in an unsigned template or an empty element.
     #[serde(rename = "$value")]
     pub base64_content: Option<String>,
 }
 
 impl ToXml for DigestValue {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         writer.write_event(Event::Start(BytesStart::new(DIGEST_VALUE_NAME)))?;
         if let Some(base64_content) = &self.base64_content {
-            writer.write_event(Event::Text(BytesText::new(base64_content)))?;
+            write_xml_text(writer, base64_content)?;
         }
-        writer.write_event(Event::End(BytesEnd::new(DIGEST_VALUE_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(DIGEST_VALUE_NAME)))
     }
 }
 
@@ -458,16 +440,13 @@ impl ToXml for Reference {
         push_opt_attr(&mut root, "Id", self.id.as_deref());
         push_opt_attr(&mut root, "URI", self.uri.as_deref());
         push_opt_attr(&mut root, "Type", self.reference_type.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         write_opt(writer, self.transforms.as_ref())?;
         self.digest_method.write_xml(writer)?;
         write_opt(writer, self.digest_value.as_ref())?;
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(REFERENCE_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(REFERENCE_NAME)))
     }
 }
 
@@ -505,7 +484,7 @@ mod test {
         sig.signed_info.canonicalization_method.inclusive_namespaces = Some(InclusiveNamespaces {
             prefix_list: "xs xsi".to_owned(),
         });
-        sig.signed_info.reference[0]
+        sig.signed_info.references[0]
             .transforms
             .as_mut()
             .unwrap()
@@ -531,7 +510,8 @@ mod test {
     #[test]
     pub fn test_signaturemethod_and_digestmethod_deserialization()
     -> Result<(), Box<dyn std::error::Error>> {
-        let signature_method = r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#;
+        let with_ds = |frag: &str| frag.replacen(' ', &format!(r#" xmlns:ds="{XML_DSIG_NS}" "#), 1);
+        let signature_method = r#"<ds:SignatureMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#;
         let deserialized: SignatureMethod = deserialize_xml(signature_method)?;
         assert_eq!(
             deserialized.algorithm,
@@ -539,11 +519,11 @@ mod test {
         );
         let serialized = deserialized.to_xml()?;
         assert_eq!(
-            deserialize_xml::<SignatureMethod>(&serialized)?,
+            deserialize_xml::<SignatureMethod>(&with_ds(&serialized))?,
             deserialized
         );
 
-        let algo = r#"<ds:SignatureMethod Algorithm="UNSUPPORTED" />"#;
+        let algo = r#"<ds:SignatureMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Algorithm="UNSUPPORTED" />"#;
         let deserialized: SignatureMethod = deserialize_xml(algo)?;
         assert_eq!(
             deserialized.algorithm,
@@ -551,36 +531,38 @@ mod test {
         );
         let serialized = deserialized.to_xml()?;
         assert_eq!(
-            deserialize_xml::<SignatureMethod>(&serialized)?,
+            deserialize_xml::<SignatureMethod>(&with_ds(&serialized))?,
             deserialized
         );
 
-        let hmac = r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#hmac-sha256"><ds:HMACOutputLength>128</ds:HMACOutputLength></ds:SignatureMethod>"#;
+        let hmac = r#"<ds:SignatureMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Algorithm="http://www.w3.org/2001/04/xmldsig-more#hmac-sha256"><ds:HMACOutputLength>128</ds:HMACOutputLength></ds:SignatureMethod>"#;
         let deserialized: SignatureMethod = deserialize_xml(hmac)?;
         assert_eq!(deserialized.hmac_output_length, Some(128));
         let serialized = deserialized.to_xml()?;
         assert_eq!(serialized.matches("</ds:SignatureMethod>").count(), 1);
         assert_eq!(
-            deserialize_xml::<SignatureMethod>(&serialized)?,
+            deserialize_xml::<SignatureMethod>(&with_ds(&serialized))?,
             deserialized
         );
 
-        let digest_method =
-            r#"<ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1" />"#;
+        let digest_method = r#"<ds:DigestMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Algorithm="http://www.w3.org/2000/09/xmldsig#sha1" />"#;
         let deserialized: DigestMethod = deserialize_xml(digest_method)?;
         assert_eq!(
             deserialized.algorithm,
             AlgorithmUri::Known(DigestAlgorithm::Sha1)
         );
 
-        let unknown_digest = r#"<ds:DigestMethod Algorithm="UNSUPPORTED" />"#;
+        let unknown_digest = r#"<ds:DigestMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Algorithm="UNSUPPORTED" />"#;
         let deserialized: DigestMethod = deserialize_xml(unknown_digest)?;
         assert_eq!(
             deserialized.algorithm,
             AlgorithmUri::Unknown("UNSUPPORTED".to_owned())
         );
         let serialized = deserialized.to_xml()?;
-        assert_eq!(deserialize_xml::<DigestMethod>(&serialized)?, deserialized);
+        assert_eq!(
+            deserialize_xml::<DigestMethod>(&with_ds(&serialized))?,
+            deserialized
+        );
 
         Ok(())
     }
@@ -595,7 +577,8 @@ mod test {
         let serialized = xpath_transform.to_xml()?;
         assert!(serialized.contains("<ds:XPath>"));
         assert!(serialized.contains("&lt;"));
-        assert_eq!(deserialize_xml::<Transform>(&serialized)?, xpath_transform);
+        let with_ds = serialized.replacen(' ', &format!(r#" xmlns:ds="{XML_DSIG_NS}" "#), 1);
+        assert_eq!(deserialize_xml::<Transform>(&with_ds)?, xpath_transform);
 
         let cert1 = b"cert-one";
         let cert2 = b"cert-two";
@@ -610,7 +593,7 @@ mod test {
             AlgorithmUri::Known(SignatureAlgorithm::RsaSha256)
         );
         assert_eq!(
-            sig.signed_info.reference[0].digest_method.algorithm,
+            sig.signed_info.references[0].digest_method.algorithm,
             AlgorithmUri::Known(DigestAlgorithm::Sha256)
         );
 
@@ -677,11 +660,11 @@ mod test {
             </ds:Reference>
         </ds:SignedInfo>"##;
         let si: SignedInfo = deserialize_xml(xml).unwrap();
-        assert_eq!(si.reference.len(), 2);
-        assert_eq!(si.reference[0].uri.as_deref(), Some("#r1"));
-        assert_eq!(si.reference[1].uri.as_deref(), Some("#r2"));
+        assert_eq!(si.references.len(), 2);
+        assert_eq!(si.references[0].uri.as_deref(), Some("#r1"));
+        assert_eq!(si.references[1].uri.as_deref(), Some("#r2"));
         assert_eq!(
-            si.reference[0]
+            si.references[0]
                 .transforms
                 .as_ref()
                 .unwrap()
@@ -711,6 +694,19 @@ mod test {
                 r#"<ds:Transforms xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#
             ),
             Err(ParseError::Xml(msg)) if msg.contains("Transform")
+        ));
+
+        // Empty SignedInfo / Transforms also fail serialization instead of emitting unparseable XML.
+        let mut empty_si = si;
+        empty_si.references.clear();
+        assert!(matches!(
+            empty_si.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(_))
+        ));
+        let empty_transforms = Transforms { transforms: vec![] };
+        assert!(matches!(
+            empty_transforms.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(_))
         ));
     }
 }

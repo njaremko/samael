@@ -4,7 +4,7 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::attribute::AttributeValue;
 use samael_core::impl_xml_struct_deserialize;
 use samael_core::traits::{
-    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr, write_all,
+    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr, push_xml_attr, write_all,
 };
 
 use crate::LocalizedName;
@@ -15,7 +15,7 @@ const NAME: &str = "md:AttributeConsumingService";
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AttributeConsumingService {
     /// Unique non-negative index identifying this service (`index`).
-    pub index: usize,
+    pub index: u16,
     /// Optional flag indicating whether this service is the default (`isDefault`).
     pub is_default: Option<bool>,
     /// Localized names for the service (`<md:ServiceName>`).
@@ -48,10 +48,9 @@ impl_xml_struct_deserialize! {
 impl ToXml for AttributeConsumingService {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
-        let index = self.index.to_string();
-        root.push_attribute(("index", index.as_str()));
+        push_xml_attr(&mut root, "index", &self.index.to_string());
         push_opt_bool_attr(&mut root, "isDefault", self.is_default);
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         for name in &self.service_names {
             name.write_xml_as(writer, "md:ServiceName")?;
@@ -61,9 +60,7 @@ impl ToXml for AttributeConsumingService {
         }
         write_all(writer, &self.requested_attributes)?;
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
+        writer.write_event(Event::End(BytesEnd::new(NAME)))?;
         Ok(())
     }
 }
@@ -107,17 +104,15 @@ impl_xml_struct_deserialize! {
 impl ToXml for RequestedAttribute {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(REQUESTED_ATTRIBUTE_NAME);
-        root.push_attribute(("Name", self.name.as_str()));
+        push_xml_attr(&mut root, "Name", &self.name);
         push_opt_attr(&mut root, "NameFormat", self.name_format.as_deref());
         push_opt_attr(&mut root, "FriendlyName", self.friendly_name.as_deref());
         push_opt_bool_attr(&mut root, "isRequired", self.is_required);
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         write_all(writer, &self.values)?;
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(REQUESTED_ATTRIBUTE_NAME)))?;
+        writer.write_event(Event::End(BytesEnd::new(REQUESTED_ATTRIBUTE_NAME)))?;
         Ok(())
     }
 }

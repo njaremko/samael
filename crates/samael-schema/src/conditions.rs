@@ -33,7 +33,8 @@ impl<'de> Deserialize<'de> for UnknownCondition {
 /// Any unrecognized child element (including `<saml2:Condition>` and substitution-group
 /// extensions such as `<del:DelegationRestriction>`) is recorded in
 /// [`Self::unknown_conditions`] per SAML 2.0 Core §2.5.1.1 so validators can fail closed.
-/// Unrecognized conditions are not serialized by [`ToXml`].
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] when [`Self::unknown_conditions`]
+/// is non-empty.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Conditions {
     /// Earliest UTC instant at which the assertion is valid (`NotBefore`).
@@ -48,7 +49,7 @@ pub struct Conditions {
     pub proxy_restriction: Option<ProxyRestriction>,
     /// Unrecognized condition elements encountered during deserialization.
     ///
-    /// Entries in this vector are not serialized by [`ToXml`].
+    /// When non-empty, [`ToXml`] fails with [`XmlWriteError::UnsupportedContent`].
     pub unknown_conditions: Vec<UnknownCondition>,
 }
 
@@ -156,18 +157,20 @@ impl<'de> Deserialize<'de> for Conditions {
 
 impl ToXml for Conditions {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if !self.unknown_conditions.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Conditions contains unrecognized extension conditions",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
         push_opt_timestamp_attr(&mut root, "NotBefore", self.not_before);
         push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after);
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_all(writer, &self.audience_restrictions)?;
         write_opt(writer, self.one_time_use.as_ref())?;
         write_opt(writer, self.proxy_restriction.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 }
 
@@ -178,7 +181,7 @@ const AUDIENCE_NAME: &str = "saml2:Audience";
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AudienceRestriction {
     /// One or more `<saml2:Audience>` URIs identifying intended recipients.
-    pub audience: Vec<String>,
+    pub audiences: Vec<String>,
 }
 
 impl_xml_struct_deserialize! {
@@ -187,18 +190,21 @@ impl_xml_struct_deserialize! {
         "a SAML2 AudienceRestriction element"
     ) {
         non_empty_vec {
-            "Audience" => audience,
+            "Audience" => audiences,
         }
     }
 }
 
 impl ToXml for AudienceRestriction {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
+        if self.audiences.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AudienceRestriction requires at least one Audience",
+            ));
+        }
         writer.write_event(Event::Start(BytesStart::new(AUDIENCE_RESTRICTION_NAME)))?;
-        write_text_elements(writer, AUDIENCE_NAME, &self.audience)?;
-        writer.write_event(Event::End(BytesEnd::new(AUDIENCE_RESTRICTION_NAME)))?;
-        Ok(())
+        write_text_elements(writer, AUDIENCE_NAME, &self.audiences)?;
+        writer.write_event(Event::End(BytesEnd::new(AUDIENCE_RESTRICTION_NAME)))
     }
 }
 
@@ -210,10 +216,7 @@ pub struct OneTimeUse {}
 
 impl ToXml for OneTimeUse {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        writer
-            .inner_mut()
-            .write_event(Event::Empty(BytesStart::new(ONE_TIME_USE_NAME)))?;
-        Ok(())
+        writer.write_event(Event::Empty(BytesStart::new(ONE_TIME_USE_NAME)))
     }
 }
 
@@ -223,7 +226,7 @@ const PROXY_RESTRICTION_NAME: &str = "saml2:ProxyRestriction";
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ProxyRestriction {
     /// Maximum number of indirections permitted when issuing proxied assertions (`Count`).
-    pub count: Option<usize>,
+    pub count: Option<u64>,
     /// `<saml2:Audience>` URIs to which subsequent proxied assertions may be addressed.
     pub audiences: Vec<String>,
 }
@@ -244,15 +247,13 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for ProxyRestriction {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(PROXY_RESTRICTION_NAME);
         if let Some(count) = self.count {
             root.push_attribute(("Count", count.to_string().as_str()));
         }
         writer.write_event(Event::Start(root))?;
         write_text_elements(writer, AUDIENCE_NAME, &self.audiences)?;
-        writer.write_event(Event::End(BytesEnd::new(PROXY_RESTRICTION_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(PROXY_RESTRICTION_NAME)))
     }
 }
 
@@ -267,7 +268,7 @@ mod test {
             not_before: Some("2025-01-02T03:04:05.123456Z".parse().unwrap()),
             not_on_or_after: Some("2025-01-02T03:09:05.987654321Z".parse().unwrap()),
             audience_restrictions: vec![AudienceRestriction {
-                audience: vec![r#"https://sp.example.com/?a=1&b=<2>"'"#.to_owned()],
+                audiences: vec![r#"https://sp.example.com/?a=1&b=<2>"'"#.to_owned()],
             }],
             one_time_use: Some(OneTimeUse {}),
             proxy_restriction: Some(ProxyRestriction {
@@ -288,17 +289,25 @@ mod test {
         let reparsed: Conditions = deserialize_xml(&xml).expect("failed to re-parse Conditions");
         assert_eq!(reparsed, conditions);
 
-        let empty_proxy: ProxyRestriction =
-            deserialize_xml(r#"<saml2:ProxyRestriction Count="0"/>"#)
-                .expect("failed to parse empty ProxyRestriction");
+        let empty_proxy: ProxyRestriction = deserialize_xml(
+            r#"<saml2:ProxyRestriction xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" Count="0"/>"#,
+        )
+        .expect("failed to parse empty ProxyRestriction");
         assert_eq!(empty_proxy.count, Some(0));
         assert!(empty_proxy.audiences.is_empty());
+
+        let max_proxy: ProxyRestriction = deserialize_xml(&format!(
+            r#"<saml2:ProxyRestriction xmlns:saml2="{SAML_ASSERTION_NS}" Count="{}"/>"#,
+            u64::MAX
+        ))
+        .expect("u64::MAX Count should parse");
+        assert_eq!(max_proxy.count, Some(u64::MAX));
     }
 
     #[test]
     fn test_conditions_captures_unknown_conditions() {
         let xml = r#"
-<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:custom="urn:custom">
   <saml2:Condition xsi:type="custom:MustUnderstand"><custom:Inner>value</custom:Inner></saml2:Condition>
   <saml2:Condition/>
 </saml2:Conditions>
@@ -312,6 +321,18 @@ mod test {
             deserialize_xml(foreign).expect("failed to parse foreign Conditions child");
         assert_eq!(parsed_foreign.unknown_conditions, vec![UnknownCondition]);
         assert!(parsed_foreign.audience_restrictions.is_empty());
+        assert!(matches!(
+            parsed.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "Conditions contains unrecognized extension conditions"
+            ))
+        ));
+        assert!(matches!(
+            parsed_foreign.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "Conditions contains unrecognized extension conditions"
+            ))
+        ));
         let unknown_copy = UnknownCondition;
         assert_eq!(unknown_copy, UnknownCondition);
         let otu = OneTimeUse {};
@@ -336,21 +357,21 @@ mod test {
         assert!(parsed.one_time_use.is_some());
         assert_eq!(parsed.audience_restrictions.len(), 2);
         assert_eq!(
-            parsed.audience_restrictions[0].audience,
+            parsed.audience_restrictions[0].audiences,
             vec!["https://sp1.example.com"]
         );
         assert_eq!(
-            parsed.audience_restrictions[1].audience,
+            parsed.audience_restrictions[1].audiences,
             vec!["https://sp2.example.com"]
         );
 
         for bad_ts in [
-            r#"<saml2:Conditions NotBefore=""/>"#,
-            r#"<saml2:Conditions NotBefore="  "/>"#,
-            r#"<saml2:Conditions NotBefore="2025-01-01T00:00:00"/>"#,
-            r#"<saml2:Conditions NotOnOrAfter=""/>"#,
-            r#"<saml2:Conditions NotOnOrAfter="  "/>"#,
-            r#"<saml2:Conditions NotOnOrAfter="2025-01-01T00:00:00"/>"#,
+            r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotBefore=""/>"#,
+            r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotBefore="  "/>"#,
+            r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotBefore="2025-01-01T00:00:00"/>"#,
+            r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotOnOrAfter=""/>"#,
+            r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotOnOrAfter="  "/>"#,
+            r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotOnOrAfter="2025-01-01T00:00:00"/>"#,
         ] {
             let res = deserialize_xml::<Conditions>(bad_ts);
             assert!(
@@ -367,7 +388,9 @@ mod test {
         .expect("failed to parse OneTimeUse with xsi:nil");
         assert_eq!(nil_one_time.one_time_use, Some(OneTimeUse {}));
 
-        let missing_aud = deserialize_xml::<AudienceRestriction>("<saml2:AudienceRestriction/>");
+        let missing_aud = deserialize_xml::<AudienceRestriction>(
+            r#"<saml2:AudienceRestriction xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"/>"#,
+        );
         assert!(
             matches!(&missing_aud, Err(ParseError::Xml(msg)) if msg.contains("missing field `Audience`")),
             "expected missing Audience error, got {missing_aud:?}"
@@ -376,7 +399,7 @@ mod test {
             r#"<saml2:AudienceRestriction xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ext="urn:ext"><saml2:Audience>a</saml2:Audience><ext:Ignored/><saml2:Audience>b</saml2:Audience></saml2:AudienceRestriction>"#,
         )
         .expect("interleaved AudienceRestriction should parse");
-        assert_eq!(interleaved_aud.audience, vec!["a", "b"]);
+        assert_eq!(interleaved_aud.audiences, vec!["a", "b"]);
 
         let interleaved_proxy: ProxyRestriction = deserialize_xml(
             r#"<saml2:ProxyRestriction xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ext="urn:ext" Count="3"><saml2:Audience>p1</saml2:Audience><ext:Ignored/><saml2:Audience>p2</saml2:Audience></saml2:ProxyRestriction>"#,
@@ -384,5 +407,25 @@ mod test {
         .expect("interleaved ProxyRestriction should parse");
         assert_eq!(interleaved_proxy.count, Some(3));
         assert_eq!(interleaved_proxy.audiences, vec!["p1", "p2"]);
+    }
+
+    #[test]
+    fn test_audience_restriction_rejects_empty_on_serialize() {
+        assert!(matches!(
+            AudienceRestriction::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "AudienceRestriction requires at least one Audience"
+            ))
+        ));
+        let conditions = Conditions {
+            audience_restrictions: vec![AudienceRestriction::default()],
+            ..Conditions::default()
+        };
+        assert!(matches!(
+            conditions.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "AudienceRestriction requires at least one Audience"
+            ))
+        ));
     }
 }

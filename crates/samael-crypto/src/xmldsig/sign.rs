@@ -139,15 +139,15 @@ impl<'a> SlotReplacement<'a> {
     }
 }
 
-/// Signs the first empty enveloped `<ds:Signature>` template in `xml` using a single parse,
-/// preserving surrounding formatting and any already-signed signatures byte-for-byte
+/// Signs the deepest empty enveloped `<ds:Signature>` template (first in document order
+/// on ties) in a single parse. Preserves surrounding formatting and existing signatures
 /// (stripping at most one leading UTF-8 BOM, `\u{FEFF}`, if present).
 ///
 /// Every `<ds:Signature>` in `xml` is validated against `policy` (including allowed algorithms,
-/// transforms, unique target elements, resource limits, and cumulative `max_references`), and the
+/// transforms, unique target elements, and resource limits), and the
 /// signing key is checked against `min_rsa_bits`. Both `<ds:DigestValue>` and
 /// `<ds:SignatureValue>` of an empty template must be whitespace-only with no child elements,
-/// comments, or PIs; half-filled signatures are rejected.
+/// comments, or PIs. Half-filled signatures and signing inside an already signed target are rejected.
 pub fn sign_xml(
     xml: &str,
     private_key: &PrivateKey,
@@ -183,6 +183,8 @@ fn sign_xml_inner(
     let scan = scan_document(&doc, policy.max_xml_depth)?;
 
     let mut selected: Option<ParsedSignature<'_>> = None;
+    let mut selected_depth = 0;
+    let mut signed_ranges = Vec::new();
     for_each_signature(&doc, &scan, policy, |meta| {
         let is_empty = match (
             classify_slot(meta.digest_value)?,
@@ -197,7 +199,15 @@ fn sign_xml_inner(
             }
         };
         if is_empty {
-            selected.get_or_insert(meta);
+            let depth = std::iter::successors(Some(meta.target), |node| node.parent())
+                .take_while(Node::is_element)
+                .count();
+            if depth > selected_depth {
+                selected_depth = depth;
+                selected = Some(meta);
+            }
+        } else {
+            signed_ranges.push(meta.target.range());
         }
         Ok(())
     })?;
@@ -205,6 +215,14 @@ fn sign_xml_inner(
     let meta = selected.ok_or_else(|| {
         CryptoError::InvalidSignatureTemplate("no empty signature template found".to_owned())
     })?;
+
+    // The enclosing signature may occur after the template in document order.
+    let start = meta.target.range().start;
+    if signed_ranges.iter().any(|range| range.contains(&start)) {
+        return Err(CryptoError::InvalidSignatureTemplate(
+            "template is inside an already signed target".to_owned(),
+        ));
+    }
 
     signing::check_key_algorithm_matches(private_key.key_algorithm(), meta.sig_alg)?;
     policy.check_rsa_bits(private_key.rsa_bits())?;

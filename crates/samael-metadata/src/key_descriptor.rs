@@ -3,7 +3,7 @@ use std::io::Write;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::impl_xml_struct_deserialize;
 use samael_core::key_info::KeyInfo;
-use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_opt_attr, write_all};
+use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_opt_attr};
 
 use crate::EncryptionMethod;
 
@@ -54,26 +54,54 @@ impl ToXml for KeyDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
         push_opt_attr(&mut root, "use", self.key_use.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         self.key_info.write_xml(writer)?;
-        write_all(writer, &self.encryption_methods)?;
+        for method in &self.encryption_methods {
+            method.write_metadata_xml(writer)?;
+        }
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
+        writer.write_event(Event::End(BytesEnd::new(NAME)))?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use samael_core::traits::{ToXml, deserialize_xml};
+    use crate::{EncryptionMethod, EntityDescriptor, SpSsoDescriptor};
+    use samael_core::traits::{ToXml, assert_strict_namespaces, deserialize_xml};
 
     use super::KeyDescriptor;
 
     fn parse(xml: &str) -> KeyDescriptor {
         deserialize_xml(xml).expect("valid KeyDescriptor")
+    }
+
+    fn round_trip(key: KeyDescriptor) -> String {
+        let ed = EntityDescriptor {
+            entity_id: "urn:sp".to_owned(),
+            sp_sso_descriptors: vec![SpSsoDescriptor {
+                protocol_support_enumeration: Some(samael_core::ns::SAML_PROTOCOL_NS.to_owned()),
+                key_descriptors: vec![key],
+                ..SpSsoDescriptor::default()
+            }],
+            ..EntityDescriptor::default()
+        };
+        let xml = ed.to_xml().unwrap();
+        assert_strict_namespaces(&xml);
+        assert_eq!(EntityDescriptor::from_xml(&xml).unwrap(), ed);
+        xml
+    }
+
+    #[test]
+    fn rsa_oaep_sha256_round_trips_as_metadata() {
+        let mut key = parse(r#"<KeyDescriptor use="encryption"><KeyInfo/></KeyDescriptor>"#);
+        key.encryption_methods
+            .push(EncryptionMethod::rsa_oaep_sha256());
+        let xml = round_trip(key);
+        assert!(xml.contains("<md:EncryptionMethod "));
+        assert!(xml.contains("<ds:DigestMethod "));
+        assert!(xml.contains("<xenc11:MGF "));
     }
 
     #[test]
@@ -121,9 +149,7 @@ mod tests {
         );
         assert_eq!(parsed.encryption_methods.len(), 1);
 
-        let serialized = parsed.to_xml().expect("serialize KeyDescriptor");
+        let serialized = round_trip(parsed);
         assert_eq!(serialized.matches("<ds:X509Data>").count(), 2);
-        let reparsed = parse(&serialized);
-        assert_eq!(reparsed, parsed);
     }
 }

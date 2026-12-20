@@ -9,6 +9,7 @@
 pub mod algorithms;
 pub mod attribute;
 pub mod cert_encoding;
+pub mod encryption;
 pub mod key_info;
 pub mod ns;
 pub mod signature;

@@ -31,15 +31,13 @@ use crate::attacker::{
     ResponseAttackKind, mutate_authn_request_xml, mutate_redirect_url, mutate_response,
 };
 use crate::fixtures::{
-    BuiltResponse, KeyBank, ResponseBuildOpts, ResponseMode, add_mixed_ca_cert_to_sp_ed,
-    build_idp_entity_descriptor, build_response_at_with_rng, policy_for, shared_key_bank_base,
-    wrap_in_entities_descriptor,
+    BuiltResponse, KeyBank, ResponseMode, add_mixed_ca_cert_to_sp_ed, build_idp_entity_descriptor,
+    extract_id_after, policy_for, shared_key_bank_base, wrap_in_entities_descriptor,
 };
 use crate::oracle::{
     DeliveryOrigin, IdpAcceptContext, IssuedAssertion, IssuedRequest, Oracle, SpAcceptContext,
 };
 use crate::sim::{ActorClock, EPOCH_MS, Probes, SimRng, ts_from_ms};
-use crate::world::validate_unsigned_authn_request;
 
 const SUBJECT_USER: &str = "alice@example.com";
 
@@ -91,15 +89,17 @@ const UNSIGNED_POST_ATTACKS: [AuthnRequestAttackKind; 11] = [
     AuthnRequestAttackKind::NbspPadDestination,
 ];
 
-const RESPONSE_SWAP_ATTACKS: [ResponseAttackKind; 18] = [
+const RESPONSE_SWAP_ATTACKS: [ResponseAttackKind; 20] = [
     ResponseAttackKind::SwapInResponseTo,
     ResponseAttackKind::SwapRecipient,
     ResponseAttackKind::SwapDestination,
     ResponseAttackKind::SwapAudience,
     ResponseAttackKind::SwapIssuer,
+    ResponseAttackKind::RemoveResponseIssuer,
     ResponseAttackKind::SwapIssuerFormat,
     ResponseAttackKind::NonSuccessStatusCode,
     ResponseAttackKind::RemoveAuthnInstant,
+    ResponseAttackKind::RemoveAuthnContext,
     ResponseAttackKind::AddNotBeforeOnBearer,
     ResponseAttackKind::NbspPadIssuer,
     ResponseAttackKind::NbspPadDestination,
@@ -374,10 +374,7 @@ impl SsoStateMachine {
             let outer_ttl_ms = (entity_ttl_ms / 2).max(1_000);
             let outer_vu = ts_from_ms(self.sim_ms.saturating_add(outer_ttl_ms));
             let agg = wrap_in_entities_descriptor(vec![raw_ed], Some(outer_vu));
-            let (leaf, eff) = agg
-                .iter_with_valid_until()
-                .next()
-                .expect("EntitiesDescriptor yields leaf");
+            let (leaf, eff) = agg.iter().next().expect("EntitiesDescriptor yields leaf");
             (leaf.with_effective_valid_until(eff), eff)
         } else {
             (raw_ed, entity_vu)
@@ -434,7 +431,7 @@ impl SsoStateMachine {
         for idp in &mut self.idps {
             let metadata = SpMetadata::from_descriptor(ed.clone())
                 .expect("parse SP metadata")
-                .with_enforce_certificate_validity(true);
+                .with_certificate_validity_enforced(true);
             let _ = idp.sp_views.insert(
                 sp_idx,
                 MiniSpView {
@@ -462,41 +459,67 @@ impl SsoStateMachine {
         policy: &samael::crypto::SignaturePolicy,
     ) -> bool {
         let creds = &self.keys.get(self.idps[idp_idx].active_key_id).creds;
+        let signing_mode = resp_mode
+            .response_signing()
+            .expect("hegel state machine mints plaintext response modes");
         let mut params = AuthnResponseParams::new(
             &self.idps[idp_idx].entity_id,
             sp_entity_id,
             acs_url,
             SUBJECT_USER,
         )
-        .validity(SignedDuration::from_secs(60));
+        .validity(SignedDuration::from_secs(60))
+        .signing(signing_mode);
         if let Some(ref irt) = in_response_to {
             params = params.in_response_to(irt);
         }
-        let opts = ResponseBuildOpts::new(resp_mode, creds);
-        let mut enc_rng = SimRng::seed_from_u64(0);
         let mut entropy = HegelEntropy {
             tc,
             fail_on_call: self.fail_on_call,
             counter: self.entropy_counter,
         };
-        let built_res = build_response_at_with_rng(
-            &self.idps[idp_idx].idp,
-            &params,
-            &opts,
-            idp_now,
-            policy,
-            &mut enc_rng,
-            &mut entropy,
-        );
+        let xml_res = self.idps[idp_idx]
+            .idp
+            .clone()
+            .with_signature_policy(policy.clone())
+            .sign_authn_response_at_with_rng(&params, idp_now, &mut entropy);
         self.fail_on_call = entropy.fail_on_call;
         self.entropy_counter = entropy.counter;
-        let built = match built_res {
-            Ok(b) => b,
+        let xml = match xml_res {
+            Ok(x) => x,
             Err(IdpError::Crypto(CryptoError::RandomGenerationFailed(_))) => {
                 tc.event("entropy_fault");
                 return false;
             }
-            Err(err) => panic!("hegel build_response_at_with_rng failed: {err:?}"),
+            Err(err) => {
+                panic!("hegel sign_authn_response_at_with_rng ({resp_mode:?}) failed: {err:?}")
+            }
+        };
+        let response_id = extract_id_after(&xml, "<saml2p:Response")
+            .expect("Response ID")
+            .to_owned();
+        let assertion_id = extract_id_after(&xml, "<saml2:Assertion")
+            .expect("Assertion ID")
+            .to_owned();
+        let built = BuiltResponse {
+            xml,
+            inner_assertion_xml: String::new(),
+            response_id,
+            assertion_id,
+            mode: resp_mode,
+            outer_cert: resp_mode
+                .outer_signed()
+                .then(|| creds.certificate().clone()),
+            inner_cert: resp_mode
+                .inner_signed()
+                .then(|| creds.certificate().clone()),
+            key_wrap: None,
+            content_alg: None,
+            used_sibling_key: false,
+            used_decoy_key: false,
+            used_fallback_decryption_key: false,
+            used_sha1: false,
+            not_on_or_after: idp_now.checked_add(params.validity).expect("noa"),
         };
 
         self.oracle.record_assertion(IssuedAssertion {
@@ -597,14 +620,9 @@ impl SsoStateMachine {
             }
         } else {
             let post_res = if signed {
-                req.signed_post_payload_with_policy_and_rng(
-                    relay,
-                    &sp_key.creds,
-                    &policy,
-                    &mut entropy,
-                )
+                req.signed_post_with_policy_and_rng(relay, &sp_key.creds, &policy, &mut entropy)
             } else {
-                req.post_payload(relay)
+                req.post(relay)
             };
             let pb = match post_res {
                 Ok(pb) => pb,
@@ -857,13 +875,19 @@ impl SsoStateMachine {
         if cap.is_redirect && test_self_signed_on_redirect {
             let reparsed = parse_unverified_req(&payload, cap.is_redirect, is_raw_query)
                 .expect("re-parse for verify_self_signed");
-            assert!(
-                matches!(
-                    reparsed.verify_self_signed(&policy),
-                    Err(IdpError::NoSignature)
-                ),
-                "verify_self_signed() on redirect must return Err(NoSignature)"
-            );
+            let has_sig = reparsed.has_signature();
+            let res = reparsed.verify_self_signed(&policy);
+            if has_sig {
+                assert!(
+                    matches!(res, Err(IdpError::SelfSignedVerificationRequiresXml)),
+                    "verify_self_signed() on signed redirect must return Err(SelfSignedVerificationRequiresXml), got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(IdpError::NoSignature)),
+                    "verify_self_signed() on unsigned redirect must return Err(NoSignature), got {res:?}"
+                );
+            }
         }
 
         let Some(sp_idx) = unverified
@@ -884,6 +908,19 @@ impl SsoStateMachine {
             || view.desc_valid_until.is_some_and(|v| v <= idp_now);
 
         let accepted = if cap.signed {
+            if unverified.has_signature() {
+                assert!(
+                    matches!(
+                        unverified.clone().validate_unsigned_at(
+                            &view.metadata,
+                            &expected_dest,
+                            idp_now
+                        ),
+                        Err(IdpError::SignatureVerificationRequired)
+                    ),
+                    "validate_unsigned_at() must reject signed AuthnRequest with SignatureVerificationRequired"
+                );
+            }
             match unverified.verify_with_sp_at(&view.metadata, &policy, idp_now) {
                 Err(err) => {
                     if is_hash_before_sig && !sp_meta_expired {
@@ -903,6 +940,14 @@ impl SsoStateMachine {
                             return;
                         }
                         Ok(val) => {
+                            assert!(
+                                val.is_signed(),
+                                "signed request must report is_signed() == true"
+                            );
+                            let cert = val
+                                .signing_cert()
+                                .expect("signed ValidatedAuthnRequest must have signing_cert()")
+                                .clone();
                             let r = val.request();
                             (
                                 r.id.clone(),
@@ -913,7 +958,7 @@ impl SsoStateMachine {
                                     && r.assertion_consumer_service_url.is_some(),
                                 r.assertion_consumer_service_index.is_some()
                                     && r.protocol_binding.is_some(),
-                                Some(val.signing_cert().clone()),
+                                Some(cert),
                                 val.signing_cert_index(),
                             )
                         }
@@ -921,29 +966,39 @@ impl SsoStateMachine {
                 }
             }
         } else {
-            let r = unverified.unverified_request();
-            match validate_unsigned_authn_request(
-                r,
-                &view.metadata,
-                &expected_dest,
-                self.timing,
-                idp_now,
-            ) {
+            match unverified.validate_unsigned_at(&view.metadata, &expected_dest, idp_now) {
                 Err(_) => {
                     tc.event("req_rejected");
                     return;
                 }
-                Ok((acs_url, acs_binding)) => (
-                    r.id.clone(),
-                    view.metadata.entity_id().to_owned(),
-                    acs_url,
-                    acs_binding,
-                    r.assertion_consumer_service_index.is_some()
-                        && r.assertion_consumer_service_url.is_some(),
-                    r.assertion_consumer_service_index.is_some() && r.protocol_binding.is_some(),
-                    None,
-                    None,
-                ),
+                Ok(val) => {
+                    assert!(
+                        !val.is_signed()
+                            && val.signing_cert().is_none()
+                            && val.signing_cert_index().is_none(),
+                        "unsigned ValidatedAuthnRequest must not report signing metadata"
+                    );
+                    assert_eq!(val.is_redirect(), cap.is_redirect);
+                    if !is_invalidating {
+                        assert_eq!(
+                            val.raw_relay_state(),
+                            cap.expected_raw_relay_state.as_deref()
+                        );
+                    }
+                    let r = val.request();
+                    (
+                        r.id.clone(),
+                        val.sp_entity_id().to_owned(),
+                        val.acs_url().to_owned(),
+                        val.acs_binding().to_owned(),
+                        r.assertion_consumer_service_index.is_some()
+                            && r.assertion_consumer_service_url.is_some(),
+                        r.assertion_consumer_service_index.is_some()
+                            && r.protocol_binding.is_some(),
+                        None,
+                        None,
+                    )
+                }
             }
         };
 

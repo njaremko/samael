@@ -54,8 +54,9 @@
 //!    - `empty_nameid.xml.base64` (`samael` allows empty `<NameID>` text).
 //!    - `wrong_spnamequalifier.xml.base64` (`samael` does not check
 //!      `SPNameQualifier == sp_entity_id`).
-//!    - `no_issuer_response.xml.base64` (`<Response>/<Issuer>` is optional per
-//!      SAML Core §3.2.2, and Case 2 ignores the unsigned outer wrapper).
+//!    - `no_issuer_response.xml.base64` (Case 2 verifies the signed assertion
+//!      and ignores its unsigned wrapper. A signed or encrypted response would
+//!      require a response issuer).
 //!
 //!    All four are verified rejected under an untrusted cert (`ruby-saml.crt`)
 //!    and checked explicitly under their embedded cert.
@@ -83,6 +84,9 @@
 //!     and 10 `ruby-saml` `*base64` files are `base64(raw-DEFLATE(xml))`. The
 //!     test helpers decode those strictly for loading the fixtures while passing
 //!     standard `Certificate` objects to `samael`.
+//! 12. **Empty signature reference URI:** `response_without_reference_uri.xml.base64`
+//!     carries `URI=""`. SAML protocol messages require an ID reference, so even
+//!     enabling Inclusive C14N does not make this whole-document reference valid.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -94,13 +98,12 @@ use flate2::bufread::DeflateDecoder;
 use samael::crypto::{
     ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, KeyTransportParams, XMLENC_RSA_OAEP_MGF1P,
     decode_encrypted_value, decrypt_assertion_key_info, decrypt_assertion_value_bytes,
-    verify_and_extract_signed_with_keys,
+    verify_and_extract_self_signed, verify_and_extract_signed, verify_and_extract_signed_with_keys,
 };
 use samael::key_info::{KeyInfo, X509Data};
 use samael::metadata::{IdpSsoDescriptor, KeyDescriptor};
 use samael::ns::SAML_PROTOCOL_NS;
 use samael::prelude::*;
-use samael::schema::LogoutRequest;
 use samael::traits::trim_xml_ws;
 use sha1::{Digest as _, Sha1};
 
@@ -258,7 +261,7 @@ fn policy_rsa1024_sha1_inclusive() -> SignaturePolicy {
 
 fn idp_metadata(entity_id: &str, cert: &Certificate) -> EntityDescriptor {
     EntityDescriptor {
-        entity_id: Some(entity_id.to_owned()),
+        entity_id: entity_id.to_owned(),
         idp_sso_descriptors: vec![IdpSsoDescriptor {
             protocol_support_enumeration: Some(SAML_PROTOCOL_NS.to_owned()),
             key_descriptors: vec![KeyDescriptor {
@@ -707,8 +710,8 @@ fn ruby_saml_invalid_responses_rejected_by_service_provider() {
             idp_entity_id: "http://idp.example.com/",
             expected_req: ExpectedRequest::One("_57bcbf70-7b1f-012e-c821-782bcb13bb38"),
             now: "2011-06-17T14:54:30Z",
-            check_err: |e| matches!(e, SpError::AssertionInvalidValidityWindow),
-            label: "AssertionInvalidValidityWindow (NotBefore on bearer SCD)",
+            check_err: |e| matches!(e, SpError::AssertionSubjectConfirmationNotBeforeForbidden),
+            label: "AssertionSubjectConfirmationNotBeforeForbidden",
         },
         Case {
             file: "invalid_subjectconfirmation_noa.xml.base64",
@@ -864,22 +867,19 @@ fn ruby_saml_invalid_responses_rejected_by_service_provider() {
         );
     }
 
-    // Confirm raw schema parsing catches the missing Status / StatusCode on those
-    // two assertion-signed fixtures.
-    let no_status = Response::from_xml_with_max_bytes(
-        &load_xml("ruby-saml/responses/invalids/no_status.xml.base64"),
-        DEFAULT_MAX_XML_BYTES,
-    )
-    .expect("no_status.xml.base64 parses as AST with status = None");
-    assert!(no_status.status.is_none());
-    assert!(
-        Response::from_xml_with_max_bytes(
-            &load_xml("ruby-saml/responses/invalids/no_status_code.xml.base64"),
-            DEFAULT_MAX_XML_BYTES,
-        )
-        .is_err(),
-        "no_status_code.xml.base64 lacks required <StatusCode>"
-    );
+    // Check the required fields independently of the stale assertion signatures above.
+    for (file, field) in [
+        ("no_status.xml.base64", "Status"),
+        ("no_status_code.xml.base64", "StatusCode"),
+    ] {
+        let xml = load_xml(&format!("ruby-saml/responses/invalids/{file}"));
+        let err = Response::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES)
+            .expect_err("missing status field must fail schema parsing");
+        assert!(
+            matches!(&err, ParseError::Xml(msg) if msg.contains(&format!("missing field `{field}`"))),
+            "{file}: expected missing {field}, got {err:?}"
+        );
+    }
 
     // Unsigned invalid fixtures (6 files) are all rejected with MissingSignature.
     let unsigned_sp = build_sp(
@@ -934,10 +934,10 @@ fn ruby_saml_invalid_responses_rejected_by_service_provider() {
         DEFAULT_MAX_XML_BYTES,
     )
     .expect("status_code_responer_and_msg parses");
-    let status = resp_status.status.expect("status present");
+    let status = resp_status.status;
     assert_eq!(
-        status.status_code.value.as_deref(),
-        Some("urn:oasis:names:tc:SAML:2.0:status:Responder")
+        status.status_code.value,
+        "urn:oasis:names:tc:SAML:2.0:status:Responder"
     );
     assert!(
         status
@@ -952,8 +952,7 @@ fn ruby_saml_invalid_responses_rejected_by_service_provider() {
     // - `duplicated_attributes`: repeated `<Attribute Name="uid">` is legal per SAML Core §2.7.3.
     // - `empty_nameid`: empty `<NameID/>` text is permitted (`subject_name_id() == Some("")`).
     // - `wrong_spnamequalifier`: `SPNameQualifier` is not compared against `sp_entity_id`.
-    // - `no_issuer_response`: `<Response>/<Issuer>` is optional per SAML Core §3.2.2,
-    //   and this fixture is assertion-signed (Case 2 skips the unsigned outer Response).
+    // - `no_issuer_response`: Case 2 skips the unsigned outer Response.
     let untrusted_cert = ruby_saml_cert();
     let permissive_cases = [
         (
@@ -1023,7 +1022,11 @@ fn ruby_saml_invalid_responses_rejected_by_service_provider() {
             assert_eq!(verified.subject_name_id(), Some(""));
         } else if file == "duplicated_attributes.xml.base64" {
             let uids: Vec<&str> = verified.attribute_values("uid").collect();
-            assert_eq!(uids.len(), 2, "both duplicate uid attributes preserved");
+            assert_eq!(
+                uids,
+                ["test", "test2"],
+                "duplicate uid values in document order"
+            );
         } else if file == "no_issuer_response.xml.base64" {
             assert!(!verified.response_was_signed());
             assert!(verified.assertion_was_signed());
@@ -1141,13 +1144,29 @@ fn ruby_saml_attack_and_cve_responses() {
         Err(CryptoError::InvalidSignature)
     ));
 
-    // `response_without_reference_uri.xml.base64` actually uses `URI=""`
-    // (whole-document reference with inclusive C14N — valid in `ruby-saml`),
-    // while removing `URI=""` completely is rejected with `InvalidReferenceUri`.
+    // The fixture parses, but its whole-document reference cannot authenticate a SAML Response.
     let empty_uri = load_xml("ruby-saml/responses/response_without_reference_uri.xml.base64");
+    let parsed = Response::from_xml_with_max_bytes(&empty_uri, DEFAULT_MAX_XML_BYTES)
+        .expect("empty reference URI is syntactically valid XMLDSig");
+    let refs = parsed
+        .signature
+        .expect("response signature")
+        .signed_info
+        .references;
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].uri.as_deref(), Some(""));
+    let name_id = parsed
+        .assertion
+        .and_then(|a| a.subject)
+        .and_then(|s| s.name_id);
+    assert_eq!(
+        name_id.as_ref().map(|n| n.value.as_str()),
+        Some("saml@user.com")
+    );
     assert!(matches!(
         verify_and_extract_signed(&empty_uri, std::slice::from_ref(&rcert), &policy),
-        Err(CryptoError::TransformNotAllowed { .. })
+        Err(CryptoError::TransformNotAllowed { transform })
+            if transform == C14nAlgorithm::Inclusive.uri()
     ));
     let inc_sp = build_sp(
         "flat_world",
@@ -1158,22 +1177,23 @@ fn ruby_saml_attack_and_cve_responses() {
         None,
         false,
     );
-    let empty_uri_verified = inc_sp
-        .parse_xml_response_at(
+    assert!(matches!(
+        inc_sp.parse_xml_response_at(
             &empty_uri,
             ExpectedRequest::One("_ed915a40-74fb-0132-5b16-48e0eb14a1c7"),
             ts("2015-01-02T22:49:00Z"),
-        )
-        .expect("whole-document URI=\"\" passes when inclusive C14N is allowed");
-    assert_eq!(empty_uri_verified.subject_name_id(), Some("saml@user.com"));
+        ),
+        Err(SpError::SignatureValidation(CryptoError::InvalidReferenceUri { uri })) if uri.is_empty()
+    ));
     let missing_uri = empty_uri.replacen(r#"<Reference URI="">"#, "<Reference>", 1);
+    assert_ne!(missing_uri, empty_uri);
     assert!(matches!(
         verify_and_extract_signed(
             &missing_uri,
             std::slice::from_ref(&rcert),
             &policy_rsa1024_sha1_inclusive(),
         ),
-        Err(CryptoError::InvalidReferenceUri { .. })
+        Err(CryptoError::InvalidReferenceUri { uri }) if uri == "<missing>"
     ));
 
     // XPath/eval injection payload.
@@ -1270,9 +1290,14 @@ fn ruby_saml_attack_and_cve_responses() {
     let des192_ea = des192_resp
         .encrypted_assertion
         .expect("EncryptedAssertion present");
+    #[cfg(feature = "rsa-1-5")]
+    let result = des192_ea.decrypt_to_xml_allowing_rsa_1_5(&rkey);
+    #[cfg(not(feature = "rsa-1-5"))]
+    let result = des192_ea.decrypt_to_xml(&rkey);
     assert!(matches!(
-        des192_ea.decrypt_to_xml(&rkey, cfg!(feature = "rsa-1-5")),
-        Err(CryptoError::EncryptedAssertionValueMethodUnsupported { .. })
+        result,
+        Err(CryptoError::EncryptedAssertionValueMethodUnsupported { method })
+            if method == "http://www.w3.org/2001/04/xmlenc#tripledes-cbc"
     ));
 }
 
@@ -1474,19 +1499,19 @@ fn inline_cve_2024_2025_parser_differential_and_xpath_regressions() {
         1,
     );
     assert_ne!(rel_ns, base);
-    assert!(matches!(
-        verify_and_extract_signed(&rel_ns, std::slice::from_ref(&cert), &policy),
-        Err(CryptoError::InvalidSignature)
-    ));
     let rel_ns_void = rel_ns.replacen(
         &format!("<ds:DigestValue>{real_dv}</ds:DigestValue>"),
         &format!("<ds:DigestValue>{EMPTY_SHA1_B64}</ds:DigestValue>"),
         1,
     );
-    assert!(matches!(
-        verify_and_extract_signed(&rel_ns_void, std::slice::from_ref(&cert), &policy),
-        Err(CryptoError::InvalidSignature)
-    ));
+    assert_ne!(rel_ns_void, rel_ns);
+    // The XMLDSig parser rejects relative namespaces before comparing either digest.
+    for xml in [&rel_ns, &rel_ns_void] {
+        assert!(matches!(
+            verify_and_extract_signed(xml, std::slice::from_ref(&cert), &policy),
+            Err(CryptoError::InvalidXml(msg)) if msg.contains("relative namespace URI")
+        ));
+    }
 
     // 11. Attribute pollution: literal duplicate and namespace-expanded duplicate.
     for attr_pollution in [
@@ -1848,7 +1873,7 @@ fn ruby_saml_other_valid_and_partial_responses() {
             ExpectedRequest::One("_f7201940-6055-012f-3bc1-782bcb13c426"),
             ts("2012-04-04T07:33:30Z"),
         ),
-        Err(SpError::AssertionSubjectConfirmationMissing)
+        Err(SpError::AssertionSubjectConfirmationNotOnOrAfterMissing)
     ));
 
     let both = read_text("ruby-saml/responses/response_with_signed_message_and_assertion.xml");
@@ -2048,7 +2073,7 @@ fn ruby_saml_encrypted_assertion_matrix() {
     let adfs_pt = adfs_resp
         .encrypted_assertion
         .expect("EncryptedAssertion present")
-        .decrypt_to_xml(&rkey, false)
+        .decrypt_to_xml(&rkey)
         .expect("unsigned_encrypted_adfs decrypts with ruby-saml.key");
     assert!(
         adfs_pt
@@ -2243,7 +2268,7 @@ fn ruby_saml_metadata_all_15_files() {
         let xml = read_text(&format!("ruby-saml/metadata/{file}"));
         let desc = EntityDescriptor::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES)
             .unwrap_or_else(|err| panic!("{file} should parse as EntityDescriptor: {err:?}"));
-        assert_eq!(desc.entity_id.as_deref(), Some(expected_eid), "{file}");
+        assert_eq!(desc.entity_id, expected_eid, "{file}");
         assert_eq!(desc.idp_sso_descriptors.len(), expected_idps, "{file}");
         assert_eq!(desc.sp_sso_descriptors.len(), expected_sps, "{file}");
     }
@@ -2268,23 +2293,27 @@ fn ruby_saml_metadata_all_15_files() {
             .replace(" location=\"", " Location=\"");
         let agg = EntitiesDescriptor::from_xml_with_max_bytes(&fixed, DEFAULT_MAX_XML_BYTES)
             .unwrap_or_else(|err| panic!("{file} (with fixed casing) should parse: {err:?}"));
-        let leaves: Vec<&EntityDescriptor> = agg.iter().collect();
+        let expires = ts("2014-04-17T18:02:33.910Z");
+        let leaves: Vec<_> = agg
+            .iter()
+            .map(|(entity, valid_until)| {
+                assert_eq!(valid_until, Some(expires), "{file}: {}", entity.entity_id);
+                entity
+            })
+            .collect();
         assert_eq!(leaves.len(), 3, "{file}");
         let total_idps: usize = leaves.iter().map(|e| e.idp_sso_descriptors.len()).sum();
         let total_sps: usize = leaves.iter().map(|e| e.sp_sso_descriptors.len()).sum();
         assert_eq!(total_idps, 2, "{file}");
         assert_eq!(total_sps, 1, "{file}");
+        assert_eq!(leaves[0].entity_id, "https://biz.example.com/app");
         assert_eq!(
-            leaves[0].entity_id.as_deref(),
-            Some("https://biz.example.com/app")
+            leaves[1].entity_id,
+            "https://foo.example.com/access/saml/idp.xml"
         );
         assert_eq!(
-            leaves[1].entity_id.as_deref(),
-            Some("https://foo.example.com/access/saml/idp.xml")
-        );
-        assert_eq!(
-            leaves[2].entity_id.as_deref(),
-            Some("https://bar.example.com/access/saml/idp.xml")
+            leaves[2].entity_id,
+            "https://bar.example.com/access/saml/idp.xml"
         );
     }
     assert_eq!(on_disk, seen, "all 15 metadata files checked");
@@ -2472,18 +2501,15 @@ fn ruby_saml_logout_requests() {
         "slo_request.xml",
         "slo_request.xml.base64",
         "slo_request_deflated.xml.base64",
-        "slo_request_encrypted_nameid.xml",
         "slo_request_with_name_id_format.xml",
         "slo_request_with_session_index.xml",
     ] {
         let xml = add_z(load_xml(&format!("ruby-saml/logout_requests/{file}")));
         let req = LogoutRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES)
             .unwrap_or_else(|err| panic!("{file} (with Z) should parse: {err:?}"));
-        assert_eq!(
-            req.id.as_deref(),
-            Some("_c0348950-935b-0131-1060-782bcb56fcaa"),
-            "{file}"
-        );
+        assert_eq!(req.id, "_c0348950-935b-0131-1060-782bcb56fcaa", "{file}");
+        assert_eq!(req.version, "2.0", "{file}");
+        assert_eq!(req.issue_instant, ts("2014-03-21T19:20:13Z"), "{file}");
         if file == "slo_request_with_session_index.xml" {
             assert_eq!(
                 req.session_indexes,
@@ -2491,6 +2517,17 @@ fn ruby_saml_logout_requests() {
             );
         }
     }
+
+    let enc_slo = add_z(load_xml(
+        "ruby-saml/logout_requests/slo_request_encrypted_nameid.xml",
+    ));
+    assert!(
+        matches!(
+            LogoutRequest::from_xml_with_max_bytes(&enc_slo, DEFAULT_MAX_XML_BYTES),
+            Err(ParseError::Xml(msg)) if msg.contains("EncryptedID")
+        ),
+        "slo_request_encrypted_nameid.xml uses unsupported EncryptedID and must fail"
+    );
 
     let invalid_slo = add_z(read_text(
         "ruby-saml/logout_requests/invalid_slo_request.xml",
@@ -2672,7 +2709,7 @@ fn node_saml_invalid_signatures_all_29_files() {
         .encrypted_assertion
         .expect("EncryptedAssertion present");
     assert!(matches!(
-        enc_assertion.decrypt_to_xml(&ts_key, false),
+        enc_assertion.decrypt_to_xml(&ts_key),
         Err(CryptoError::DecryptionFailed)
     ));
     let ed = enc_assertion.data.as_ref().expect("EncryptedData present");
@@ -2680,7 +2717,7 @@ fn node_saml_invalid_signatures_all_29_files() {
     let key_cv = ed
         .key_info
         .as_ref()
-        .and_then(|ki| ki.encrypted_key.first())
+        .and_then(|ki| ki.encrypted_keys.first())
         .and_then(|ek| ek.cipher_data.as_ref())
         .and_then(|cd| cd.cipher_value.as_ref())
         .expect("EncryptedKey CipherValue present");
@@ -2976,7 +3013,7 @@ fn node_saml_metadata_logout_encrypted_and_subject_confirmations() {
         let xml = read_text(&format!("node-saml/static/{file}"));
         let desc = EntityDescriptor::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES)
             .unwrap_or_else(|err| panic!("{file} should parse: {err:?}"));
-        assert_eq!(desc.entity_id.as_deref(), Some(expected_eid), "{file}");
+        assert_eq!(desc.entity_id, expected_eid, "{file}");
         assert_eq!(desc.sp_sso_descriptors.len(), 1, "{file}");
         assert_eq!(
             desc.sp_sso_descriptors[0].key_descriptors.len(),
@@ -3033,7 +3070,7 @@ fn node_saml_metadata_logout_encrypted_and_subject_confirmations() {
     let testshib_inner = testshib_resp
         .encrypted_assertion
         .expect("EncryptedAssertion present")
-        .decrypt_to_xml(&testshib_key, false)
+        .decrypt_to_xml(&testshib_key)
         .expect("testshib encrypted assertion decrypts");
     let (_, testshib_idp_cert) =
         verify_and_extract_self_signed(testshib_inner.as_str(), 4, &SignaturePolicy::default())
@@ -3074,10 +3111,7 @@ fn node_saml_metadata_logout_encrypted_and_subject_confirmations() {
     let good_slo_req =
         LogoutRequest::from_xml_with_max_bytes(good_slo_verified.xml(), DEFAULT_MAX_XML_BYTES)
             .expect("good logout request parses");
-    assert_eq!(
-        good_slo_req.id.as_deref(),
-        Some("pfxd4d369e8-9ea1-780c-aff8-a1d11a9862a1")
-    );
+    assert_eq!(good_slo_req.id, "pfxd4d369e8-9ea1-780c-aff8-a1d11a9862a1");
     assert_eq!(
         good_slo_req.name_id.as_ref().map(|n| n.value.as_str()),
         Some("ONELOGIN_f92cc1834efc0f73e9c09f482fce80037a6251e7")
@@ -3113,10 +3147,14 @@ fn node_saml_metadata_logout_encrypted_and_subject_confirmations() {
     let enc_nid_verified =
         verify_and_extract_signed(&enc_nid_slo, std::slice::from_ref(&cert), &policy)
             .expect("logout_request_with_encrypted_name_id verifies");
-    let enc_nid_req =
-        LogoutRequest::from_xml_with_max_bytes(enc_nid_verified.xml(), DEFAULT_MAX_XML_BYTES)
-            .expect("encrypted_name_id logout request parses");
-    assert!(enc_nid_req.name_id.is_none());
+    // node-saml's fixture places `<EncryptedID>` in no namespace (foreign) and omits `<saml:NameID>`.
+    assert!(
+        matches!(
+            LogoutRequest::from_xml_with_max_bytes(enc_nid_verified.xml(), DEFAULT_MAX_XML_BYTES),
+            Err(ParseError::Xml(msg)) if msg.contains("NameID")
+        ),
+        "logout_request_with_encrypted_name_id lacks a valid NameID and must fail"
+    );
 
     // `SubjectConfirmation` variants: all three fail closed with `InvalidSignature`
     // (and `SpError::SignatureValidation(CryptoError::InvalidSignature)`) on their

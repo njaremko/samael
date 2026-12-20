@@ -1,8 +1,8 @@
 use std::io::Write;
 
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::ns::SAML_ASSERTION_NS;
-use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_opt_attr};
+use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_opt_attr, write_xml_text};
 use serde::Deserialize;
 
 const NAME: &str = "saml2:Issuer";
@@ -30,7 +30,6 @@ pub struct Issuer {
 
 impl ToXml for Issuer {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
 
@@ -44,10 +43,9 @@ impl ToXml for Issuer {
         push_opt_attr(&mut root, "SPProvidedID", self.sp_provided_id.as_deref());
         writer.write_event(Event::Start(root))?;
         if let Some(value) = &self.value {
-            writer.write_event(Event::Text(BytesText::new(value)))?;
+            write_xml_text(writer, value)?;
         }
-        writer.write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 }
 

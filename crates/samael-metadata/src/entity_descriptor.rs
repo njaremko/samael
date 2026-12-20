@@ -9,8 +9,9 @@ use samael_core::ns::{SAML_ASSERTION_NS, SAML_METADATA_NS, XML_DSIG_NS};
 use samael_core::signature::Signature;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
-    IgnoredElement, ToXml, XmlWriteError, XmlWriter, enter_depth, push_opt_attr,
-    push_opt_timestamp_attr, set_unique_field, supports_saml2_protocol, write_all, write_opt,
+    ToXml, ToXmlDocument, XmlWriteError, XmlWriter, enter_depth, push_opt_attr,
+    push_opt_timestamp_attr, push_xml_attr, set_unique_field, supports_saml2_protocol, trim_xml_ws,
+    write_all, write_opt,
 };
 use samael_core::{define_field_enum, impl_xml_parse, impl_xml_struct_deserialize};
 use serde::de::{self, MapAccess, Visitor};
@@ -18,7 +19,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     AffiliationDescriptor, AttributeAuthorityDescriptor, AuthnAuthorityDescriptor, ContactPerson,
-    IdpSsoDescriptor, Organization, PdpDescriptor, RoleDescriptor, SpSsoDescriptor,
+    Endpoint, IdpSsoDescriptor, Organization, PdpDescriptor, RoleDescriptor, SpSsoDescriptor,
 };
 
 /// Maximum permitted nesting depth of `<EntitiesDescriptor>` elements.
@@ -57,19 +58,6 @@ pub enum EntityDescriptorType {
 }
 
 impl EntityDescriptorType {
-    /// Iterates over all [`EntityDescriptor`] leaves in depth-first document order.
-    ///
-    /// # Warning
-    ///
-    /// Enclosing `<EntitiesDescriptor validUntil="...">` bounds are **not** copied onto
-    /// the yielded `&EntityDescriptor`s. Callers enforcing metadata expiration per SAML 2.0
-    /// Metadata §2.3.1 should use [`Self::iter_with_valid_until`] instead and apply the
-    /// returned bound with [`EntityDescriptor::with_effective_valid_until`].
-    #[must_use]
-    pub fn iter(&self) -> EntityDescriptorIterator<'_> {
-        EntityDescriptorIterator::new(self)
-    }
-
     /// Iterates over all [`EntityDescriptor`] leaves in depth-first document order,
     /// paired with each leaf's effective `validUntil` timestamp (the minimum `validUntil`
     /// across all enclosing [`EntitiesDescriptor`] ancestors and the leaf itself, per
@@ -80,21 +68,14 @@ impl EntityDescriptorType {
     /// [`EntityDescriptor::with_effective_valid_until`] so ancestor expiration bounds are
     /// preserved.
     #[must_use]
-    pub fn iter_with_valid_until(&self) -> EntityDescriptorValidUntilIterator<'_> {
+    pub fn iter(&self) -> EntityDescriptorValidUntilIterator<'_> {
         EntityDescriptorValidUntilIterator::new(self)
     }
 }
 
-/// Iterates over all [`EntityDescriptor`] leaves in depth-first document order.
-///
-/// # Warning
-///
-/// Enclosing `<EntitiesDescriptor validUntil="...">` bounds are **not** copied onto
-/// the yielded `&EntityDescriptor`s. Use [`EntityDescriptorType::iter_with_valid_until`]
-/// when enforcing metadata expiration.
 impl<'a> IntoIterator for &'a EntityDescriptorType {
-    type Item = &'a EntityDescriptor;
-    type IntoIter = EntityDescriptorIterator<'a>;
+    type Item = (&'a EntityDescriptor, Option<Timestamp>);
+    type IntoIter = EntityDescriptorValidUntilIterator<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -107,6 +88,8 @@ impl_xml_parse!(
     ["EntityDescriptor", "EntitiesDescriptor"],
     SAML_METADATA_NS
 );
+
+impl ToXmlDocument for EntityDescriptorType {}
 
 impl ToXml for EntityDescriptorType {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
@@ -146,26 +129,11 @@ pub struct EntitiesDescriptor {
     pub cache_duration: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this descriptor.
     pub signature: Option<Box<Signature>>,
-    /// Presence marker for `<md:Extensions>` (parsed and discarded; not emitted by [`ToXml`]).
-    pub extensions: Option<IgnoredElement>,
     /// Contained `<md:EntityDescriptor>` and nested `<md:EntitiesDescriptor>` entries in document order.
     pub descriptors: Vec<EntityDescriptorType>,
 }
 
 impl EntitiesDescriptor {
-    /// Iterates over all [`EntityDescriptor`] leaves in depth-first document order.
-    ///
-    /// # Warning
-    ///
-    /// Enclosing `<EntitiesDescriptor validUntil="...">` bounds are **not** copied onto
-    /// the yielded `&EntityDescriptor`s. Callers enforcing metadata expiration per SAML 2.0
-    /// Metadata §2.3.1 should use [`Self::iter_with_valid_until`] instead and apply the
-    /// returned bound with [`EntityDescriptor::with_effective_valid_until`].
-    #[must_use]
-    pub fn iter(&self) -> EntityDescriptorIterator<'_> {
-        EntityDescriptorIterator::from_entities(self)
-    }
-
     /// Iterates over all [`EntityDescriptor`] leaves in depth-first document order,
     /// paired with each leaf's effective `validUntil` timestamp (the minimum `validUntil`
     /// across this [`EntitiesDescriptor`], any nested enclosing [`EntitiesDescriptor`]s,
@@ -176,11 +144,16 @@ impl EntitiesDescriptor {
     /// [`EntityDescriptor::with_effective_valid_until`] so ancestor expiration bounds are
     /// preserved.
     #[must_use]
-    pub fn iter_with_valid_until(&self) -> EntityDescriptorValidUntilIterator<'_> {
+    pub fn iter(&self) -> EntityDescriptorValidUntilIterator<'_> {
         EntityDescriptorValidUntilIterator::from_entities(self)
     }
 
     fn write_start<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.descriptors.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "md:EntitiesDescriptor requires at least one descriptor",
+            ));
+        }
         let mut root = BytesStart::new(ENTITIES_DESCRIPTOR_NAME);
         root.push_attribute(("xmlns:md", SAML_METADATA_NS));
         root.push_attribute(("xmlns:ds", XML_DSIG_NS));
@@ -189,21 +162,14 @@ impl EntitiesDescriptor {
         push_opt_attr(&mut root, "Name", self.name.as_deref());
         push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until);
         push_opt_attr(&mut root, "cacheDuration", self.cache_duration.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_opt(writer, self.signature.as_deref())
     }
 }
 
-/// Iterates over all [`EntityDescriptor`] leaves in depth-first document order.
-///
-/// # Warning
-///
-/// Enclosing `<EntitiesDescriptor validUntil="...">` bounds are **not** copied onto
-/// the yielded `&EntityDescriptor`s. Use [`EntitiesDescriptor::iter_with_valid_until`]
-/// when enforcing metadata expiration.
 impl<'a> IntoIterator for &'a EntitiesDescriptor {
-    type Item = &'a EntityDescriptor;
-    type IntoIter = EntityDescriptorIterator<'a>;
+    type Item = (&'a EntityDescriptor, Option<Timestamp>);
+    type IntoIter = EntityDescriptorValidUntilIterator<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -236,7 +202,6 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
             "@validUntil",
             "@cacheDuration",
             "Signature",
-            "Extensions",
             "EntitiesDescriptor",
             "EntityDescriptor",
         ];
@@ -248,7 +213,6 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
                 "@validUntil" => ValidUntil,
                 "@cacheDuration" => CacheDuration,
                 "Signature" => Signature,
-                "Extensions" => Extensions,
                 "EntitiesDescriptor" => EntitiesDescriptor,
                 "EntityDescriptor" => EntityDescriptor,
             }
@@ -272,7 +236,6 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
                 let mut valid_until = None;
                 let mut cache_duration = None;
                 let mut signature = None;
-                let mut extensions = None;
                 let mut descriptors = Vec::new();
 
                 while let Some(key) = map.next_key::<Field>()? {
@@ -287,9 +250,6 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
                         }
                         Field::Signature => {
                             set_unique_field(&mut signature, &mut map, "Signature")?;
-                        }
-                        Field::Extensions => {
-                            set_unique_field(&mut extensions, &mut map, "Extensions")?;
                         }
                         Field::EntitiesDescriptor => {
                             descriptors.push(EntityDescriptorType::EntitiesDescriptor(Box::new(
@@ -313,7 +273,6 @@ impl<'de> Deserialize<'de> for EntitiesDescriptor {
                     valid_until,
                     cache_duration,
                     signature,
-                    extensions,
                     descriptors,
                 })
             }
@@ -336,6 +295,8 @@ impl_xml_parse!(
     SAML_METADATA_NS
 );
 
+impl ToXmlDocument for EntitiesDescriptor {}
+
 impl ToXml for EntitiesDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut stack: Vec<slice::Iter<'_, EntityDescriptorType>> = Vec::new();
@@ -352,9 +313,7 @@ impl ToXml for EntitiesDescriptor {
                     current = nested.descriptors.iter();
                 }
                 None => {
-                    writer
-                        .inner_mut()
-                        .write_event(Event::End(BytesEnd::new(ENTITIES_DESCRIPTOR_NAME)))?;
+                    writer.write_event(Event::End(BytesEnd::new(ENTITIES_DESCRIPTOR_NAME)))?;
                     match stack.pop() {
                         Some(parent) => current = parent,
                         None => return Ok(()),
@@ -383,7 +342,7 @@ const ENTITY_DESCRIPTOR_NAME: &str = "md:EntityDescriptor";
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct EntityDescriptor {
     /// Unique URI identifying the entity (`entityID`).
-    pub entity_id: Option<String>,
+    pub entity_id: String,
     /// Optional document-unique XML identifier (`ID`).
     pub id: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this descriptor.
@@ -418,8 +377,10 @@ impl_xml_struct_deserialize! {
         "an EntityDescriptor attribute or child element",
         "a SAML2 EntityDescriptor element"
     ) {
-        opt {
+        req {
             "@entityID" => entity_id,
+        }
+        opt {
             "@ID" => id,
             "Signature" => signature,
             "@validUntil" => valid_until [timestamp],
@@ -449,11 +410,11 @@ impl EntityDescriptor {
         cloned
     }
 
-    fn idp_binding_location<'a>(
+    fn find_idp_service<'a, T>(
         &'a self,
         now: Option<Timestamp>,
-        select: impl Fn(&'a IdpSsoDescriptor) -> Option<&'a str>,
-    ) -> Option<&'a str> {
+        select: impl Fn(&'a IdpSsoDescriptor) -> Option<T>,
+    ) -> Option<T> {
         if let Some(now) = now
             && self.valid_until.is_some_and(|v| v <= now)
         {
@@ -469,8 +430,7 @@ impl EntityDescriptor {
     }
 
     /// Returns the first `SingleSignOnService` location matching `binding` across all
-    /// SAML 2.0 `IDPSSODescriptor`s (skipping descriptors whose
-    /// `protocolSupportEnumeration` is present and excludes SAML 2.0).
+    /// `IDPSSODescriptor`s that explicitly support SAML 2.0.
     ///
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
     /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
@@ -478,13 +438,14 @@ impl EntityDescriptor {
     /// **Note:** Unlike [`Self::sso_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
     #[must_use]
-    pub fn sso_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
-        self.idp_binding_location(None, |d| d.sso_binding_location_ignoring_expiry(binding))
+    pub fn sso_binding_location_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&str> {
+        self.find_idp_service(None, |d| {
+            d.sso_binding_location_ignoring_expiry(binding.as_ref())
+        })
     }
 
     /// Returns the first `SingleLogoutService` location matching `binding` across all
-    /// SAML 2.0 `IDPSSODescriptor`s (skipping descriptors whose
-    /// `protocolSupportEnumeration` is present and excludes SAML 2.0).
+    /// `IDPSSODescriptor`s that explicitly support SAML 2.0.
     ///
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
     /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
@@ -492,8 +453,16 @@ impl EntityDescriptor {
     /// **Note:** Unlike [`Self::slo_binding_location_at`], this method does **not** check
     /// `validUntil` expiration on the entity or its `IDPSSODescriptor`s.
     #[must_use]
-    pub fn slo_binding_location_ignoring_expiry(&self, binding: &str) -> Option<&str> {
-        self.idp_binding_location(None, |d| d.slo_binding_location_ignoring_expiry(binding))
+    pub fn slo_binding_location_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&str> {
+        self.slo_endpoint_ignoring_expiry(binding)
+            .map(|service| service.location.as_str())
+    }
+
+    /// Returns the first matching logout endpoint across IdP roles that support SAML 2.0.
+    /// Ignores expiry on both the entity and its roles.
+    #[must_use]
+    pub fn slo_endpoint_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&Endpoint> {
+        self.find_idp_service(None, |d| d.slo_endpoint_ignoring_expiry(binding.as_ref()))
     }
 
     /// Like [`Self::sso_binding_location_ignoring_expiry`], returning `None` when this entity's
@@ -503,9 +472,13 @@ impl EntityDescriptor {
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
     /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
-    pub fn sso_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
-        self.idp_binding_location(Some(now), |d| {
-            d.sso_binding_location_ignoring_expiry(binding)
+    pub fn sso_binding_location_at(
+        &self,
+        binding: impl AsRef<str>,
+        now: Timestamp,
+    ) -> Option<&str> {
+        self.find_idp_service(Some(now), |d| {
+            d.sso_binding_location_ignoring_expiry(binding.as_ref())
         })
     }
 
@@ -516,9 +489,21 @@ impl EntityDescriptor {
     /// The returned `Location` is the raw, unvalidated string from the metadata XML
     /// (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
     #[must_use]
-    pub fn slo_binding_location_at(&self, binding: &str, now: Timestamp) -> Option<&str> {
-        self.idp_binding_location(Some(now), |d| {
-            d.slo_binding_location_ignoring_expiry(binding)
+    pub fn slo_binding_location_at(
+        &self,
+        binding: impl AsRef<str>,
+        now: Timestamp,
+    ) -> Option<&str> {
+        self.slo_endpoint_at(binding, now)
+            .map(|service| service.location.as_str())
+    }
+
+    /// Returns the first matching logout endpoint, including its optional `ResponseLocation`.
+    /// Requires an unexpired entity and an unexpired IdP role that supports SAML 2.0.
+    #[must_use]
+    pub fn slo_endpoint_at(&self, binding: impl AsRef<str>, now: Timestamp) -> Option<&Endpoint> {
+        self.find_idp_service(Some(now), |d| {
+            d.slo_endpoint_ignoring_expiry(binding.as_ref())
         })
     }
 }
@@ -530,18 +515,35 @@ impl_xml_parse!(
     SAML_METADATA_NS
 );
 
+impl ToXmlDocument for EntityDescriptor {}
+
 impl ToXml for EntityDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if trim_xml_ws(&self.entity_id).is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "md:EntityDescriptor requires a non-empty entityID",
+            ));
+        }
+        let has_roles = !self.idp_sso_descriptors.is_empty()
+            || !self.sp_sso_descriptors.is_empty()
+            || !self.authn_authority_descriptors.is_empty()
+            || !self.attribute_authority_descriptors.is_empty()
+            || !self.pdp_descriptors.is_empty();
+        if has_roles == self.affiliation_descriptor.is_some() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "md:EntityDescriptor requires either concrete roles or an affiliation, not both",
+            ));
+        }
         let mut root = BytesStart::new(ENTITY_DESCRIPTOR_NAME);
         root.push_attribute(("xmlns:md", SAML_METADATA_NS));
         root.push_attribute(("xmlns:ds", XML_DSIG_NS));
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
-        push_opt_attr(&mut root, "entityID", self.entity_id.as_deref());
+        push_xml_attr(&mut root, "entityID", &self.entity_id);
         push_opt_attr(&mut root, "ID", self.id.as_deref());
         push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until);
         push_opt_attr(&mut root, "cacheDuration", self.cache_duration.as_deref());
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         write_opt(writer, self.signature.as_deref())?;
         write_all(writer, &self.role_descriptors)?;
@@ -554,9 +556,7 @@ impl ToXml for EntityDescriptor {
         write_opt(writer, self.organization.as_deref())?;
         write_all(writer, &self.contact_people)?;
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(ENTITY_DESCRIPTOR_NAME)))?;
+        writer.write_event(Event::End(BytesEnd::new(ENTITY_DESCRIPTOR_NAME)))?;
         Ok(())
     }
 
@@ -564,42 +564,6 @@ impl ToXml for EntityDescriptor {
         4096
     }
 }
-
-/// Depth-first (document-order) iterator over [`EntityDescriptor`] leaves within an
-/// [`EntityDescriptorType`] or [`EntitiesDescriptor`].
-///
-/// # Warning
-///
-/// Enclosing `<EntitiesDescriptor validUntil="...">` bounds are **not** copied onto
-/// yielded `&EntityDescriptor`s. Use [`EntityDescriptorValidUntilIterator`] (via
-/// [`EntitiesDescriptor::iter_with_valid_until`] or
-/// [`EntityDescriptorType::iter_with_valid_until`]) to enforce ancestor expiration bounds.
-#[derive(Clone, Debug)]
-pub struct EntityDescriptorIterator<'a>(EntityDescriptorValidUntilIterator<'a>);
-
-impl<'a> EntityDescriptorIterator<'a> {
-    /// Creates an iterator starting from a single [`EntityDescriptorType`] root.
-    #[must_use]
-    pub fn new(root: &'a EntityDescriptorType) -> Self {
-        Self(EntityDescriptorValidUntilIterator::new(root))
-    }
-
-    /// Creates an iterator over the [`EntityDescriptor`] descendants of an [`EntitiesDescriptor`].
-    #[must_use]
-    pub fn from_entities(root: &'a EntitiesDescriptor) -> Self {
-        Self(EntityDescriptorValidUntilIterator::from_entities(root))
-    }
-}
-
-impl<'a> Iterator for EntityDescriptorIterator<'a> {
-    type Item = &'a EntityDescriptor;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(ed, _)| ed)
-    }
-}
-
-impl std::iter::FusedIterator for EntityDescriptorIterator<'_> {}
 
 /// Depth-first (document-order) iterator over [`EntityDescriptor`] leaves paired with
 /// their effective `validUntil` timestamp (the earliest `validUntil` among all enclosing
@@ -673,11 +637,14 @@ impl std::iter::FusedIterator for EntityDescriptorValidUntilIterator<'_> {}
 #[cfg(test)]
 mod test {
     use jiff::Timestamp;
-    use samael_core::traits::{ParseError, ToXml, assert_strict_namespaces, deserialize_xml};
+    use samael_core::traits::{
+        ParseError, ToXml, ToXmlDocument, XmlWriteError, assert_strict_namespaces, deserialize_xml,
+    };
 
     use crate::{
-        AttributeAuthorityDescriptor, AuthnAuthorityDescriptor, Binding, ContactPerson,
-        HTTP_POST_BINDING, HTTP_REDIRECT_BINDING, PdpDescriptor, SpSsoDescriptor,
+        AffiliationDescriptor, AttributeAuthorityDescriptor, AuthnAuthorityDescriptor, Binding,
+        ContactPerson, HTTP_POST_BINDING, HTTP_REDIRECT_BINDING, PdpDescriptor, SpSsoDescriptor,
+        assert_unsupported,
     };
 
     use super::{
@@ -687,6 +654,47 @@ mod test {
 
     fn ts(s: &str) -> Timestamp {
         s.parse().expect("valid RFC 3339 timestamp")
+    }
+
+    fn sp_entity(entity_id: &str) -> EntityDescriptor {
+        EntityDescriptor {
+            entity_id: entity_id.to_owned(),
+            sp_sso_descriptors: vec![SpSsoDescriptor {
+                protocol_support_enumeration: Some(samael_core::ns::SAML_PROTOCOL_NS.to_owned()),
+                ..SpSsoDescriptor::default()
+            }],
+            ..EntityDescriptor::default()
+        }
+    }
+
+    #[test]
+    fn empty_aggregates_are_rejected_at_any_depth() {
+        let empty = EntitiesDescriptor::default();
+        assert_unsupported(&empty);
+        let mut outer = EntitiesDescriptor::default();
+        outer
+            .descriptors
+            .push(EntityDescriptorType::EntitiesDescriptor(Box::new(empty)));
+        assert_unsupported(&outer);
+    }
+
+    #[test]
+    fn entity_requires_id_and_either_roles_or_affiliation() {
+        for entity_id in ["", " \t\n\r"] {
+            assert_unsupported(&sp_entity(entity_id));
+        }
+        let mut entity = sp_entity("urn:sp");
+        assert!(entity.to_xml().is_ok());
+        entity.affiliation_descriptor = Some(Box::new(AffiliationDescriptor {
+            affiliation_owner_id: Some("urn:owner".to_owned()),
+            affiliate_members: vec!["urn:member".to_owned()],
+            ..AffiliationDescriptor::default()
+        }));
+        assert_unsupported(&entity);
+        entity.sp_sso_descriptors.clear();
+        assert!(entity.to_xml().is_ok());
+        entity.affiliation_descriptor = None;
+        assert_unsupported(&entity);
     }
 
     #[test]
@@ -776,7 +784,7 @@ mod test {
         let expected_entity_descriptor: EntityDescriptor = input_xml
             .parse()
             .expect("Failed to parse idp_metadata.xml into an EntityDescriptor");
-        let entity_descriptor = entity_descriptor_type
+        let (entity_descriptor, _) = entity_descriptor_type
             .iter()
             .next()
             .expect("Failed to take first EntityDescriptor from EntityDescriptorType");
@@ -809,7 +817,7 @@ mod test {
         let expected_entity_descriptor: EntityDescriptor = input_xml
             .parse()
             .expect("Failed to parse idp_metadata.xml into an EntityDescriptor");
-        let entity_descriptor = entity_descriptor_type
+        let (entity_descriptor, _) = entity_descriptor_type
             .iter()
             .next()
             .expect("Failed to take first EntityDescriptor from EntityDescriptorType");
@@ -827,21 +835,24 @@ mod test {
               <mdrpi:UsagePolicy xml:lang="en">https://incommon.org/policy</mdrpi:UsagePolicy>
             </mdrpi:PublicationInfo>
           </md:Extensions>
-          <md:EntityDescriptor entityID="https://idp.example.org"/>
+          <md:EntityDescriptor entityID="https://idp.example.org">
+            <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+          </md:EntityDescriptor>
         </md:EntitiesDescriptor>"#;
 
         let parsed: EntitiesDescriptor = xml
             .parse()
             .expect("EntitiesDescriptor with top-level Extensions should parse");
-        assert!(parsed.extensions.is_some());
+        assert!(!parsed.to_xml().unwrap().contains("md:Extensions"));
         assert_eq!(parsed.descriptors.len(), 1);
     }
 
     #[test]
-    fn test_idp_mdui_info() {
+    fn test_idp_mdui_info_round_trip() {
         let xml = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"
             xmlns:mdui="urn:oasis:names:tc:SAML:metadata:ui"
             xmlns:shibmd="urn:mace:shibboleth:metadata:1.0"
+            xmlns:ds="http://www.w3.org/2000/09/xmldsig#"
             entityID="https://idp.example.org">
           <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
             <md:Extensions>
@@ -856,6 +867,7 @@ mod test {
                 <mdui:UnknownChild>ignored</mdui:UnknownChild>
               </mdui:UIInfo>
             </md:Extensions>
+            <md:KeyDescriptor><ds:KeyInfo/></md:KeyDescriptor>
           </md:IDPSSODescriptor>
         </md:EntityDescriptor>"#;
 
@@ -887,6 +899,23 @@ mod test {
             ui_info.privacy_statement_urls[0].value,
             "https://idp.example.org/privacy"
         );
+
+        let serialized = ed.to_xml_document().unwrap();
+        assert_strict_namespaces(&serialized);
+        assert!(
+            serialized
+                .contains(r#"<mdui:UIInfo xmlns:mdui="urn:oasis:names:tc:SAML:metadata:ui">"#)
+        );
+        assert!(
+            serialized.find("</md:Extensions>").unwrap()
+                < serialized.find("<md:KeyDescriptor").unwrap()
+        );
+        assert!(!serialized.contains("UnknownChild"));
+        assert_eq!(EntityDescriptor::from_xml(&serialized).unwrap(), ed);
+
+        let mut role = ed.idp_sso_descriptors.into_iter().next().unwrap();
+        role.extensions.as_mut().unwrap().ui_info = None;
+        assert!(!role.to_xml().unwrap().contains("md:Extensions"));
     }
 
     #[test]
@@ -934,8 +963,73 @@ mod test {
     }
 
     #[test]
+    fn from_xml_enforces_default_byte_limit() {
+        let mut xml =
+            format!(r#"<EntityDescriptor xmlns="{SAML_METADATA_NS}" entityID="urn:test"/>"#);
+        assert_eq!(
+            EntityDescriptor::from_xml(&xml).unwrap().entity_id,
+            "urn:test"
+        );
+        xml.extend(std::iter::repeat_n(
+            ' ',
+            crate::DEFAULT_MAX_XML_BYTES + 1 - xml.len(),
+        ));
+        assert!(matches!(
+            EntityDescriptor::from_xml(&xml),
+            Err(ParseError::InputTooLarge { actual, max: crate::DEFAULT_MAX_XML_BYTES }) if actual == xml.len()
+        ));
+    }
+
+    #[test]
+    fn entity_id_is_required_and_xml_characters_are_checked() {
+        let missing = format!(r#"<EntityDescriptor xmlns="{SAML_METADATA_NS}"/>"#);
+        assert!(matches!(EntityDescriptor::from_xml(&missing),
+            Err(ParseError::Xml(msg)) if msg.contains("missing") && msg.contains("@entityID")));
+        let ed = sp_entity("urn:bad\0");
+        assert!(matches!(ed.to_xml(), Err(XmlWriteError::InvalidChar('\0'))));
+        let contact = ContactPerson {
+            contact_type: Some("technical".to_owned()),
+            given_name: Some("bad\u{1}".to_owned()),
+            ..ContactPerson::default()
+        };
+        assert!(matches!(
+            contact.to_xml(),
+            Err(XmlWriteError::InvalidChar('\u{1}'))
+        ));
+    }
+
+    #[test]
+    fn service_indices_are_unsigned_shorts() {
+        let metadata = |endpoint, service| {
+            format!(
+                r#"<EntityDescriptor xmlns="{SAML_METADATA_NS}" entityID="urn:sp">
+            <SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+                <AssertionConsumerService Binding="{HTTP_POST_BINDING}" Location="urn:acs" index="{endpoint}"/>
+                <AttributeConsumingService index="{service}"/>
+            </SPSSODescriptor>
+        </EntityDescriptor>"#
+            )
+        };
+        let ed = EntityDescriptor::from_xml(&metadata(65535, 65535)).unwrap();
+        let sp = &ed.sp_sso_descriptors[0];
+        assert_eq!(sp.assertion_consumer_services[0].index, u16::MAX);
+        assert_eq!(sp.attribute_consuming_services[0].index, u16::MAX);
+        assert_eq!(
+            EntityDescriptor::from_xml(&ed.to_xml().unwrap()).unwrap(),
+            ed
+        );
+        for invalid in [metadata(65536, 0), metadata(0, 65536)] {
+            let err = EntityDescriptor::from_xml(&invalid).expect_err("index exceeds u16::MAX");
+            assert!(
+                matches!(err, ParseError::InvalidValue(_)),
+                "unexpected index error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_from_xml_with_max_bytes() {
-        let entity_xml = r#"<md:EntityDescriptor entityID="https://sp.example.org"/>"#;
+        let entity_xml = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.example.org"/>"#;
         assert!(EntityDescriptor::from_xml_with_max_bytes(entity_xml, entity_xml.len()).is_ok());
         assert!(matches!(
             EntityDescriptor::from_xml_with_max_bytes(entity_xml, entity_xml.len() - 1),
@@ -943,7 +1037,7 @@ mod test {
                 if actual == entity_xml.len() && max == entity_xml.len() - 1
         ));
 
-        let entities_xml = r#"<md:EntitiesDescriptor><md:EntityDescriptor entityID="urn:1"/></md:EntitiesDescriptor>"#;
+        let entities_xml = r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"><md:EntityDescriptor entityID="urn:1"/></md:EntitiesDescriptor>"#;
         assert!(
             EntitiesDescriptor::from_xml_with_max_bytes(entities_xml, entities_xml.len()).is_ok()
         );
@@ -981,15 +1075,35 @@ mod test {
                 <md:SingleSignOnService Binding="{HTTP_POST_BINDING}" Location="https://idp.example.org/sso/post"/>
               </md:IDPSSODescriptor>
               <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
-                <md:SingleLogoutService Binding="{HTTP_REDIRECT_BINDING}" Location="https://idp.example.org/slo/redirect"/>
+                <md:SingleLogoutService Binding="{HTTP_REDIRECT_BINDING}" Location="https://idp.example.org/slo/redirect"
+                    ResponseLocation="https://idp.example.org/slo/response"/>
                 <md:SingleSignOnService Binding="{HTTP_REDIRECT_BINDING}" Location="https://idp.example.org/sso/redirect"/>
               </md:IDPSSODescriptor>
             </md:EntityDescriptor>"#
         );
 
         let ed: EntityDescriptor = xml.parse().unwrap();
+        let now = ts("2026-06-01T00:00:00Z");
+        let role = &ed.idp_sso_descriptors[1];
+        let endpoint = ed.slo_endpoint_at(Binding::HttpRedirect, now).unwrap();
         assert_eq!(
-            ed.sso_binding_location_ignoring_expiry(HTTP_REDIRECT_BINDING),
+            endpoint.response_location.as_deref(),
+            Some("https://idp.example.org/slo/response")
+        );
+        assert_eq!(
+            ed.slo_endpoint_ignoring_expiry(HTTP_REDIRECT_BINDING),
+            Some(endpoint)
+        );
+        assert_eq!(
+            role.slo_endpoint_at(HTTP_REDIRECT_BINDING, now),
+            Some(endpoint)
+        );
+        assert_eq!(
+            role.slo_endpoint_ignoring_expiry(Binding::HttpRedirect),
+            Some(endpoint)
+        );
+        assert_eq!(
+            ed.sso_binding_location_ignoring_expiry(Binding::HttpRedirect),
             Some("https://idp.example.org/sso/redirect")
         );
         assert_eq!(
@@ -1031,11 +1145,11 @@ mod test {
         let at_entity = ts("2026-06-01T15:00:00Z");
 
         assert_eq!(
-            ed.sso_binding_location_at(Binding::HttpPost.uri(), before),
+            ed.sso_binding_location_at(Binding::HttpPost, before),
             Some("https://idp.example.org/old/sso")
         );
         assert_eq!(
-            ed.slo_binding_location_at(Binding::HttpRedirect.uri(), before),
+            ed.slo_binding_location_at(Binding::HttpRedirect, before),
             Some("https://idp.example.org/old/slo")
         );
 
@@ -1099,8 +1213,14 @@ mod test {
 
     fn nested_entities_xml(depth: usize, inner: &str) -> String {
         let mut xml = String::new();
-        for _ in 0..depth {
-            xml.push_str("<md:EntitiesDescriptor>");
+        for level in 0..depth {
+            if level == 0 {
+                xml.push_str(
+                    r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata">"#,
+                );
+            } else {
+                xml.push_str("<md:EntitiesDescriptor>");
+            }
         }
         xml.push_str(inner);
         for _ in 0..depth {
@@ -1113,7 +1233,7 @@ mod test {
     fn test_entities_descriptor_max_depth_boundary_and_direct_serde() {
         let exact = nested_entities_xml(
             MAX_ENTITIES_DESCRIPTOR_DEPTH,
-            r#"<md:EntityDescriptor entityID="https://leaf.example.org"/>"#,
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://leaf.example.org"/>"#,
         );
         assert!(exact.parse::<EntitiesDescriptor>().is_ok());
         assert!(exact.parse::<EntityDescriptorType>().is_ok());
@@ -1168,7 +1288,8 @@ mod test {
                 .is_ok()
         );
         assert!(matches!(
-            "<md:EntitiesDescriptor>".parse::<EntitiesDescriptor>(),
+            r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata">"#
+                .parse::<EntitiesDescriptor>(),
             Err(ParseError::Xml(_))
         ));
     }
@@ -1193,15 +1314,15 @@ mod test {
     }
 
     #[test]
-    fn test_entities_descriptor_rejects_duplicate_scalar_fields() {
+    fn test_entities_descriptor_ignores_extensions() {
         let xml = r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata">
           <md:Extensions/>
           <md:Extensions/>
         </md:EntitiesDescriptor>"#;
-        assert!(matches!(
-            xml.parse::<EntitiesDescriptor>(),
-            Err(ParseError::Xml(_))
-        ));
+        assert_eq!(
+            EntitiesDescriptor::from_xml(xml).unwrap(),
+            EntitiesDescriptor::default()
+        );
     }
 
     #[test]
@@ -1220,31 +1341,28 @@ mod test {
         </md:EntitiesDescriptor>"#;
 
         let parsed: EntityDescriptorType = xml.parse().expect("valid nested metadata");
-        let ids: Vec<&str> = parsed
-            .iter()
-            .map(|ed| ed.entity_id.as_deref().unwrap())
-            .collect();
+        let ids: Vec<&str> = parsed.iter().map(|(ed, _)| ed.entity_id.as_str()).collect();
         assert_eq!(ids, vec!["urn:a", "urn:b", "urn:c", "urn:d", "urn:e"]);
 
         let mut iter = parsed.iter();
         assert_eq!(
-            iter.next().and_then(|e| e.entity_id.as_deref()),
+            iter.next().map(|(e, _)| e.entity_id.as_str()),
             Some("urn:a")
         );
         let cloned = iter.clone();
-        let rest: Vec<&str> = cloned.map(|e| e.entity_id.as_deref().unwrap()).collect();
+        let rest: Vec<&str> = cloned.map(|(e, _)| e.entity_id.as_str()).collect();
         assert_eq!(rest, vec!["urn:b", "urn:c", "urn:d", "urn:e"]);
 
         let entities: EntitiesDescriptor = xml.parse().expect("valid EntitiesDescriptor");
         let entity_ids: Vec<&str> = entities
             .iter()
-            .map(|ed| ed.entity_id.as_deref().unwrap())
+            .map(|(ed, _)| ed.entity_id.as_str())
             .collect();
         assert_eq!(entity_ids, ids);
     }
 
     #[test]
-    fn test_iter_with_valid_until_propagates_minimum() {
+    fn test_iter_propagates_minimum() {
         let xml = r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" validUntil="2026-06-10T00:00:00Z">
           <md:EntityDescriptor entityID="urn:a"/>
           <md:EntityDescriptor entityID="urn:b" validUntil="2026-06-20T00:00:00Z"/>
@@ -1278,26 +1396,26 @@ mod test {
 
         let entities: EntitiesDescriptor = xml.parse().unwrap();
         let actual: Vec<(&str, Option<Timestamp>)> = entities
-            .iter_with_valid_until()
-            .map(|(ed, v)| (ed.entity_id.as_deref().unwrap(), v))
+            .iter()
+            .map(|(ed, v)| (ed.entity_id.as_str(), v))
             .collect();
         assert_eq!(actual, expected);
 
         let wrapped: EntityDescriptorType = xml.parse().unwrap();
         let wrapped_actual: Vec<(&str, Option<Timestamp>)> = wrapped
-            .iter_with_valid_until()
-            .map(|(ed, v)| (ed.entity_id.as_deref().unwrap(), v))
+            .iter()
+            .map(|(ed, v)| (ed.entity_id.as_str(), v))
             .collect();
         assert_eq!(wrapped_actual, expected);
 
         // Mid-iteration clone preserves inherited `validUntil`.
-        let mut iter = entities.iter_with_valid_until();
+        let mut iter = (&entities).into_iter();
         for _ in 0..4 {
             iter.next();
         }
         let cloned_rest: Vec<(&str, Option<Timestamp>)> = iter
             .clone()
-            .map(|(ed, v)| (ed.entity_id.as_deref().unwrap(), v))
+            .map(|(ed, v)| (ed.entity_id.as_str(), v))
             .collect();
         assert_eq!(cloned_rest, &expected[4..]);
 
@@ -1311,8 +1429,8 @@ mod test {
         </md:EntitiesDescriptor>"#;
         let no_root: EntitiesDescriptor = no_root_xml.parse().unwrap();
         let no_root_actual: Vec<(&str, Option<Timestamp>)> = no_root
-            .iter_with_valid_until()
-            .map(|(ed, v)| (ed.entity_id.as_deref().unwrap(), v))
+            .iter()
+            .map(|(ed, v)| (ed.entity_id.as_str(), v))
             .collect();
         assert_eq!(
             no_root_actual,
@@ -1325,12 +1443,12 @@ mod test {
 
         // Single-entity root via `EntityDescriptorType`.
         let single: EntityDescriptorType =
-            r#"<md:EntityDescriptor entityID="urn:single" validUntil="2026-07-01T00:00:00Z"/>"#
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:single" validUntil="2026-07-01T00:00:00Z"/>"#
                 .parse()
                 .unwrap();
         let single_actual: Vec<(&str, Option<Timestamp>)> = single
-            .iter_with_valid_until()
-            .map(|(ed, v)| (ed.entity_id.as_deref().unwrap(), v))
+            .iter()
+            .map(|(ed, v)| (ed.entity_id.as_str(), v))
             .collect();
         assert_eq!(
             single_actual,
@@ -1339,7 +1457,7 @@ mod test {
 
         // Empty `EntitiesDescriptor`.
         let empty = EntitiesDescriptor::default();
-        assert!(empty.iter_with_valid_until().next().is_none());
+        assert!(empty.iter().next().is_none());
     }
 
     #[test]
@@ -1394,7 +1512,7 @@ mod test {
         let ed_omitted: EntityDescriptor = omitted_proto.parse().unwrap();
         assert_eq!(
             ed_omitted.sso_binding_location_ignoring_expiry(HTTP_POST_BINDING),
-            Some("https://idp.example.org/default/sso")
+            None
         );
     }
 
@@ -1432,12 +1550,46 @@ mod test {
 
         let org = ed.organization.as_ref().unwrap();
         assert_eq!(org.organization_names[0].lang, None);
-        assert_eq!(org.organization_names[0].value, "");
+        assert_eq!(org.organization_names[0].value, " ");
         assert_eq!(
             org.organization_display_names[0].lang.as_deref(),
             Some("fr")
         );
-        assert_eq!(org.organization_display_names[0].value, "");
+        assert_eq!(org.organization_display_names[0].value, "   \n\t  ");
+    }
+
+    #[test]
+    fn metadata_round_trips_attribute_and_text_whitespace() {
+        let ws = "&#x9;&#xD;&#xA;";
+        let xml = format!(
+            r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}" entityID="urn:{ws}sp&amp;test"
+                xmlns:mdui="urn:oasis:names:tc:SAML:metadata:ui" xmlns:remd="http://refeds.org/metadata">
+              <md:SPSSODescriptor protocolSupportEnumeration="urn:a{ws}urn:b">
+                <md:Extensions>
+                  <mdui:UIInfo>
+                    <mdui:DisplayName xml:lang="en{ws}">A&amp;B{ws}C</mdui:DisplayName>
+                    <mdui:DisplayName xml:lang="de">{ws}</mdui:DisplayName>
+                    <mdui:Keywords xml:lang="en">one{ws}two</mdui:Keywords>
+                    <mdui:Logo height="1" width="2">urn:{ws}logo</mdui:Logo>
+                  </mdui:UIInfo>
+                </md:Extensions>
+                <md:SingleLogoutService Binding="b{ws}" Location="l{ws}" ResponseLocation="r{ws}"/>
+                <md:AssertionConsumerService Binding="a{ws}" Location="c{ws}" index="0"/>
+                <md:AttributeConsumingService index="0">
+                  <md:ServiceName xml:lang="en">S{ws}P</md:ServiceName>
+                  <md:RequestedAttribute Name="mail{ws}"/>
+                </md:AttributeConsumingService>
+              </md:SPSSODescriptor>
+              <md:ContactPerson contactType="other" remd:contactType="urn:{ws}security">
+                <md:GivenName>A{ws}B</md:GivenName>
+              </md:ContactPerson>
+            </md:EntityDescriptor>"#
+        );
+        let ed = EntityDescriptor::from_xml(&xml).unwrap();
+        assert_eq!(ed.entity_id, "urn:\t\r\nsp&test");
+        let serialized = ed.to_xml().unwrap();
+        assert!(serialized.contains("A&amp;B\t&#xD;\nC"));
+        assert_eq!(EntityDescriptor::from_xml(&serialized).unwrap(), ed);
     }
 
     #[test]
@@ -1470,14 +1622,11 @@ mod test {
               <md:RequestedAttribute Name="mail"/>
             </md:AttributeConsumingService>
           </md:SPSSODescriptor>
-          <md:AuthnAuthorityDescriptor validUntil="2030-02-01T00:00:00Z"/>
-          <md:AttributeAuthorityDescriptor/>
-          <md:PDPDescriptor/>
-          <md:AffiliationDescriptor affiliationOwnerID="https://owner.example.org" validUntil="2030-03-01T00:00:00Z">
-            <md:AffiliateMember>https://member.example.org</md:AffiliateMember>
-          </md:AffiliationDescriptor>
+          <md:AuthnAuthorityDescriptor validUntil="2030-02-01T00:00:00Z" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+          <md:AttributeAuthorityDescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+          <md:PDPDescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
           <md:Organization/>
-          <md:ContactPerson/>
+          <md:ContactPerson contactType="technical"/>
         </md:EntityDescriptor>"#;
 
         let ed: EntityDescriptor = xml.parse().expect("full empty-vec EntityDescriptor");
@@ -1508,19 +1657,6 @@ mod test {
         assert_eq!(ed.attribute_authority_descriptors.len(), 1);
         assert_eq!(ed.pdp_descriptors.len(), 1);
 
-        let affiliation = ed
-            .affiliation_descriptor
-            .as_deref()
-            .expect("AffiliationDescriptor");
-        assert_eq!(
-            affiliation.affiliation_owner_id.as_deref(),
-            Some("https://owner.example.org")
-        );
-        assert_eq!(
-            affiliation.affiliate_members,
-            vec!["https://member.example.org"]
-        );
-
         let org = ed.organization.as_ref().expect("Organization");
         assert!(org.organization_names.is_empty());
         assert!(org.organization_display_names.is_empty());
@@ -1543,6 +1679,38 @@ mod test {
     }
 
     #[test]
+    fn affiliation_requires_owner_and_members() {
+        let xml = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:group">
+          <md:AffiliationDescriptor affiliationOwnerID="https://owner.example.org" validUntil="2030-03-01T00:00:00Z">
+            <md:AffiliateMember>https://member.example.org</md:AffiliateMember>
+          </md:AffiliationDescriptor>
+        </md:EntityDescriptor>"#;
+        let ed = EntityDescriptor::from_xml(xml).unwrap();
+        let serialized = ed.to_xml().unwrap();
+        assert_strict_namespaces(&serialized);
+        assert_eq!(EntityDescriptor::from_xml(&serialized).unwrap(), ed);
+        let mut affiliation = *ed.affiliation_descriptor.unwrap();
+        assert_eq!(
+            affiliation.affiliation_owner_id.as_deref(),
+            Some("https://owner.example.org")
+        );
+        assert_eq!(
+            affiliation.affiliate_members,
+            vec!["https://member.example.org"]
+        );
+        for owner in [None, Some(""), Some(" \t\r\n")] {
+            assert_unsupported(&AffiliationDescriptor {
+                affiliation_owner_id: owner.map(str::to_owned),
+                ..affiliation.clone()
+            });
+        }
+        affiliation.affiliate_members.push(" \t\r\n".to_owned());
+        assert_unsupported(&affiliation);
+        affiliation.affiliate_members.clear();
+        assert_unsupported(&affiliation);
+    }
+
+    #[test]
     fn test_signature_with_and_without_key_info() {
         let with_ki = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sig.example.org">
           <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
@@ -1560,6 +1728,7 @@ mod test {
               <ds:X509Data><ds:X509Certificate>CERT2</ds:X509Certificate></ds:X509Data>
             </ds:KeyInfo>
           </ds:Signature>
+          <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
         </md:EntityDescriptor>"#;
 
         let ed: EntityDescriptor = with_ki.parse().expect("signed EntityDescriptor");
@@ -1605,6 +1774,9 @@ mod test {
             </ds:SignedInfo>
             <ds:SignatureValue/>
           </ds:Signature>
+          <md:EntityDescriptor entityID="https://sig.example.org">
+            <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+          </md:EntityDescriptor>
         </md:EntitiesDescriptor>"#;
         let entities: EntitiesDescriptor = entities_sig.parse().expect("signed EntitiesDescriptor");
         assert!(entities.signature.is_some());
@@ -1622,6 +1794,7 @@ mod test {
     fn test_serialized_metadata_binds_saml2_and_remd_namespaces() {
         let xml = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"
             xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema"
             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
             xmlns:remd="http://refeds.org/metadata"
             entityID="https://entity.example.org">
@@ -1685,7 +1858,7 @@ mod test {
         let late = ts("2026-06-10T00:00:00Z");
 
         let base = EntityDescriptor {
-            entity_id: Some("https://idp.example.org".to_owned()),
+            entity_id: "https://idp.example.org".to_owned(),
             valid_until: None,
             ..EntityDescriptor::default()
         };
@@ -1758,7 +1931,7 @@ mod test {
 
         let entities = EntitiesDescriptor::from_str(&xml).expect("valid EntitiesDescriptor");
         let applied: Vec<EntityDescriptor> = entities
-            .iter_with_valid_until()
+            .iter()
             .map(|(entity, effective)| {
                 let cloned = entity.with_effective_valid_until(effective);
                 // Applying the effective bound must not alter unrelated metadata.
@@ -1770,12 +1943,7 @@ mod test {
 
         let summary: Vec<(&str, Option<Timestamp>)> = applied
             .iter()
-            .map(|ed| {
-                (
-                    ed.entity_id.as_deref().expect("entityID present"),
-                    ed.valid_until,
-                )
-            })
+            .map(|ed| (ed.entity_id.as_str(), ed.valid_until))
             .collect();
         assert_eq!(
             summary,
@@ -1792,7 +1960,8 @@ mod test {
         );
 
         // Borrowed leaves retain their original `valid_until` values.
-        let raw_later = entities.iter().nth(1).expect("urn:later leaf");
+        let (raw_later, effective) = entities.iter().nth(1).expect("urn:later leaf");
+        assert_eq!(effective, entities.valid_until);
         assert_eq!(raw_later.valid_until, Some(ts("2026-06-20T00:00:00Z")));
 
         // Clamped effective `valid_until` enforces outer expiration on `sso_binding_location_at`.
@@ -1822,7 +1991,7 @@ mod test {
         </md:EntitiesDescriptor>"#;
         let unbounded = EntitiesDescriptor::from_str(unbounded_xml).expect("valid unbounded");
         let unbounded_effective: Vec<Option<Timestamp>> = unbounded
-            .iter_with_valid_until()
+            .iter()
             .map(|(entity, effective)| entity.with_effective_valid_until(effective).valid_until)
             .collect();
         assert_eq!(
@@ -1947,27 +2116,27 @@ mod test {
         // Reject duplicate singular fields and missing required fields.
         for (bad, kind, field) in [
             (
-                r#"<EntityDescriptor><Organization/><Organization/></EntityDescriptor>"#,
+                r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><Organization/><Organization/></EntityDescriptor>"#,
                 "duplicate",
                 "Organization",
             ),
             (
-                r#"<EntityDescriptor><IDPSSODescriptor><Organization/><Organization/></IDPSSODescriptor></EntityDescriptor>"#,
+                r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><IDPSSODescriptor><Organization/><Organization/></IDPSSODescriptor></EntityDescriptor>"#,
                 "duplicate",
                 "Organization",
             ),
             (
-                r#"<EntityDescriptor><SPSSODescriptor><KeyDescriptor/></SPSSODescriptor></EntityDescriptor>"#,
+                r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><SPSSODescriptor><KeyDescriptor/></SPSSODescriptor></EntityDescriptor>"#,
                 "missing",
                 "KeyInfo",
             ),
             (
-                r#"<EntityDescriptor><SPSSODescriptor><AttributeConsumingService/></SPSSODescriptor></EntityDescriptor>"#,
+                r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><SPSSODescriptor><AttributeConsumingService/></SPSSODescriptor></EntityDescriptor>"#,
                 "missing",
                 "@index",
             ),
             (
-                r#"<EntityDescriptor><SPSSODescriptor><AttributeConsumingService index="0"><RequestedAttribute/></AttributeConsumingService></SPSSODescriptor></EntityDescriptor>"#,
+                r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><SPSSODescriptor><AttributeConsumingService index="0"><RequestedAttribute/></AttributeConsumingService></SPSSODescriptor></EntityDescriptor>"#,
                 "missing",
                 "@Name",
             ),
@@ -1991,12 +2160,9 @@ mod test {
                 let mut current = EntitiesDescriptor::default();
                 current
                     .descriptors
-                    .push(EntityDescriptorType::EntityDescriptor(Box::new(
-                        EntityDescriptor {
-                            entity_id: Some("https://deep.example.org".to_owned()),
-                            ..EntityDescriptor::default()
-                        },
-                    )));
+                    .push(EntityDescriptorType::EntityDescriptor(Box::new(sp_entity(
+                        "https://deep.example.org",
+                    ))));
                 for _ in 1..DEPTH {
                     let mut next = EntitiesDescriptor::default();
                     next.descriptors
@@ -2029,14 +2195,14 @@ mod test {
             .push(EntityDescriptorType::EntityDescriptor(Box::new(ed)));
         assert_eq!(two.xml_size_hint(), 4096);
 
-        let mut flat_iter = two.iter_with_valid_until();
+        let mut flat_iter = two.iter();
         assert_eq!(flat_iter.by_ref().count(), 2);
         assert_eq!(flat_iter.next(), None);
         assert_eq!(flat_iter.stack.capacity(), 0);
 
         let wrapped = EntityDescriptorType::EntitiesDescriptor(Box::new(two));
         assert_eq!(wrapped.xml_size_hint(), 4096);
-        let mut wrapped_iter = wrapped.iter_with_valid_until();
+        let mut wrapped_iter = wrapped.iter();
         assert_eq!(wrapped_iter.by_ref().count(), 2);
         assert_eq!(wrapped_iter.next(), None);
         assert_eq!(wrapped_iter.stack.capacity(), 0);
@@ -2046,7 +2212,7 @@ mod test {
         let mut single_iter = single.iter();
         assert!(single_iter.next().is_some());
         assert!(single_iter.next().is_none());
-        assert_eq!(single_iter.0.stack.capacity(), 0);
+        assert_eq!(single_iter.stack.capacity(), 0);
     }
 
     #[test]
@@ -2115,6 +2281,13 @@ mod test {
     #[test]
     fn test_rejects_mismatched_root_element_and_namespace() {
         for xml in [
+            r#"<md:EntityDescriptor entityID="urn:test"/>"#,
+            r#"<EntityDescriptor entityID="urn:test"/>"#,
+            r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><ext:Unknown/></EntityDescriptor>"#,
+        ] {
+            assert!(EntityDescriptor::from_xml(xml).is_err(), "accepted {xml}");
+        }
+        for xml in [
             "<Arbitrary/>",
             "<EntitiesDescriptor/>",
             r#"<EntityDescriptor xmlns="urn:wrong"/>"#,
@@ -2155,7 +2328,8 @@ mod test {
 
     #[test]
     fn test_role_descriptor_limit_and_strict_valid_until() {
-        let mut at_limit = String::from("<md:EntityDescriptor>");
+        let mut at_limit =
+            format!(r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}" entityID="urn:test">"#);
         for _ in 0..MAX_ROLE_DESCRIPTORS_PER_ENTITY {
             at_limit.push_str("<md:IDPSSODescriptor/>");
         }
@@ -2177,9 +2351,9 @@ mod test {
         ));
 
         for bad in [
-            r#"<md:EntityDescriptor validUntil="2026-01-01T00:00:00+00:00"/>"#,
-            r#"<md:EntityDescriptor><md:IDPSSODescriptor validUntil="2026-01-01T23:59:60Z"/></md:EntityDescriptor>"#,
-            r#"<md:EntityDescriptor><md:AffiliationDescriptor validUntil="0000-01-01T00:00:00Z"/></md:EntityDescriptor>"#,
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test" validUntil="2026-01-01T00:00:00+00:00"/>"#,
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><md:IDPSSODescriptor validUntil="2026-01-01T23:59:60Z"/></md:EntityDescriptor>"#,
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test"><md:AffiliationDescriptor validUntil="0000-01-01T00:00:00Z"/></md:EntityDescriptor>"#,
         ] {
             assert!(
                 matches!(bad.parse::<EntityDescriptor>(), Err(ParseError::Xml(_))),
@@ -2187,7 +2361,7 @@ mod test {
             );
         }
         assert!(matches!(
-            r#"<md:EntitiesDescriptor validUntil="2026-01-01T00:00:00-05:00"/>"#
+            r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" validUntil="2026-01-01T00:00:00-05:00"/>"#
                 .parse::<EntitiesDescriptor>(),
             Err(ParseError::Xml(_))
         ));
@@ -2197,14 +2371,14 @@ mod test {
     fn test_contact_people_limit() {
         let ok_contacts = "<md:ContactPerson/>".repeat(MAX_CONTACT_PEOPLE_PER_ENTITY);
         let at_limit = format!(
-            r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}">{ok_contacts}</md:EntityDescriptor>"#
+            r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}" entityID="urn:test">{ok_contacts}</md:EntityDescriptor>"#
         );
         let parsed: EntityDescriptor = at_limit.parse().unwrap();
         assert_eq!(parsed.contact_people.len(), MAX_CONTACT_PEOPLE_PER_ENTITY);
 
         let over_contacts = "<md:ContactPerson/>".repeat(MAX_CONTACT_PEOPLE_PER_ENTITY + 1);
         let over_limit = format!(
-            r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}">{over_contacts}</md:EntityDescriptor>"#
+            r#"<md:EntityDescriptor xmlns:md="{SAML_METADATA_NS}" entityID="urn:test">{over_contacts}</md:EntityDescriptor>"#
         );
         assert!(matches!(
             over_limit.parse::<EntityDescriptor>(),
@@ -2264,7 +2438,7 @@ mod test {
                     *next_id += 1;
                     descriptors.push(EntityDescriptorType::EntityDescriptor(Box::new(
                         EntityDescriptor {
-                            entity_id: Some(format!("urn:entity:{id}")),
+                            entity_id: format!("urn:entity:{id}"),
                             valid_until: draw_opt_ts(tc),
                             ..EntityDescriptor::default()
                         },
@@ -2297,17 +2471,14 @@ mod test {
                         oracle_entities(nested, effective, out);
                     }
                     EntityDescriptorType::EntityDescriptor(ed) => {
-                        out.push((
-                            ed.entity_id.as_deref().unwrap().to_owned(),
-                            earlier(effective, ed.valid_until),
-                        ));
+                        out.push((ed.entity_id.clone(), earlier(effective, ed.valid_until)));
                     }
                 }
             }
         }
 
         #[hegel::test]
-        fn entities_descriptor_iter_with_valid_until_matches_recursive_oracle(tc: TestCase) {
+        fn entities_descriptor_iter_matches_recursive_oracle(tc: TestCase) {
             let mut budget = 40;
             let mut next_id = 0;
             let root = draw_entities(&tc, 0, 10, &mut budget, &mut next_id);
@@ -2315,29 +2486,20 @@ mod test {
             let mut expected = Vec::new();
             oracle_entities(&root, None, &mut expected);
 
-            let mut iter = root.iter_with_valid_until();
+            let mut iter = root.iter();
             let actual: Vec<(String, Option<Timestamp>)> = iter
                 .by_ref()
-                .map(|(ed, v)| (ed.entity_id.as_deref().unwrap().to_owned(), v))
+                .map(|(ed, v)| (ed.entity_id.clone(), v))
                 .collect();
             assert_eq!(actual, expected, "root: {root:?}");
             assert_eq!(iter.next(), None);
             assert_eq!(iter.next(), None);
 
-            let mut id_iter = root.iter();
-            let actual_ids: Vec<&str> = id_iter
-                .by_ref()
-                .map(|ed| ed.entity_id.as_deref().unwrap())
-                .collect();
-            let expected_ids: Vec<&str> = expected.iter().map(|(id, _)| id.as_str()).collect();
-            assert_eq!(actual_ids, expected_ids, "root: {root:?}");
-            assert_eq!(id_iter.next(), None);
-
             let wrapped = EntityDescriptorType::EntitiesDescriptor(Box::new(root));
-            let mut wrapped_iter = wrapped.iter_with_valid_until();
+            let mut wrapped_iter = (&wrapped).into_iter();
             let wrapped_actual: Vec<(String, Option<Timestamp>)> = wrapped_iter
                 .by_ref()
-                .map(|(ed, v)| (ed.entity_id.as_deref().unwrap().to_owned(), v))
+                .map(|(ed, v)| (ed.entity_id.clone(), v))
                 .collect();
             assert_eq!(wrapped_actual, expected, "root: {wrapped:?}");
             assert_eq!(wrapped_iter.next(), None);

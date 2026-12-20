@@ -9,7 +9,7 @@ use samael::crypto::{
     KeySpec, PrivateKey, SignatureAlgorithm, SignaturePolicy, SigningCredentials,
     sign_xml_with_rng,
 };
-use samael::idp::{AuthnResponseParams, Error as IdpError, IdentityProvider};
+use samael::idp::{AuthnResponseParams, Error as IdpError, IdentityProvider, ResponseSigning};
 use samael::key_info::{KeyInfo, X509Data};
 use samael::metadata::{
     Binding, Endpoint, EntitiesDescriptor, EntityDescriptor, EntityDescriptorType,
@@ -17,7 +17,7 @@ use samael::metadata::{
 };
 use samael::ns::SAML_PROTOCOL_NS;
 use samael::signature::Signature;
-use samael::traits::ToXml as _;
+use samael::traits::{ToXml as _, ToXmlDocument as _};
 
 pub use crate::common::{
     KeyWrapSpec, build_encrypted_assertion_with_rng, build_encrypted_key_with_rng,
@@ -140,7 +140,7 @@ impl KeyBank {
             PrivateKey::generate_with_rng(KeySpec::EcP256, &mut rng).expect("generate EC key");
         let cert = Certificate::self_signed_at_with_rng(
             &key,
-            &CertificateParams::new("ec256-seed.example", "ec256-seed.example", 365),
+            &CertificateParams::new("ec256-seed.example", 365),
             valid_start,
             &mut rng,
         )
@@ -185,7 +185,7 @@ impl KeyBank {
             PrivateKey::from_rsa_pkcs1_der(DST_RSA2048_1_DER).expect("load dst_rsa2048_1.der");
         let r2048_1_cert = Certificate::self_signed_at_with_rng(
             &r2048_1_key,
-            &CertificateParams::new("dst-rsa2048-1.example", "dst-rsa2048-1.example", 365),
+            &CertificateParams::new("dst-rsa2048-1.example", 365),
             valid_start,
             &mut rng,
         )
@@ -196,7 +196,7 @@ impl KeyBank {
             PrivateKey::from_rsa_pkcs1_der(DST_RSA2048_2_DER).expect("load dst_rsa2048_2.der");
         let r2048_2_cert = Certificate::self_signed_at_with_rng(
             &r2048_2_key,
-            &CertificateParams::new("dst-rsa2048-2.example", "dst-rsa2048-2.example", 365),
+            &CertificateParams::new("dst-rsa2048-2.example", 365),
             valid_start,
             &mut rng,
         )
@@ -238,7 +238,7 @@ impl KeyBank {
             let key = PrivateKey::generate_with_rng(spec, &mut rng).expect("generate EC key");
             let cert = Certificate::self_signed_at_with_rng(
                 &key,
-                &CertificateParams::new(cn, cn, days),
+                &CertificateParams::new(cn, days),
                 start,
                 &mut rng,
             )
@@ -422,6 +422,17 @@ impl ResponseMode {
     #[must_use]
     pub const fn is_encrypted(self) -> bool {
         matches!(self, Self::Case1b | Self::Case1bInnerSigned | Self::Case3)
+    }
+
+    /// Corresponding [`ResponseSigning`] mode for plaintext responses, or `None` when encrypted.
+    #[must_use]
+    pub const fn response_signing(self) -> Option<ResponseSigning> {
+        match self {
+            Self::Case1a => Some(ResponseSigning::Response),
+            Self::Case2 => Some(ResponseSigning::Assertion),
+            Self::Case1aInnerSigned => Some(ResponseSigning::ResponseAndAssertion),
+            Self::Case1b | Self::Case1bInnerSigned | Self::Case3 => None,
+        }
     }
 }
 
@@ -742,7 +753,7 @@ pub fn build_idp_entity_descriptor(
     };
 
     EntityDescriptor {
-        entity_id: Some(entity_id.to_owned()),
+        entity_id: entity_id.to_owned(),
         valid_until: entity_valid_until,
         idp_sso_descriptors: vec![desc],
         ..EntityDescriptor::default()
@@ -761,7 +772,6 @@ pub fn wrap_in_entities_descriptor(
         valid_until: outer_valid_until,
         cache_duration: None,
         signature: None,
-        extensions: None,
         descriptors: entities
             .into_iter()
             .map(|ed| EntityDescriptorType::EntityDescriptor(Box::new(ed)))

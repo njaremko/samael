@@ -1,26 +1,31 @@
 use jiff::{SignedDuration, Timestamp};
 use samael_core::attribute::{Attribute, AttributeValue};
-use samael_core::ns::{SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER};
-use samael_core::traits::{is_valid_ncname, trim_xml_ws};
+use samael_core::ns::{
+    MAX_NAME_ID_CHARS, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT,
+    SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER,
+};
+use samael_core::timing::truncate_millis;
+use samael_core::traits::{is_valid_ncname, non_empty_trimmed, trim_xml_ws};
 use samael_core::url::validate_http_endpoint_url;
 use samael_crypto::{
     EntropySource, SigningCredentials, gen_saml_assertion_id_with_rng,
     gen_saml_response_id_with_rng,
 };
+use samael_metadata::NameIdFormat;
 use samael_schema::{
-    Assertion, AttributeStatement, AudienceRestriction, AuthnContext, AuthnContextClassRef,
-    AuthnStatement, Conditions, Issuer, NameId, Response, Status, StatusCode, Subject,
-    SubjectConfirmation, SubjectConfirmationData,
+    Assertion, AttributeStatement, AudienceRestriction, AuthnContext, AuthnContextComparison,
+    AuthnContextRefs, AuthnStatement, Conditions, Issuer, NameId, NameIdPolicy, Response, Status,
+    StatusCode, Subject, SubjectConfirmation, SubjectConfirmationData,
 };
 
 use crate::ext::build_signature_template;
 
 use super::error::Error;
-use super::sp_metadata::RequiredAttribute;
+use super::sp_metadata::{RequiredAttribute, SpMetadata};
 use super::verified_request::ValidatedAuthnRequest;
 
 /// Default SAML 1.1 `unspecified` NameID format URI (SAML 2.0 Core §8.3.1).
-pub const DEFAULT_NAME_ID_FORMAT: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified";
+pub const DEFAULT_NAME_ID_FORMAT: &str = NameIdFormat::Unspecified.uri();
 
 /// Default SAML 2.0 `unspecified` authentication context class reference URI.
 pub const DEFAULT_AUTHN_CONTEXT_CLASS_REF: &str =
@@ -67,14 +72,14 @@ impl<'a> ResponseAttribute<'a> {
         }
     }
 
-    /// Creates a single-valued attribute copying `name` and optional `format` from a
+    /// Creates a single-valued attribute copying the name, format and friendly name from a
     /// [`RequiredAttribute`] declared in SP metadata.
     #[must_use]
     pub fn from_required(attr: &'a RequiredAttribute, value: &'a str) -> Self {
         Self {
             name: attr.name.as_str(),
             format: attr.format.as_deref(),
-            friendly_name: None,
+            friendly_name: attr.friendly_name.as_deref(),
             values: AttributeValues::Single(value),
         }
     }
@@ -121,18 +126,43 @@ impl<'a> ResponseAttribute<'a> {
     }
 }
 
+/// Elements to sign in a successful SAML response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ResponseSigning {
+    /// Sign the outer `Response` only (the default without SP metadata).
+    #[default]
+    Response,
+    /// Sign only the `Assertion`, leaving the outer `Response` unsigned.
+    Assertion,
+    /// Sign the `Assertion` first, then sign the `Response` containing it.
+    /// This satisfies `WantAssertionsSigned="true"` while preserving outer response
+    /// signing for Web Browser SSO (Profiles §4.1.4.2).
+    ResponseAndAssertion,
+}
+
+impl ResponseSigning {
+    fn for_sp(wants_assertions_signed: bool) -> Self {
+        if wants_assertions_signed {
+            Self::ResponseAndAssertion
+        } else {
+            Self::Response
+        }
+    }
+}
+
 /// Parameters for constructing a SAML 2.0 `AuthnResponse`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AuthnResponseParams<'a> {
-    /// IdP entity ID written to the `Response` and `Assertion` `Issuer` elements (must be non-empty).
+    /// IdP entity ID written to both `Issuer` elements (1 to 1,024 characters after trimming).
     pub issuer: &'a str,
-    /// Target SP entity ID written to `Conditions` `AudienceRestriction` (must be non-empty).
+    /// SP entity ID written to `AudienceRestriction` (1 to 1,024 characters after trimming).
     pub audience: &'a str,
     /// SP Assertion Consumer Service URL written to `Response/@Destination` and
     /// `SubjectConfirmationData/@Recipient` (must be a valid HTTP or HTTPS endpoint URL).
     pub acs_url: &'a str,
-    /// Authenticated principal's `NameID` value (must be non-empty).
+    /// Non-empty `NameID` value. Persistent and transient IDs allow up to 256 trimmed characters.
     pub subject_name_id: &'a str,
     /// Subject `NameID` `Format` URI; defaults to [`DEFAULT_NAME_ID_FORMAT`] (must be non-empty).
     pub name_id_format: &'a str,
@@ -153,6 +183,14 @@ pub struct AuthnResponseParams<'a> {
     /// Optional `SessionNotOnOrAfter` timestamp written to `AuthnStatement` (must be strictly
     /// after the issue instant when `Some`).
     pub session_not_on_or_after: Option<Timestamp>,
+    /// Time of authentication, defaulting to the issue instant. Must not be in the future.
+    /// System-clock builders cap it at the millisecond-truncated issue instant; explicit-time
+    /// builders preserve it exactly and reject values later than the supplied issue instant.
+    pub authn_instant: Option<Timestamp>,
+    /// Elements to sign. See [`Self::signing()`] for metadata defaults.
+    pub signing: ResponseSigning,
+    requested_name_id_policy: Option<&'a NameIdPolicy>,
+    exact_authn_context_refs: Option<&'a AuthnContextRefs>,
 }
 
 impl<'a> AuthnResponseParams<'a> {
@@ -178,12 +216,24 @@ impl<'a> AuthnResponseParams<'a> {
             validity: DEFAULT_RESPONSE_VALIDITY,
             session_index: None,
             session_not_on_or_after: None,
+            authn_instant: None,
+            signing: ResponseSigning::Response,
+            requested_name_id_policy: None,
+            exact_authn_context_refs: None,
         }
     }
 
     /// Creates parameters pre-populated from a [`ValidatedAuthnRequest`], binding
     /// `audience` to `validated.sp_entity_id()`, `acs_url` to `validated.acs_url()`, and
-    /// `in_response_to` to `validated.request().id`.
+    /// `in_response_to` to `validated.request_id()`. Signing defaults to both elements if
+    /// `WantAssertionsSigned` was true at validation time, otherwise the response alone.
+    ///
+    /// The builder enforces a requested non-`unspecified` NameID format. It cannot issue
+    /// an `EncryptedID` or honor a non-empty `SPNameQualifier`.
+    ///
+    /// An exact comparison (including omitted `Comparison`) requires a matching class
+    /// reference. The builder cannot satisfy exact declaration references (Core §3.3.2.2.1).
+    /// The caller must enforce other comparisons according to local policy.
     ///
     /// Callers should verify that `validated.acs_binding()` matches the SAML binding they
     /// actually use to deliver the response (for example, `Binding::HttpPost.uri()`).
@@ -193,13 +243,67 @@ impl<'a> AuthnResponseParams<'a> {
         validated: &'a ValidatedAuthnRequest,
         subject_name_id: &'a str,
     ) -> Self {
-        Self::new(
+        let mut params = Self::new(
             issuer,
             validated.sp_entity_id(),
             validated.acs_url(),
             subject_name_id,
         )
-        .in_response_to(validated.request().id.as_str())
+        .in_response_to(validated.request_id())
+        .signing(ResponseSigning::for_sp(validated.wants_assertions_signed));
+        params.requested_name_id_policy = validated.name_id_policy();
+        if let Some(context) = validated.requested_authn_context()
+            && matches!(
+                context.comparison,
+                None | Some(AuthnContextComparison::Exact)
+            )
+        {
+            params.exact_authn_context_refs = Some(context.refs());
+        }
+        params
+    }
+
+    /// Initializes IdP-initiated SSO from current SP metadata.
+    pub fn for_sp(
+        issuer: &'a str,
+        sp: &'a SpMetadata,
+        subject_name_id: &'a str,
+    ) -> Result<Self, Error> {
+        Self::for_sp_at(issuer, sp, subject_name_id, Timestamp::now())
+    }
+
+    /// Selects the SP audience, default HTTP-POST ACS and signing mode at `now` for
+    /// IdP-initiated SSO. Leaves `InResponseTo` unset.
+    pub fn for_sp_at(
+        issuer: &'a str,
+        sp: &'a SpMetadata,
+        subject_name_id: &'a str,
+        now: Timestamp,
+    ) -> Result<Self, Error> {
+        let acs = sp.acs_at(now)?;
+        let signing = ResponseSigning::for_sp(sp.wants_assertions_signed_at(now)?);
+        Ok(Self::new(
+            issuer,
+            sp.entity_id(),
+            trim_xml_ws(&acs.location),
+            subject_name_id,
+        )
+        .signing(signing))
+    }
+
+    /// Overrides the signing mode, including the metadata default of signing both
+    /// elements for `WantAssertionsSigned="true"` and the response alone otherwise.
+    #[must_use]
+    pub const fn signing(mut self, signing: ResponseSigning) -> Self {
+        self.signing = signing;
+        self
+    }
+
+    /// Sets the original authentication time, for example when reusing an IdP session.
+    #[must_use]
+    pub const fn authn_instant(mut self, instant: Timestamp) -> Self {
+        self.authn_instant = Some(instant);
+        self
     }
 
     /// Sets the subject `NameID` format URI.
@@ -252,6 +356,45 @@ impl<'a> AuthnResponseParams<'a> {
         self.session_not_on_or_after = Some(session_not_on_or_after);
         self
     }
+
+    pub(super) fn at_system_time(mut self, raw_now: Timestamp) -> Result<(Self, Timestamp), Error> {
+        // Check the full clock sample before rounding down the issue instant.
+        if self.authn_instant.is_some_and(|instant| instant > raw_now) {
+            return Err(Error::AuthnInstantInFuture);
+        }
+        let issue_instant = truncate_millis(raw_now);
+        self.authn_instant = self.authn_instant.map(|instant| instant.min(issue_instant));
+        Ok((self, issue_instant))
+    }
+
+    fn validate_name_id(&self) -> Result<(), Error> {
+        let format = trim_xml_ws(self.name_id_format);
+        if let Some(policy) = self.requested_name_id_policy {
+            let requested = policy.format.as_deref().map(trim_xml_ws);
+            // We emit only plaintext NameID and cannot authorize affiliations (Core §3.4.1.1, E15).
+            if requested == Some(NAMEID_FORMAT_ENCRYPTED)
+                || non_empty_trimmed(policy.sp_name_qualifier.as_deref()).is_some()
+            {
+                return Err(Error::NameIdPolicyMismatch);
+            }
+            if requested.is_some_and(|f| f != DEFAULT_NAME_ID_FORMAT && f != format) {
+                return Err(Error::NameIdFormatMismatch);
+            }
+        }
+        if format == NAMEID_FORMAT_ENCRYPTED {
+            return Err(Error::InvalidConfiguration(
+                "encrypted NameID format requires EncryptedID, not a plaintext NameID".to_owned(),
+            ));
+        }
+        if matches!(format, NAMEID_FORMAT_PERSISTENT | NAMEID_FORMAT_TRANSIENT)
+            && trim_xml_ws(self.subject_name_id).chars().count() > MAX_NAME_ID_CHARS
+        {
+            return Err(Error::InvalidConfiguration(format!(
+                "persistent or transient NameID exceeds {MAX_NAME_ID_CHARS} characters"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn build_conditions(audience: &str, now: Timestamp, not_on_or_after: Timestamp) -> Conditions {
@@ -259,7 +402,7 @@ fn build_conditions(audience: &str, now: Timestamp, not_on_or_after: Timestamp) 
         not_before: Some(now),
         not_on_or_after: Some(not_on_or_after),
         audience_restrictions: vec![AudienceRestriction {
-            audience: vec![audience.to_owned()],
+            audiences: vec![audience.to_owned()],
         }],
         one_time_use: None,
         proxy_restriction: None,
@@ -269,19 +412,18 @@ fn build_conditions(audience: &str, now: Timestamp, not_on_or_after: Timestamp) 
 
 fn build_authn_statement(
     class: &str,
-    now: Timestamp,
+    authn_instant: Timestamp,
     session_index: Option<&str>,
     session_not_on_or_after: Option<Timestamp>,
 ) -> AuthnStatement {
     AuthnStatement {
-        authn_instant: Some(now),
+        authn_instant: Some(authn_instant),
         session_index: session_index.map(str::to_owned),
         session_not_on_or_after,
         subject_locality: None,
         authn_context: Some(AuthnContext {
-            value: Some(AuthnContextClassRef {
-                value: Some(class.to_owned()),
-            }),
+            authn_context_class_ref: Some(class.to_owned()),
+            ..AuthnContext::default()
         }),
     }
 }
@@ -291,7 +433,7 @@ fn build_attributes(attributes: &[ResponseAttribute<'_>]) -> Vec<Attribute> {
         .iter()
         .map(|attr| Attribute {
             friendly_name: attr.friendly_name.map(str::to_owned),
-            name: Some(attr.name.to_owned()),
+            name: attr.name.to_owned(),
             name_format: attr.format.map(str::to_owned),
             values: attr
                 .values()
@@ -335,7 +477,7 @@ fn build_assertion(
                 params.name_id_format,
             )),
             subject_confirmations: vec![SubjectConfirmation {
-                method: Some(SUBJECT_CONFIRMATION_METHOD_BEARER.to_owned()),
+                method: SUBJECT_CONFIRMATION_METHOD_BEARER.to_owned(),
                 name_id: None,
                 subject_confirmation_data: Some(SubjectConfirmationData {
                     not_before: None,
@@ -350,7 +492,7 @@ fn build_assertion(
         conditions: Some(build_conditions(params.audience, now, not_on_or_after)),
         authn_statements: vec![build_authn_statement(
             params.authn_context_class_ref,
-            now,
+            params.authn_instant.unwrap_or(now),
             params.session_index,
             params.session_not_on_or_after,
         )],
@@ -358,12 +500,7 @@ fn build_assertion(
     })
 }
 
-/// Builds an unsigned SAML 2.0 `Response` containing an enveloped `<ds:Signature>` template
-/// populated from `credentials` (reusing the cached MIME base64 leaf certificate and
-/// including any attached intermediate certificates).
-///
-/// Uses a single `now` instant for `Response/@IssueInstant`, `Assertion/@IssueInstant`,
-/// `AuthnStatement/@AuthnInstant`, and `Conditions/@NotBefore`.
+/// Builds the response and all selected signature templates before serialization.
 pub(crate) fn build_response_template(
     params: &AuthnResponseParams<'_>,
     credentials: &SigningCredentials,
@@ -411,6 +548,24 @@ pub(crate) fn build_response_template(
             }
         }
     }
+    if params.authn_instant.is_some_and(|instant| instant > now) {
+        return Err(Error::AuthnInstantInFuture);
+    }
+    super::check_entity_id_length(trim_xml_ws(params.issuer))?;
+    super::check_entity_id_length(trim_xml_ws(params.audience))?;
+    params.validate_name_id()?;
+    if let Some(refs) = params.exact_authn_context_refs {
+        let AuthnContextRefs::ClassRefs(classes) = refs else {
+            return Err(Error::AuthnContextMismatch);
+        };
+        let class = trim_xml_ws(params.authn_context_class_ref);
+        if !classes
+            .iter()
+            .any(|requested| trim_xml_ws(requested) == class)
+        {
+            return Err(Error::AuthnContextMismatch);
+        }
+    }
     if params.session_not_on_or_after.is_some_and(|t| t <= now) {
         return Err(Error::InvalidConfiguration(
             "response session_not_on_or_after must be strictly after issue instant".to_owned(),
@@ -432,8 +587,18 @@ pub(crate) fn build_response_template(
     };
 
     let response_id = gen_saml_response_id_with_rng(rng)?;
-    let assertion = build_assertion(params, issuer.clone(), now, not_on_or_after, rng)?;
-    let signature = build_signature_template(&response_id, credentials);
+    let mut assertion = build_assertion(params, issuer.clone(), now, not_on_or_after, rng)?;
+    if matches!(
+        params.signing,
+        ResponseSigning::Assertion | ResponseSigning::ResponseAndAssertion
+    ) {
+        assertion.signature = Some(build_signature_template(&assertion.id, credentials));
+    }
+    let signature = matches!(
+        params.signing,
+        ResponseSigning::Response | ResponseSigning::ResponseAndAssertion
+    )
+    .then(|| build_signature_template(&response_id, credentials));
 
     Ok(Response {
         id: response_id,
@@ -443,15 +608,15 @@ pub(crate) fn build_response_template(
         destination: Some(params.acs_url.to_owned()),
         consent: None,
         issuer: Some(issuer),
-        signature: Some(signature),
-        status: Some(Status {
+        signature,
+        status: Status {
             status_code: StatusCode {
-                value: Some(SAML_STATUS_SUCCESS.to_owned()),
+                value: SAML_STATUS_SUCCESS.to_owned(),
                 nested: None,
             },
             status_message: None,
             status_detail: None,
-        }),
+        },
         encrypted_assertion: None,
         assertion: Some(assertion),
     })

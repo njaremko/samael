@@ -22,7 +22,7 @@ pub use conditions::{
 };
 pub use encrypted_assertion::{
     CipherData, CipherValue, EncryptedAssertion, EncryptedData, EncryptedKey, EncryptionMethod,
-    MAX_ENCRYPTED_KEYS, Mgf,
+    MAX_ENCRYPTED_KEYS, Mgf, ReferenceList,
 };
 #[doc(hidden)]
 pub use encrypted_assertion::{
@@ -37,7 +37,7 @@ pub use requested_authn_context::{
 pub use response::Response;
 pub use samael_core::Timestamp;
 pub use samael_core::ns::DEFAULT_MAX_XML_BYTES;
-pub use samael_core::traits::{ParseError, ToXml, XmlWriteError, XmlWriter};
+pub use samael_core::traits::{ParseError, ToXml, ToXmlDocument, XmlWriteError, XmlWriter};
 pub use subject::{
     MAX_SUBJECT_CONFIRMATIONS, Subject, SubjectConfirmation, SubjectConfirmationData,
 };
@@ -46,13 +46,15 @@ use std::cell::Cell;
 use std::fmt;
 use std::io::Write;
 
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::attribute::Attribute;
 use samael_core::ns::{SAML_ASSERTION_NS, SAML_PROTOCOL_NS, XML_XS_NS};
 use samael_core::signature::Signature;
+use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
-    enter_depth, push_opt_attr, push_opt_timestamp_attr, push_timestamp_attr, write_all, write_opt,
-    write_text_element, write_text_elements,
+    IgnoredElement, enter_depth, push_opt_attr, push_opt_timestamp_attr, push_timestamp_attr,
+    push_xml_attr, set_unique_field, write_all, write_opt, write_text_element, write_text_elements,
+    write_xml_text,
 };
 use samael_core::{define_field_enum, impl_xml_parse, impl_xml_struct_deserialize};
 use serde::{Deserialize, Deserializer, de};
@@ -142,7 +144,6 @@ impl NameId {
 
 impl ToXml for NameId {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(NAME_ID_NAME);
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
 
@@ -156,21 +157,20 @@ impl ToXml for NameId {
         push_opt_attr(&mut root, "SPProvidedID", self.sp_provided_id.as_deref());
 
         writer.write_event(Event::Start(root))?;
-        writer.write_event(Event::Text(BytesText::new(&self.value)))?;
-        writer.write_event(Event::End(BytesEnd::new(NAME_ID_NAME)))?;
-        Ok(())
+        write_xml_text(writer, &self.value)?;
+        writer.write_event(Event::End(BytesEnd::new(NAME_ID_NAME)))
     }
 }
 
 /// SAML 2.0 `<saml2p:LogoutRequest>` protocol message requesting termination of a principal's session.
-#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct LogoutRequest {
     /// Unique XML identifier for this request (`ID`).
-    pub id: Option<String>,
+    pub id: String,
     /// SAML protocol version string, typically `"2.0"` (`Version`).
-    pub version: Option<String>,
+    pub version: String,
     /// UTC timestamp when the request was issued (`IssueInstant`).
-    pub issue_instant: Option<Timestamp>,
+    pub issue_instant: Timestamp,
     /// URI indicating the intended recipient address of this request (`Destination`).
     pub destination: Option<String>,
     /// URI indicating whether or how user consent was obtained (`Consent`).
@@ -189,26 +189,195 @@ pub struct LogoutRequest {
     pub name_id: Option<NameId>,
 }
 
-impl_xml_struct_deserialize! {
-    for LogoutRequest (
-        "a LogoutRequest attribute or child element",
-        "a SAML2 LogoutRequest element"
-    ) {
-        opt {
-            "@ID" => id,
-            "@Version" => version,
-            "@IssueInstant" => issue_instant [timestamp],
-            "@Destination" => destination,
-            "@Consent" => consent,
-            "@Reason" => reason,
-            "@NotOnOrAfter" => not_on_or_after [timestamp],
-            "Issuer" => issuer,
-            "Signature" => signature,
-            "NameID" => name_id,
+impl Default for LogoutRequest {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            version: "2.0".to_owned(),
+            issue_instant: Timestamp::UNIX_EPOCH,
+            destination: None,
+            consent: None,
+            reason: None,
+            not_on_or_after: None,
+            issuer: None,
+            signature: None,
+            session_indexes: Vec::new(),
+            name_id: None,
         }
-        vec {
-            "SessionIndex" => session_indexes,
+    }
+}
+
+impl<'de> Deserialize<'de> for LogoutRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "@ID",
+            "@Version",
+            "@IssueInstant",
+            "@Destination",
+            "@Consent",
+            "@Reason",
+            "@NotOnOrAfter",
+            "Issuer",
+            "Signature",
+            "BaseID",
+            "NameID",
+            "EncryptedID",
+            "SessionIndex",
+        ];
+
+        define_field_enum! {
+            enum Field("a LogoutRequest attribute or child element") {
+                "@ID" => Id,
+                "@Version" => Version,
+                "@IssueInstant" => IssueInstant,
+                "@Destination" => Destination,
+                "@Consent" => Consent,
+                "@Reason" => Reason,
+                "@NotOnOrAfter" => NotOnOrAfter,
+                "Issuer" => Issuer,
+                "Signature" => Signature,
+                "BaseID" => BaseId,
+                "NameID" => NameId,
+                "EncryptedID" => EncryptedId,
+                "SessionIndex" => SessionIndex,
+            }
         }
+
+        enum PrincipalId {
+            Name(NameId),
+            Base,
+            Encrypted,
+        }
+
+        struct LogoutRequestVisitor;
+
+        impl<'de> de::Visitor<'de> for LogoutRequestVisitor {
+            type Value = LogoutRequest;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a SAML2 LogoutRequest element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut id: Option<String> = None;
+                let mut version: Option<String> = None;
+                let mut issue_instant: Option<Timestamp> = None;
+                let mut destination: Option<String> = None;
+                let mut consent: Option<String> = None;
+                let mut reason: Option<String> = None;
+                let mut not_on_or_after: Option<Timestamp> = None;
+                let mut issuer: Option<Issuer> = None;
+                let mut signature: Option<Signature> = None;
+                let mut principal_id: Option<PrincipalId> = None;
+                let mut session_indexes = Vec::new();
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Id => set_unique_field(&mut id, &mut map, "@ID")?,
+                        Field::Version => set_unique_field(&mut version, &mut map, "@Version")?,
+                        Field::IssueInstant => {
+                            set_unique_saml_timestamp(
+                                &mut issue_instant,
+                                &mut map,
+                                "@IssueInstant",
+                            )?;
+                        }
+                        Field::Destination => {
+                            set_unique_field(&mut destination, &mut map, "@Destination")?;
+                        }
+                        Field::Consent => set_unique_field(&mut consent, &mut map, "@Consent")?,
+                        Field::Reason => set_unique_field(&mut reason, &mut map, "@Reason")?,
+                        Field::NotOnOrAfter => {
+                            set_unique_saml_timestamp(
+                                &mut not_on_or_after,
+                                &mut map,
+                                "@NotOnOrAfter",
+                            )?;
+                        }
+                        Field::Issuer => set_unique_field(&mut issuer, &mut map, "Issuer")?,
+                        Field::Signature => {
+                            set_unique_field(&mut signature, &mut map, "Signature")?;
+                        }
+                        Field::NameId => match principal_id {
+                            Some(PrincipalId::Name(_)) => {
+                                return Err(de::Error::duplicate_field("NameID"));
+                            }
+                            Some(PrincipalId::Base | PrincipalId::Encrypted) => {
+                                return Err(de::Error::custom(
+                                    "LogoutRequest must contain only one principal identifier (BaseID, NameID, or EncryptedID)",
+                                ));
+                            }
+                            None => {
+                                principal_id = Some(PrincipalId::Name(map.next_value()?));
+                            }
+                        },
+                        Field::BaseId => {
+                            if principal_id.is_some() {
+                                return Err(de::Error::custom(
+                                    "LogoutRequest must contain only one principal identifier (BaseID, NameID, or EncryptedID)",
+                                ));
+                            }
+                            let _ = map.next_value::<IgnoredElement>()?;
+                            principal_id = Some(PrincipalId::Base);
+                        }
+                        Field::EncryptedId => {
+                            if principal_id.is_some() {
+                                return Err(de::Error::custom(
+                                    "LogoutRequest must contain only one principal identifier (BaseID, NameID, or EncryptedID)",
+                                ));
+                            }
+                            let _ = map.next_value::<IgnoredElement>()?;
+                            principal_id = Some(PrincipalId::Encrypted);
+                        }
+                        Field::SessionIndex => session_indexes.push(map.next_value()?),
+                        Field::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let id = id.ok_or_else(|| de::Error::missing_field("@ID"))?;
+                let version = version.ok_or_else(|| de::Error::missing_field("@Version"))?;
+                let issue_instant =
+                    issue_instant.ok_or_else(|| de::Error::missing_field("@IssueInstant"))?;
+                let name_id = match principal_id {
+                    Some(PrincipalId::Name(name_id)) => Some(name_id),
+                    Some(PrincipalId::Base) => {
+                        return Err(de::Error::custom(
+                            "LogoutRequest BaseID principal identifier is not supported; expected NameID",
+                        ));
+                    }
+                    Some(PrincipalId::Encrypted) => {
+                        return Err(de::Error::custom(
+                            "LogoutRequest EncryptedID principal identifier is not supported; expected NameID",
+                        ));
+                    }
+                    None => return Err(de::Error::missing_field("NameID")),
+                };
+
+                Ok(LogoutRequest {
+                    id,
+                    version,
+                    issue_instant,
+                    destination,
+                    consent,
+                    reason,
+                    not_on_or_after,
+                    issuer,
+                    signature,
+                    session_indexes,
+                    name_id,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("LogoutRequest", FIELDS, LogoutRequestVisitor)
     }
 }
 
@@ -225,37 +394,37 @@ const PROTOCOL_SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 
 impl ToXml for LogoutRequest {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let Some(name_id) = &self.name_id else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "LogoutRequest requires a NameID principal identifier",
+            ));
+        };
         let mut root = BytesStart::new(LOGOUT_REQUEST_NAME);
         root.push_attribute(PROTOCOL_SCHEMA);
-        push_opt_attr(&mut root, "ID", self.id.as_deref());
-        push_opt_attr(&mut root, "Version", self.version.as_deref());
-        push_opt_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
+        push_xml_attr(&mut root, "ID", &self.id);
+        push_xml_attr(&mut root, "Version", &self.version);
+        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
         push_opt_attr(&mut root, "Consent", self.consent.as_deref());
         push_opt_attr(&mut root, "Reason", self.reason.as_deref());
         push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after);
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         write_opt(writer, self.issuer.as_ref())?;
         write_opt(writer, self.signature.as_ref())?;
-        write_opt(writer, self.name_id.as_ref())?;
-        write_text_elements(
-            writer.inner_mut(),
-            SESSION_INDEX_NAME,
-            &self.session_indexes,
-        )?;
+        name_id.write_xml(writer)?;
+        write_text_elements(writer, SESSION_INDEX_NAME, &self.session_indexes)?;
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(LOGOUT_REQUEST_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(LOGOUT_REQUEST_NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
         if self.signature.is_some() { 4096 } else { 512 }
     }
 }
+
+impl ToXmlDocument for LogoutRequest {}
 
 /// Maximum number of `<saml2:AuthnStatement>` elements accepted per [`Assertion`].
 pub const MAX_AUTHN_STATEMENTS: usize = 64;
@@ -331,13 +500,14 @@ impl Assertion {
     }
 
     /// Returns an iterator over all present values for attributes with the given `Name`,
-    /// across every `<saml2:AttributeStatement>`.
+    /// across every `<saml2:AttributeStatement>`, preserving empty string values (`Some("")`)
+    /// while skipping explicit `xsi:nil="true"` (`None`) values.
     pub fn attribute_values<'a>(
         &'a self,
         name: &str,
     ) -> impl std::iter::FusedIterator<Item = &'a str> {
         self.attributes()
-            .filter(move |attr| attr.name.as_deref() == Some(name))
+            .filter(move |attr| attr.name == name)
             .flat_map(|attr| attr.values.iter())
             .filter_map(|val| val.value.as_deref())
     }
@@ -351,27 +521,26 @@ impl ToXml for Assertion {
             root.push_attribute(attr);
         }
 
-        root.push_attribute(("ID", self.id.as_str()));
-        root.push_attribute(("Version", self.version.as_str()));
+        push_xml_attr(&mut root, "ID", &self.id);
+        push_xml_attr(&mut root, "Version", &self.version);
         push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         self.issuer.write_xml(writer)?;
         write_opt(writer, self.signature.as_ref())?;
         write_opt(writer, self.subject.as_ref())?;
         write_opt(writer, self.conditions.as_ref())?;
         write_all(writer, &self.authn_statements)?;
         write_all(writer, &self.attribute_statements)?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(ASSERTION_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(ASSERTION_NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
         if self.signature.is_some() { 4096 } else { 1536 }
     }
 }
+
+impl ToXmlDocument for Assertion {}
 
 /// SAML 2.0 `<saml2:AttributeStatement>` element.
 ///
@@ -400,12 +569,9 @@ impl ToXml for AttributeStatement {
         let mut root = BytesStart::new(ATTRIBUTE_STATEMENT_NAME);
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_all(writer, &self.attributes)?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(ATTRIBUTE_STATEMENT_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(ATTRIBUTE_STATEMENT_NAME)))
     }
 }
 
@@ -441,23 +607,30 @@ const AUTHN_STATEMENT_NAME: &str = "saml2:AuthnStatement";
 
 impl ToXml for AuthnStatement {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let mut root = BytesStart::new(AUTHN_STATEMENT_NAME);
+        let Some(authn_instant) = self.authn_instant else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AuthnStatement requires AuthnInstant",
+            ));
+        };
+        let Some(authn_context) = &self.authn_context else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AuthnStatement requires AuthnContext",
+            ));
+        };
 
+        let mut root = BytesStart::new(AUTHN_STATEMENT_NAME);
+        push_timestamp_attr(&mut root, "AuthnInstant", authn_instant);
         push_opt_attr(&mut root, "SessionIndex", self.session_index.as_deref());
-        push_opt_timestamp_attr(&mut root, "AuthnInstant", self.authn_instant);
         push_opt_timestamp_attr(
             &mut root,
             "SessionNotOnOrAfter",
             self.session_not_on_or_after,
         );
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_opt(writer, self.subject_locality.as_ref())?;
-        write_opt(writer, self.authn_context.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(AUTHN_STATEMENT_NAME)))?;
-        Ok(())
+        authn_context.write_xml(writer)?;
+        writer.write_event(Event::End(BytesEnd::new(AUTHN_STATEMENT_NAME)))
     }
 }
 
@@ -479,55 +652,145 @@ impl ToXml for SubjectLocality {
         let mut root = BytesStart::new(SUBJECT_LOCALITY_NAME);
         push_opt_attr(&mut root, "Address", self.address.as_deref());
         push_opt_attr(&mut root, "DNSName", self.dns_name.as_deref());
-        writer.inner_mut().write_event(Event::Empty(root))?;
-        Ok(())
+        writer.write_event(Event::Empty(root))
     }
 }
 
-/// SAML 2.0 `<saml2:AuthnContext>` element.
-///
-/// Only `<saml2:AuthnContextClassRef>` is retained; `<saml2:AuthnContextDeclRef>` and
-/// `<saml2:AuthenticatingAuthority>` are ignored during deserialization.
-#[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
+/// SAML 2.0 `<saml2:AuthnContext>` element identifying how the subject was authenticated.
+#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnContext {
-    /// Referenced authentication context class (`<saml2:AuthnContextClassRef>`).
-    #[serde(rename = "AuthnContextClassRef")]
-    pub value: Option<AuthnContextClassRef>,
+    /// Referenced authentication context class URI (`<saml2:AuthnContextClassRef>`).
+    pub authn_context_class_ref: Option<String>,
+    /// Referenced authentication context declaration URI (`<saml2:AuthnContextDeclRef>`).
+    pub authn_context_decl_ref: Option<String>,
+    /// Zero or more `<saml2:AuthenticatingAuthority>` entity IDs identifying upstream authorities.
+    pub authenticating_authorities: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for AuthnContext {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "AuthnContextClassRef",
+            "AuthnContextDecl",
+            "AuthnContextDeclRef",
+            "AuthenticatingAuthority",
+        ];
+
+        define_field_enum! {
+            enum Field("an AuthnContext child element") {
+                "AuthnContextClassRef" => AuthnContextClassRef,
+                "AuthnContextDecl" => AuthnContextDecl,
+                "AuthnContextDeclRef" => AuthnContextDeclRef,
+                "AuthenticatingAuthority" => AuthenticatingAuthority,
+            }
+        }
+
+        struct AuthnContextVisitor;
+
+        impl<'de> de::Visitor<'de> for AuthnContextVisitor {
+            type Value = AuthnContext;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a SAML2 AuthnContext element")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut authn_context_class_ref: Option<String> = None;
+                let mut authn_context_decl_ref: Option<String> = None;
+                let mut saw_inline_decl = false;
+                let mut authenticating_authorities = Vec::new();
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::AuthnContextClassRef => {
+                            set_unique_field(
+                                &mut authn_context_class_ref,
+                                &mut map,
+                                "AuthnContextClassRef",
+                            )?;
+                        }
+                        Field::AuthnContextDecl => {
+                            if saw_inline_decl {
+                                return Err(de::Error::duplicate_field("AuthnContextDecl"));
+                            }
+                            let _ = map.next_value::<IgnoredElement>()?;
+                            saw_inline_decl = true;
+                        }
+                        Field::AuthnContextDeclRef => {
+                            set_unique_field(
+                                &mut authn_context_decl_ref,
+                                &mut map,
+                                "AuthnContextDeclRef",
+                            )?;
+                        }
+                        Field::AuthenticatingAuthority => {
+                            authenticating_authorities.push(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                if saw_inline_decl && authn_context_decl_ref.is_some() {
+                    return Err(de::Error::custom(
+                        "AuthnContext cannot contain both AuthnContextDecl and AuthnContextDeclRef",
+                    ));
+                }
+
+                if authn_context_class_ref.is_none()
+                    && authn_context_decl_ref.is_none()
+                    && !saw_inline_decl
+                {
+                    return Err(de::Error::custom(
+                        "AuthnContext must contain at least one of AuthnContextClassRef, AuthnContextDecl, or AuthnContextDeclRef",
+                    ));
+                }
+
+                Ok(AuthnContext {
+                    authn_context_class_ref,
+                    authn_context_decl_ref,
+                    authenticating_authorities,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("AuthnContext", FIELDS, AuthnContextVisitor)
+    }
 }
 
 const AUTHN_CONTEXT_NAME: &str = "saml2:AuthnContext";
+const AUTHN_CONTEXT_CLASS_REF_NAME: &str = "saml2:AuthnContextClassRef";
+const AUTHN_CONTEXT_DECL_REF_NAME: &str = "saml2:AuthnContextDeclRef";
+const AUTHENTICATING_AUTHORITY_NAME: &str = "saml2:AuthenticatingAuthority";
 
 impl ToXml for AuthnContext {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        if let Some(value @ AuthnContextClassRef { value: Some(_) }) = &self.value {
-            writer
-                .inner_mut()
-                .write_event(Event::Start(BytesStart::new(AUTHN_CONTEXT_NAME)))?;
-            value.write_xml(writer)?;
-            writer
-                .inner_mut()
-                .write_event(Event::End(BytesEnd::new(AUTHN_CONTEXT_NAME)))?;
+        if self.authn_context_class_ref.is_none() && self.authn_context_decl_ref.is_none() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext requires AuthnContextClassRef or AuthnContextDeclRef",
+            ));
         }
-        Ok(())
-    }
-}
 
-/// SAML 2.0 `<saml2:AuthnContextClassRef>` element naming an authentication context class URI.
-#[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub struct AuthnContextClassRef {
-    /// Authentication context class URI from the element's text content.
-    #[serde(rename = "$value")]
-    pub value: Option<String>,
-}
-
-const AUTHN_CONTEXT_CLASS_REF_NAME: &str = "saml2:AuthnContextClassRef";
-
-impl ToXml for AuthnContextClassRef {
-    fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        if let Some(value) = &self.value {
-            write_text_element(writer.inner_mut(), AUTHN_CONTEXT_CLASS_REF_NAME, value)?;
+        writer.write_event(Event::Start(BytesStart::new(AUTHN_CONTEXT_NAME)))?;
+        if let Some(class_ref) = &self.authn_context_class_ref {
+            write_text_element(writer, AUTHN_CONTEXT_CLASS_REF_NAME, class_ref)?;
         }
-        Ok(())
+        if let Some(decl_ref) = &self.authn_context_decl_ref {
+            write_text_element(writer, AUTHN_CONTEXT_DECL_REF_NAME, decl_ref)?;
+        }
+        write_text_elements(
+            writer,
+            AUTHENTICATING_AUTHORITY_NAME,
+            &self.authenticating_authorities,
+        )?;
+        writer.write_event(Event::End(BytesEnd::new(AUTHN_CONTEXT_NAME)))
     }
 }
 
@@ -549,16 +812,11 @@ const STATUS_NAME: &str = "saml2p:Status";
 
 impl ToXml for Status {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        writer
-            .inner_mut()
-            .write_event(Event::Start(BytesStart::new(STATUS_NAME)))?;
+        writer.write_event(Event::Start(BytesStart::new(STATUS_NAME)))?;
         self.status_code.write_xml(writer)?;
         write_opt(writer, self.status_message.as_ref())?;
         write_opt(writer, self.status_detail.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(STATUS_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(STATUS_NAME)))
     }
 }
 
@@ -578,8 +836,8 @@ thread_local! {
 /// (for example, `let mut s = StatusCode::default();`).
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct StatusCode {
-    /// Status code URI, such as `urn:oasis:names:tc:SAML:2.0:status:Success` (`Value`).
-    pub value: Option<String>,
+    /// Status code URI, such as `urn:oasis:names:tc:SAML:2.0:status:Success` (`Value`, required by SAML 2.0 Core §3.2.2.2).
+    pub value: String,
     /// Optional subordinate `<saml2p:StatusCode>` providing finer-grained detail.
     pub nested: Option<Box<StatusCode>>,
 }
@@ -592,7 +850,7 @@ impl<'de> Deserialize<'de> for StatusCode {
         #[derive(Deserialize)]
         struct RawStatusCode {
             #[serde(rename = "@Value")]
-            value: Option<String>,
+            value: String,
             #[serde(rename = "StatusCode")]
             nested: Option<Box<StatusCode>>,
         }
@@ -623,12 +881,11 @@ const STATUS_CODE_NAME: &str = "saml2p:StatusCode";
 
 impl ToXml for StatusCode {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut cur = Some(self);
         let mut depth = 0usize;
         while let Some(sc) = cur {
             let mut elem = BytesStart::new(STATUS_CODE_NAME);
-            push_opt_attr(&mut elem, "Value", sc.value.as_deref());
+            push_xml_attr(&mut elem, "Value", &sc.value);
             if let Some(nested) = sc.nested.as_deref() {
                 writer.write_event(Event::Start(elem))?;
                 depth += 1;
@@ -658,7 +915,7 @@ const STATUS_MESSAGE_NAME: &str = "saml2p:StatusMessage";
 impl ToXml for StatusMessage {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         write_text_element(
-            writer.inner_mut(),
+            writer,
             STATUS_MESSAGE_NAME,
             self.value.as_deref().unwrap_or(""),
         )
@@ -667,16 +924,17 @@ impl ToXml for StatusMessage {
 
 const STATUS_DETAIL_NAME: &str = "saml2p:StatusDetail";
 
-/// SAML 2.0 `<saml2p:StatusDetail>` element carrying optional diagnostic detail.
+/// SAML 2.0 `<saml2p:StatusDetail>` element carrying optional extension elements.
 ///
-/// Arbitrary child elements are ignored during deserialization; if any child
-/// element appears, [`Self::content`] is cleared to `None` so mixed content does
-/// not trigger duplicate-text deserialization errors. Child elements are not
-/// retained or emitted by [`ToXml`].
-#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
+/// Per SAML 2.0 Core §3.2.2.4, `<saml2p:StatusDetail>` is an element-only extension
+/// container. Arbitrary child elements are skipped iteratively during deserialization
+/// while recording their presence in [`Self::has_elements`]. [`ToXml`] emits an empty
+/// `<saml2p:StatusDetail/>` when [`Self::has_elements`] is `false` and returns
+/// [`XmlWriteError::UnsupportedContent`] when `true`.
+#[derive(Clone, Copy, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct StatusDetail {
-    /// Plain text content when no child elements appear inside `<saml2p:StatusDetail>`.
-    pub content: Option<String>,
+    /// Whether one or more extension child elements appeared inside `<saml2p:StatusDetail>`.
+    pub has_elements: bool,
 }
 
 impl<'de> Deserialize<'de> for StatusDetail {
@@ -684,15 +942,13 @@ impl<'de> Deserialize<'de> for StatusDetail {
     where
         D: Deserializer<'de>,
     {
-        const FIELDS: &[&str] = &["$text"];
-
         define_field_enum! {
-            enum Field("a StatusDetail attribute, text, or child element") {
-                variants { Text, ChildElement, Ignore }
+            enum Field("a StatusDetail attribute or child element") {
+                variants { Element, Ignore }
                 match {
-                    "$text" => Field::Text,
+                    "$text" | "$value" => Field::Ignore,
                     other if other.starts_with('@') => Field::Ignore,
-                    _ => Field::ChildElement,
+                    _ => Field::Element,
                 }
             }
         }
@@ -710,74 +966,99 @@ impl<'de> Deserialize<'de> for StatusDetail {
             where
                 A: de::MapAccess<'de>,
             {
-                let mut content = MixedText::default();
-
+                let mut has_elements = false;
                 while let Some(field) = map.next_key::<Field>()? {
                     match field {
-                        Field::Text => content.push_text(&mut map)?,
-                        Field::ChildElement => content.push_child(&mut map)?,
+                        Field::Element => {
+                            has_elements = true;
+                            let _ = map.next_value::<IgnoredElement>()?;
+                        }
                         Field::Ignore => {
                             let _ = map.next_value::<de::IgnoredAny>()?;
                         }
                     }
                 }
-
-                Ok(StatusDetail {
-                    content: content.into_option(),
-                })
+                Ok(StatusDetail { has_elements })
             }
         }
 
-        deserializer.deserialize_struct("StatusDetail", FIELDS, StatusDetailVisitor)
+        deserializer.deserialize_struct("StatusDetail", &[], StatusDetailVisitor)
     }
 }
 
 impl ToXml for StatusDetail {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
-        if let Some(content) = &self.content {
-            write_text_element(writer, STATUS_DETAIL_NAME, content)
-        } else {
-            writer.write_event(Event::Empty(BytesStart::new(STATUS_DETAIL_NAME)))?;
-            Ok(())
+        if self.has_elements {
+            return Err(XmlWriteError::UnsupportedContent(
+                "StatusDetail extension elements cannot be re-serialized",
+            ));
         }
+        writer.write_event(Event::Empty(BytesStart::new(STATUS_DETAIL_NAME)))
     }
 }
 
 /// SAML 2.0 `<saml2p:LogoutResponse>` protocol message reporting the result of a logout request.
-#[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct LogoutResponse {
     /// Unique XML identifier for this response (`ID`).
-    #[serde(rename = "@ID")]
-    pub id: Option<String>,
+    pub id: String,
     /// Identifier of the `<saml2p:LogoutRequest>` to which this response corresponds (`InResponseTo`).
-    #[serde(rename = "@InResponseTo")]
     pub in_response_to: Option<String>,
     /// SAML protocol version string, typically `"2.0"` (`Version`).
-    #[serde(rename = "@Version")]
-    pub version: Option<String>,
+    pub version: String,
     /// UTC timestamp when the response was issued (`IssueInstant`).
-    #[serde(
-        rename = "@IssueInstant",
-        default,
-        deserialize_with = "samael_core::timing::deserialize_opt_saml_timestamp"
-    )]
-    pub issue_instant: Option<Timestamp>,
+    pub issue_instant: Timestamp,
     /// URI indicating the intended recipient address of this response (`Destination`).
-    #[serde(rename = "@Destination")]
     pub destination: Option<String>,
     /// URI indicating whether or how user consent was obtained (`Consent`).
-    #[serde(rename = "@Consent")]
     pub consent: Option<String>,
     /// Entity that generated this response (`<saml2:Issuer>`).
-    #[serde(rename = "Issuer")]
     pub issuer: Option<Issuer>,
     /// Optional enveloped XML signature authenticating the response (`<ds:Signature>`).
-    #[serde(rename = "Signature")]
     pub signature: Option<Signature>,
-    /// Processing status reported for the corresponding logout request (`<saml2p:Status>`).
-    #[serde(rename = "Status")]
-    pub status: Option<Status>,
+    /// Processing status reported for the corresponding logout request (`<saml2p:Status>`, required by SAML 2.0 Core §3.2.2).
+    pub status: Status,
+}
+
+impl Default for LogoutResponse {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            in_response_to: None,
+            version: "2.0".to_owned(),
+            issue_instant: Timestamp::UNIX_EPOCH,
+            destination: None,
+            consent: None,
+            issuer: None,
+            signature: None,
+            status: Status {
+                status_code: StatusCode::default(),
+                status_message: None,
+                status_detail: None,
+            },
+        }
+    }
+}
+
+impl_xml_struct_deserialize! {
+    for LogoutResponse (
+        "a LogoutResponse attribute or child element",
+        "a SAML2 LogoutResponse element"
+    ) {
+        req {
+            "@ID" => id,
+            "@Version" => version,
+            "@IssueInstant" => issue_instant [timestamp],
+            "Status" => status,
+        }
+        opt {
+            "@InResponseTo" => in_response_to,
+            "@Destination" => destination,
+            "@Consent" => consent,
+            "Issuer" => issuer,
+            "Signature" => signature,
+        }
+    }
 }
 
 impl_xml_parse!(
@@ -793,27 +1074,26 @@ impl ToXml for LogoutResponse {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(LOGOUT_RESPONSE_NAME);
         root.push_attribute(PROTOCOL_SCHEMA);
-        push_opt_attr(&mut root, "ID", self.id.as_deref());
+        push_xml_attr(&mut root, "ID", &self.id);
         push_opt_attr(&mut root, "InResponseTo", self.in_response_to.as_deref());
-        push_opt_attr(&mut root, "Version", self.version.as_deref());
-        push_opt_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
+        push_xml_attr(&mut root, "Version", &self.version);
+        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
         push_opt_attr(&mut root, "Consent", self.consent.as_deref());
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_opt(writer, self.issuer.as_ref())?;
         write_opt(writer, self.signature.as_ref())?;
-        write_opt(writer, self.status.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(LOGOUT_RESPONSE_NAME)))?;
-        Ok(())
+        self.status.write_xml(writer)?;
+        writer.write_event(Event::End(BytesEnd::new(LOGOUT_RESPONSE_NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
         if self.signature.is_some() { 4096 } else { 512 }
     }
 }
+
+impl ToXmlDocument for LogoutResponse {}
 
 #[cfg(test)]
 mod test {
@@ -831,7 +1111,8 @@ mod test {
         let expected_request: LogoutRequest = request_xml
             .parse()
             .expect("failed to parse logout_request.xml");
-        assert_eq!(expected_request.id.as_deref(), Some("123"));
+        assert_eq!(expected_request.id, "123");
+        assert_eq!(expected_request.version, "2.0");
         assert_eq!(expected_request.session_indexes, vec!["session-index-1"]);
         assert_eq!(
             expected_request
@@ -849,6 +1130,12 @@ mod test {
             .to_xml()
             .expect("failed to convert request to xml");
         assert!(!serialized_request.starts_with("<?xml"));
+        let doc = expected_request
+            .to_xml_document()
+            .expect("failed to serialize LogoutRequest document");
+        assert!(doc.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
+        assert_eq!(LogoutRequest::from_xml(&doc).unwrap(), expected_request);
+
         let name_id_pos = serialized_request
             .find("saml2:NameID")
             .expect("missing NameID");
@@ -866,7 +1153,7 @@ mod test {
 
         assert_eq!(expected_request, actual_request);
 
-        let multi_xml = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-2"><saml2:NameID>alice@example.com</saml2:NameID><saml2p:SessionIndex>sess-1</saml2p:SessionIndex><saml2p:SessionIndex>sess-2</saml2p:SessionIndex></saml2p:LogoutRequest>"#;
+        let multi_xml = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-2" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:NameID>alice@example.com</saml2:NameID><saml2p:SessionIndex>sess-1</saml2p:SessionIndex><saml2p:SessionIndex>sess-2</saml2p:SessionIndex></saml2p:LogoutRequest>"#;
         let multi: LogoutRequest = multi_xml
             .parse()
             .expect("failed to parse multi-SessionIndex LogoutRequest");
@@ -875,10 +1162,88 @@ mod test {
         assert_strict_namespaces(&multi_serialized);
         assert_eq!(multi_serialized.parse::<LogoutRequest>().unwrap(), multi);
 
-        let empty: LogoutRequest = "<saml2p:LogoutRequest/>".parse().unwrap();
-        assert!(empty.session_indexes.is_empty());
+        let minimal: LogoutRequest = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-min" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:NameID>user</saml2:NameID></saml2p:LogoutRequest>"#
+            .parse()
+            .unwrap();
+        assert!(minimal.session_indexes.is_empty());
+        assert_eq!(
+            minimal.name_id.as_ref().map(|n| n.value.as_str()),
+            Some("user")
+        );
 
-        let with_attrs_xml = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="lr-3" Version="2.0" IssueInstant="2025-01-01T00:00:00Z" Destination="https://idp.example.com/slo" Consent="urn:oasis:names:tc:SAML:2.0:consent:user" Reason="urn:oasis:names:tc:SAML:2.0:logout:user" NotOnOrAfter="2025-01-01T00:05:00Z"/>"#;
+        assert!(matches!(
+            LogoutRequest::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "LogoutRequest requires a NameID principal identifier"
+            ))
+        ));
+
+        for (bad, expected) in [
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"/>"#,
+                "missing field `@ID`",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="lr-1" IssueInstant="2025-01-01T00:00:00Z"/>"#,
+                "missing field `@Version`",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="lr-1" Version="2.0"/>"#,
+                "missing field `@IssueInstant`",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"/>"#,
+                "missing field `NameID`",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:ext="urn:evil" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><ext:NameID>alice</ext:NameID></saml2p:LogoutRequest>"#,
+                "missing field `NameID`",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:BaseID/></saml2p:LogoutRequest>"#,
+                "BaseID principal identifier is not supported",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:EncryptedID><xenc:EncryptedData><xenc:CipherData><xenc:CipherValue>AA==</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml2:EncryptedID></saml2p:LogoutRequest>"#,
+                "EncryptedID principal identifier is not supported",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:NameID>a</saml2:NameID><saml2:NameID>b</saml2:NameID></saml2p:LogoutRequest>"#,
+                "duplicate field `NameID`",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:NameID>a</saml2:NameID><saml2:EncryptedID/></saml2p:LogoutRequest>"#,
+                "only one principal identifier",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:EncryptedID/><saml2:NameID>a</saml2:NameID></saml2p:LogoutRequest>"#,
+                "only one principal identifier",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:BaseID/><saml2:NameID>a</saml2:NameID></saml2p:LogoutRequest>"#,
+                "only one principal identifier",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:BaseID/><saml2:EncryptedID/></saml2p:LogoutRequest>"#,
+                "only one principal identifier",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:BaseID/><saml2:BaseID/></saml2p:LogoutRequest>"#,
+                "only one principal identifier",
+            ),
+            (
+                r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:EncryptedID/><saml2:EncryptedID/></saml2p:LogoutRequest>"#,
+                "only one principal identifier",
+            ),
+        ] {
+            let res = LogoutRequest::from_xml(bad);
+            assert!(
+                matches!(&res, Err(ParseError::Xml(msg)) if msg.contains(expected)),
+                "expected ParseError::Xml containing {expected:?} for {bad}, got {res:?}"
+            );
+        }
+
+        let with_attrs_xml = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-3" Version="2.0" IssueInstant="2025-01-01T00:00:00Z" Destination="https://idp.example.com/slo" Consent="urn:oasis:names:tc:SAML:2.0:consent:user" Reason="urn:oasis:names:tc:SAML:2.0:logout:user" NotOnOrAfter="2025-01-01T00:05:00Z"><saml2:NameID>alice@example.com</saml2:NameID></saml2p:LogoutRequest>"#;
         let with_attrs: LogoutRequest = with_attrs_xml.parse().unwrap();
         assert_eq!(
             with_attrs.consent.as_deref(),
@@ -903,7 +1268,7 @@ mod test {
             with_attrs
         );
 
-        let interleaved: LogoutRequest = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2p:SessionIndex>s1</saml2p:SessionIndex><saml2:NameID>bob</saml2:NameID><saml2p:SessionIndex>s2</saml2p:SessionIndex></saml2p:LogoutRequest>"#
+        let interleaved: LogoutRequest = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="lr-4" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2p:SessionIndex>s1</saml2p:SessionIndex><saml2:NameID>bob</saml2:NameID><saml2p:SessionIndex>s2</saml2p:SessionIndex></saml2p:LogoutRequest>"#
             .parse()
             .unwrap();
         assert_eq!(interleaved.session_indexes, vec!["s1", "s2"]);
@@ -917,8 +1282,8 @@ mod test {
         )
         .unwrap();
         assert_eq!(stmt.attributes.len(), 2);
-        assert_eq!(stmt.attributes[0].name.as_deref(), Some("a"));
-        assert_eq!(stmt.attributes[1].name.as_deref(), Some("b"));
+        assert_eq!(stmt.attributes[0].name, "a");
+        assert_eq!(stmt.attributes[1].name, "b");
     }
 
     #[test]
@@ -930,32 +1295,64 @@ mod test {
         let expected_response: LogoutResponse = response_xml
             .parse()
             .expect("failed to parse logout_response.xml");
-        assert_eq!(expected_response.id.as_deref(), Some("123"));
+        assert_eq!(expected_response.id, "123");
+        assert_eq!(expected_response.version, "2.0");
         assert_eq!(
             expected_response.in_response_to.as_deref(),
             Some("id-2282157865")
         );
         assert_eq!(
-            expected_response
-                .status
-                .as_ref()
-                .and_then(|s| s.status_code.value.as_deref()),
-            Some("urn:oasis:names:tc:SAML:2.0:status:Success")
+            expected_response.status.status_code.value,
+            "urn:oasis:names:tc:SAML:2.0:status:Success"
         );
 
         let serialized_response = expected_response
             .to_xml()
             .expect("failed to convert Response to xml");
         assert!(!serialized_response.starts_with("<?xml"));
+        assert_strict_namespaces(&serialized_response);
+        let doc = expected_response
+            .to_xml_document()
+            .expect("failed to serialize LogoutResponse document");
+        assert!(doc.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
+        assert_eq!(LogoutResponse::from_xml(&doc).unwrap(), expected_response);
+
         let actual_response: LogoutResponse = serialized_response
             .parse()
             .expect("failed to re-parse Response");
 
         assert_eq!(expected_response, actual_response);
+
+        for (bad, expected) in [
+            (
+                r#"<saml2p:LogoutResponse xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status></saml2p:LogoutResponse>"#,
+                "missing field `@ID`",
+            ),
+            (
+                r#"<saml2p:LogoutResponse xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="1" IssueInstant="2025-01-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status></saml2p:LogoutResponse>"#,
+                "missing field `@Version`",
+            ),
+            (
+                r#"<saml2p:LogoutResponse xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="1" Version="2.0"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status></saml2p:LogoutResponse>"#,
+                "missing field `@IssueInstant`",
+            ),
+            (
+                r#"<saml2p:LogoutResponse xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"/>"#,
+                "missing field `Status`",
+            ),
+        ] {
+            let res = LogoutResponse::from_xml(bad);
+            assert!(
+                matches!(&res, Err(ParseError::Xml(msg)) if msg.contains(expected)),
+                "expected ParseError::Xml containing {expected:?} for {bad}, got {res:?}"
+            );
+        }
     }
 
     #[test]
     fn test_authn_statement_serializes_subject_locality_before_context() {
+        let with_saml2 =
+            |frag: &str| frag.replacen(' ', &format!(r#" xmlns:saml2="{SAML_ASSERTION_NS}" "#), 1);
         let stmt = AuthnStatement {
             authn_instant: Some("2025-01-01T00:00:00.5Z".parse().unwrap()),
             session_index: Some("sess-1".to_owned()),
@@ -965,9 +1362,14 @@ mod test {
                 dns_name: Some("client.example.com".to_owned()),
             }),
             authn_context: Some(AuthnContext {
-                value: Some(AuthnContextClassRef {
-                    value: Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_owned()),
-                }),
+                authn_context_class_ref: Some(
+                    "urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_owned(),
+                ),
+                authn_context_decl_ref: Some("https://idp.example.com/ac/decl".to_owned()),
+                authenticating_authorities: vec![
+                    "https://upstream1.example.com".to_owned(),
+                    "https://upstream2.example.com".to_owned(),
+                ],
             }),
         };
 
@@ -980,18 +1382,48 @@ mod test {
             .expect("missing AuthnContext");
         assert!(loc_pos < ctx_pos);
 
+        let class_pos = xml
+            .find("saml2:AuthnContextClassRef")
+            .expect("missing AuthnContextClassRef");
+        let decl_pos = xml
+            .find("saml2:AuthnContextDeclRef")
+            .expect("missing AuthnContextDeclRef");
+        let auth_pos = xml
+            .find("saml2:AuthenticatingAuthority")
+            .expect("missing AuthenticatingAuthority");
+        assert!(class_pos < decl_pos && decl_pos < auth_pos);
+
         let reparsed: AuthnStatement =
-            deserialize_xml(&xml).expect("failed to re-parse AuthnStatement");
+            deserialize_xml(&with_saml2(&xml)).expect("failed to re-parse AuthnStatement");
         assert_eq!(reparsed, stmt);
+
+        // Missing AuthnInstant or AuthnContext fails serialization per SAML 2.0 Core §2.7.2.
+        let no_instant = AuthnStatement {
+            authn_instant: None,
+            ..stmt.clone()
+        };
+        assert!(matches!(
+            no_instant.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(_))
+        ));
+
+        let no_context = AuthnStatement {
+            authn_context: None,
+            ..stmt
+        };
+        assert!(matches!(
+            no_context.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(_))
+        ));
     }
 
     #[test]
     fn test_status_nested_code_detail_and_escaping() {
         let status = Status {
             status_code: StatusCode {
-                value: Some("urn:oasis:names:tc:SAML:2.0:status:Responder".to_owned()),
+                value: "urn:oasis:names:tc:SAML:2.0:status:Responder".to_owned(),
                 nested: Some(Box::new(StatusCode {
-                    value: Some("urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".to_owned()),
+                    value: "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".to_owned(),
                     nested: None,
                 })),
             },
@@ -999,59 +1431,158 @@ mod test {
                 value: Some(r#"failed <because> & "'x"#.to_owned()),
             }),
             status_detail: Some(StatusDetail {
-                content: Some("detail <1> & 2".to_owned()),
+                has_elements: false,
             }),
         };
 
         let xml = status.to_xml().expect("failed to serialize Status");
         assert!(xml.contains("&lt;because&gt;"));
-        assert!(xml.contains("saml2p:StatusDetail"));
-        let reparsed: Status = deserialize_xml(&xml).expect("failed to re-parse Status");
+        assert!(xml.contains("<saml2p:StatusDetail/>"));
+        let with_saml2p = xml.replacen(
+            "<saml2p:Status>",
+            &format!(r#"<saml2p:Status xmlns:saml2p="{SAML_PROTOCOL_NS}">"#),
+            1,
+        );
+        let reparsed: Status = deserialize_xml(&with_saml2p).expect("failed to re-parse Status");
         assert_eq!(reparsed, status);
 
-        for detail_xml in [
+        for empty_detail_xml in [
             r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol"/>"#,
+            r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol">   <!-- c -->   </saml2p:StatusDetail>"#,
+            r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol">ignored text</saml2p:StatusDetail>"#,
+            r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" attr="1"/>"#,
+        ] {
+            let parsed_detail: StatusDetail = deserialize_xml(empty_detail_xml)
+                .unwrap_or_else(|err| panic!("failed to parse `{empty_detail_xml}`: {err}"));
+            assert_eq!(
+                parsed_detail,
+                StatusDetail {
+                    has_elements: false
+                }
+            );
+            assert_eq!(parsed_detail.to_xml().unwrap(), "<saml2p:StatusDetail/>");
+        }
+
+        for populated_detail_xml in [
             r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol"><Cause><Code>42</Code></Cause></saml2p:StatusDetail>"#,
             r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol">before<Cause/>after</saml2p:StatusDetail>"#,
             r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol"><Cause><Code>1</Code></Cause>trailing</saml2p:StatusDetail>"#,
         ] {
-            let parsed_detail: StatusDetail = deserialize_xml(detail_xml)
-                .unwrap_or_else(|err| panic!("failed to parse StatusDetail `{detail_xml}`: {err}"));
-            assert_eq!(parsed_detail, StatusDetail { content: None });
-            assert_eq!(parsed_detail.to_xml().unwrap(), "<saml2p:StatusDetail/>");
+            let parsed_detail: StatusDetail = deserialize_xml(populated_detail_xml)
+                .unwrap_or_else(|err| panic!("failed to parse `{populated_detail_xml}`: {err}"));
+            assert_eq!(parsed_detail, StatusDetail { has_elements: true });
+            assert!(matches!(
+                parsed_detail.to_xml(),
+                Err(XmlWriteError::UnsupportedContent(
+                    "StatusDetail extension elements cannot be re-serialized"
+                ))
+            ));
         }
 
-        let split_detail: StatusDetail = deserialize_xml(
-            r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol">foo<!-- c -->bar</saml2p:StatusDetail>"#,
-        )
-        .expect("failed to parse comment-split StatusDetail");
-        assert_eq!(split_detail.content.as_deref(), Some("foobar"));
-
-        let spaced_split: StatusDetail = deserialize_xml(
-            r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol">foo<!-- c -->   <!-- d -->bar</saml2p:StatusDetail>"#,
-        )
-        .expect("failed to parse spaced comment-split StatusDetail");
-        assert_eq!(spaced_split.content.as_deref(), Some("foo   bar"));
-
-        let blank_comment: StatusDetail = deserialize_xml(
-            r#"<saml2p:StatusDetail xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol">   <!-- c -->   </saml2p:StatusDetail>"#,
-        )
-        .expect("failed to parse whitespace-only comment StatusDetail");
-        assert_eq!(blank_comment.content, None);
+        let missing_value = deserialize_xml::<StatusCode>(
+            r#"<saml2p:StatusCode xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol"/>"#,
+        );
+        assert!(matches!(
+            &missing_value,
+            Err(ParseError::Xml(msg)) if msg.contains("missing field `@Value`")
+        ));
     }
 
     #[test]
-    fn test_empty_authn_context_nodes_emit_nothing() {
-        assert_eq!(AuthnContext { value: None }.to_xml().unwrap(), "");
-        assert_eq!(
+    fn test_authn_context_serialization_and_validation() {
+        assert!(matches!(
+            AuthnContext::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext requires AuthnContextClassRef or AuthnContextDeclRef"
+            ))
+        ));
+        assert!(matches!(
             AuthnContext {
-                value: Some(AuthnContextClassRef { value: None }),
+                authn_context_class_ref: None,
+                authn_context_decl_ref: None,
+                authenticating_authorities: vec!["https://idp.example.com".to_owned()],
             }
-            .to_xml()
-            .unwrap(),
-            ""
+            .to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext requires AuthnContextClassRef or AuthnContextDeclRef"
+            ))
+        ));
+
+        let decl_only = AuthnContext {
+            authn_context_class_ref: None,
+            authn_context_decl_ref: Some("https://idp.example.com/ac/decl".to_owned()),
+            authenticating_authorities: vec!["https://auth.example.com".to_owned()],
+        };
+        let xml = decl_only.to_xml().unwrap();
+        let with_saml2 = xml.replacen(
+            "<saml2:AuthnContext>",
+            &format!(r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}">"#),
+            1,
         );
-        assert_eq!(AuthnContextClassRef { value: None }.to_xml().unwrap(), "");
+        assert_strict_namespaces(&with_saml2);
+        assert_eq!(
+            deserialize_xml::<AuthnContext>(&with_saml2).unwrap(),
+            decl_only
+        );
+
+        let class_only: AuthnContext = deserialize_xml(&format!(
+            r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</saml2:AuthnContextClassRef></saml2:AuthnContext>"#
+        ))
+        .expect("AuthnContextClassRef-only should parse");
+        assert_eq!(
+            class_only.authn_context_class_ref.as_deref(),
+            Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")
+        );
+        assert_eq!(class_only.authn_context_decl_ref, None);
+        assert!(class_only.authenticating_authorities.is_empty());
+
+        let inline_decl_only: AuthnContext = deserialize_xml(&format!(
+            r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:AuthnContextDecl><Custom><Nested>1</Nested></Custom></saml2:AuthnContextDecl><saml2:AuthenticatingAuthority>https://upstream.example.com</saml2:AuthenticatingAuthority></saml2:AuthnContext>"#
+        ))
+        .expect("AuthnContextDecl-only should parse");
+        assert_eq!(inline_decl_only.authn_context_class_ref, None);
+        assert_eq!(inline_decl_only.authn_context_decl_ref, None);
+        assert_eq!(
+            inline_decl_only.authenticating_authorities,
+            vec!["https://upstream.example.com"]
+        );
+        assert!(matches!(
+            inline_decl_only.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext requires AuthnContextClassRef or AuthnContextDeclRef"
+            ))
+        ));
+
+        let class_and_inline_decl: AuthnContext = deserialize_xml(&format!(
+            r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</saml2:AuthnContextClassRef><saml2:AuthnContextDecl><Detail/></saml2:AuthnContextDecl></saml2:AuthnContext>"#
+        ))
+        .expect("AuthnContextClassRef + AuthnContextDecl should parse");
+        assert_eq!(
+            class_and_inline_decl.authn_context_class_ref.as_deref(),
+            Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")
+        );
+
+        for bad in [
+            format!(r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"/>"#),
+            format!(
+                r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:AuthenticatingAuthority>https://idp.example.com</saml2:AuthenticatingAuthority></saml2:AuthnContext>"#
+            ),
+            format!(
+                r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}" xmlns:ext="urn:evil"><ext:AuthnContextDecl/></saml2:AuthnContext>"#
+            ),
+            format!(
+                r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:AuthnContextDecl/><saml2:AuthnContextDeclRef>https://idp.example.com/ac/decl</saml2:AuthnContextDeclRef></saml2:AuthnContext>"#
+            ),
+            format!(
+                r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:AuthnContextDecl/><saml2:AuthnContextDecl/></saml2:AuthnContext>"#
+            ),
+        ] {
+            let res = deserialize_xml::<AuthnContext>(&bad);
+            assert!(
+                matches!(res, Err(ParseError::Xml(_))),
+                "expected ParseError::Xml for invalid AuthnContext `{bad}`, got {res:?}"
+            );
+        }
     }
 
     #[test]
@@ -1129,12 +1660,12 @@ mod test {
 
         // Confirm iterative `ToXml::write_xml` handles deep programmatic chains without stack overflow.
         let mut deep_write = StatusCode {
-            value: Some("leaf".to_owned()),
+            value: "leaf".to_owned(),
             nested: None,
         };
         for _ in 1..2_000 {
             deep_write = StatusCode {
-                value: Some("node".to_owned()),
+                value: "node".to_owned(),
                 nested: Some(Box::new(deep_write)),
             };
         }
@@ -1160,7 +1691,7 @@ mod test {
         let mut deep = StatusCode::default();
         for _ in 0..20_000 {
             deep = StatusCode {
-                value: None,
+                value: String::new(),
                 nested: Some(Box::new(deep)),
             };
         }
@@ -1184,7 +1715,7 @@ mod test {
             }),
             conditions: Some(Conditions {
                 audience_restrictions: vec![AudienceRestriction {
-                    audience: vec!["https://sp.example.com".to_owned()],
+                    audiences: vec!["https://sp.example.com".to_owned()],
                 }],
                 ..Default::default()
             }),
@@ -1194,9 +1725,11 @@ mod test {
                 session_not_on_or_after: None,
                 subject_locality: None,
                 authn_context: Some(AuthnContext {
-                    value: Some(AuthnContextClassRef {
-                        value: Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_owned()),
-                    }),
+                    authn_context_class_ref: Some(
+                        "urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_owned(),
+                    ),
+                    authn_context_decl_ref: None,
+                    authenticating_authorities: Vec::new(),
                 }),
             }],
             attribute_statements: vec![
@@ -1204,7 +1737,7 @@ mod test {
                     attributes: vec![
                         Attribute {
                             friendly_name: None,
-                            name: Some("mail".to_owned()),
+                            name: "mail".to_owned(),
                             name_format: None,
                             values: vec![
                                 AttributeValue {
@@ -1219,11 +1752,11 @@ mod test {
                         },
                         Attribute {
                             friendly_name: None,
-                            name: None,
+                            name: "other".to_owned(),
                             name_format: None,
                             values: vec![AttributeValue {
                                 attribute_type: None,
-                                value: Some("unnamed".to_owned()),
+                                value: Some("other-value".to_owned()),
                             }],
                         },
                     ],
@@ -1231,7 +1764,7 @@ mod test {
                 AttributeStatement {
                     attributes: vec![Attribute {
                         friendly_name: None,
-                        name: Some("mail".to_owned()),
+                        name: "mail".to_owned(),
                         name_format: None,
                         values: vec![AttributeValue {
                             attribute_type: Some("xs:string".to_owned()),
@@ -1269,6 +1802,11 @@ mod test {
 
         let xml = assertion.to_xml().expect("failed to serialize Assertion");
         assert_strict_namespaces(&xml);
+        let doc = assertion
+            .to_xml_document()
+            .expect("failed to serialize Assertion document");
+        assert!(doc.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
+        assert_eq!(Assertion::from_xml(&doc).unwrap(), assertion);
         let reparsed: Assertion = xml.parse().expect("failed to re-parse Assertion");
         assert_eq!(reparsed, assertion);
 
@@ -1290,13 +1828,13 @@ mod test {
             Assertion::from_xml_with_max_bytes(&xml, xml.len() - 1),
             Err(ParseError::InputTooLarge { .. })
         ));
-        let lr = "<saml2p:LogoutRequest/>";
+        let lr = r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:NameID>u</saml2:NameID></saml2p:LogoutRequest>"#;
         assert!(LogoutRequest::from_xml_with_max_bytes(lr, lr.len()).is_ok());
         assert!(matches!(
             LogoutRequest::from_xml_with_max_bytes(lr, lr.len() - 1),
             Err(ParseError::InputTooLarge { .. })
         ));
-        let lresp = "<saml2p:LogoutResponse/>";
+        let lresp = r#"<saml2p:LogoutResponse xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status></saml2p:LogoutResponse>"#;
         assert!(LogoutResponse::from_xml_with_max_bytes(lresp, lresp.len()).is_ok());
         assert!(matches!(
             LogoutResponse::from_xml_with_max_bytes(lresp, lresp.len() - 1),
@@ -1305,7 +1843,7 @@ mod test {
     }
 
     #[test]
-    fn test_attribute_value_xsi_nil_deserializes_as_none() {
+    fn test_attribute_value_xsi_nil_and_empty_string_distinction() {
         let xml = r#"
 <saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
                 xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -1316,6 +1854,8 @@ mod test {
     <saml:Attribute Name="mail">
       <saml:AttributeValue xsi:nil="true"/>
       <saml:AttributeValue xsi:type="xs:string" xsi:nil="true"></saml:AttributeValue>
+      <saml:AttributeValue/>
+      <saml:AttributeValue xsi:type="xs:string"></saml:AttributeValue>
       <saml:AttributeValue xsi:type="xs:string">alice@example.com</saml:AttributeValue>
     </saml:Attribute>
   </saml:AttributeStatement>
@@ -1323,19 +1863,22 @@ mod test {
 "#;
         let assertion: Assertion = xml
             .parse()
-            .expect("failed to parse Assertion with xsi:nil AttributeValue");
+            .expect("failed to parse Assertion with xsi:nil and empty AttributeValue");
         assert!(assertion.authn_statements.is_empty());
         let attr = assertion.attributes().next().expect("missing mail attr");
-        assert_eq!(attr.values.len(), 3);
+        assert_eq!(attr.values.len(), 5);
         assert_eq!(attr.values[0].value, None);
         assert_eq!(attr.values[0].attribute_type, None);
         assert_eq!(attr.values[1].value, None);
         assert_eq!(attr.values[1].attribute_type.as_deref(), Some("xs:string"));
-        assert_eq!(attr.values[2].value.as_deref(), Some("alice@example.com"));
+        assert_eq!(attr.values[2].value.as_deref(), Some(""));
+        assert_eq!(attr.values[3].value.as_deref(), Some(""));
+        assert_eq!(attr.values[4].value.as_deref(), Some("alice@example.com"));
         assert_eq!(
             assertion.attribute_values("mail").collect::<Vec<_>>(),
-            vec!["alice@example.com"]
+            vec!["", "", "alice@example.com"]
         );
+        assert_eq!(assertion.attribute("mail"), Some(""));
     }
 
     #[test]
@@ -1458,38 +2001,43 @@ mod test {
         assert_eq!(lresp.xml_size_hint(), 4096);
 
         assert!(matches!(
-            r#"<saml2:Assertion ID="_1" Version="2.0" IssueInstant="2025-01-01T00:00:00+00:00"><saml2:Issuer>x</saml2:Issuer></saml2:Assertion>"#
+            r#"<saml2:Assertion xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="_1" Version="2.0" IssueInstant="2025-01-01T00:00:00+00:00"><saml2:Issuer>x</saml2:Issuer></saml2:Assertion>"#
                 .parse::<Assertion>(),
             Err(ParseError::Xml(_))
         ));
         assert!(matches!(
-            r#"<saml2p:LogoutRequest IssueInstant="2025-01-01T23:59:60Z"/>"#
+            r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="1" Version="2.0" IssueInstant="2025-01-01T23:59:60Z"><saml2:NameID>u</saml2:NameID></saml2p:LogoutRequest>"#
                 .parse::<LogoutRequest>(),
             Err(ParseError::Xml(_))
         ));
         assert!(matches!(
-            r#"<saml2p:LogoutRequest NotOnOrAfter="0000-01-01T00:00:00Z"/>"#
+            r#"<saml2p:LogoutRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z" NotOnOrAfter="0000-01-01T00:00:00Z"><saml2:NameID>u</saml2:NameID></saml2p:LogoutRequest>"#
                 .parse::<LogoutRequest>(),
             Err(ParseError::Xml(_))
         ));
         assert!(matches!(
-            r#"<saml2p:LogoutResponse IssueInstant="2025-01-01 00:00:00Z"/>"#
+            r#"<saml2p:LogoutResponse xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="1" Version="2.0" IssueInstant="2025-01-01 00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status></saml2p:LogoutResponse>"#
                 .parse::<LogoutResponse>(),
             Err(ParseError::Xml(_))
         ));
         assert!(matches!(
             deserialize_xml::<AuthnStatement>(
-                r#"<saml2:AuthnStatement AuthnInstant="2025-01-01T00:00:00z"/>"#
+                r#"<saml2:AuthnStatement xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" AuthnInstant="2025-01-01T00:00:00z"/>"#
             ),
             Err(ParseError::Xml(_))
         ));
         assert!(matches!(
             deserialize_xml::<AuthnStatement>(
-                r#"<saml2:AuthnStatement SessionNotOnOrAfter="2025-01-01T00:00:00+02:00"/>"#
+                r#"<saml2:AuthnStatement xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" SessionNotOnOrAfter="2025-01-01T00:00:00+02:00"/>"#
             ),
             Err(ParseError::Xml(_))
         ));
-        assert!(deserialize_xml::<AuthnStatement>("<saml2:AuthnStatement/>").is_ok());
+        assert!(
+            deserialize_xml::<AuthnStatement>(
+                r#"<saml2:AuthnStatement xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"/>"#
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1536,6 +2084,83 @@ mod test {
         }
     }
 
+    #[test]
+    fn test_xml_whitespace_escaping_and_whitespace_only_round_trip() {
+        let ws = " \t\n\r ";
+        let name_id = NameId {
+            name_qualifier: Some("nq\t\n\r".to_owned()),
+            sp_name_qualifier: Some("spnq\t\n\r".to_owned()),
+            format: Some("fmt\t\n\r".to_owned()),
+            sp_provided_id: Some("spid\t\n\r".to_owned()),
+            value: ws.to_owned(),
+        };
+        let name_id_xml = name_id.to_xml().unwrap();
+        assert_eq!(deserialize_xml::<NameId>(&name_id_xml).unwrap(), name_id);
+
+        let status_msg = StatusMessage {
+            value: Some(ws.to_owned()),
+        };
+        let status_msg_xml = status_msg.to_xml().unwrap().replacen(
+            "<saml2p:StatusMessage>",
+            &format!(r#"<saml2p:StatusMessage xmlns:saml2p="{SAML_PROTOCOL_NS}">"#),
+            1,
+        );
+        assert_eq!(
+            deserialize_xml::<StatusMessage>(&status_msg_xml).unwrap(),
+            status_msg
+        );
+
+        let issuer = Issuer {
+            value: Some(ws.to_owned()),
+            ..Issuer::default()
+        };
+        let issuer_xml = issuer.to_xml().unwrap();
+        assert_eq!(deserialize_xml::<Issuer>(&issuer_xml).unwrap(), issuer);
+
+        let resp = Response {
+            id: "id\t\n\r".to_owned(),
+            in_response_to: Some("irt\t\n\r".to_owned()),
+            version: "2\t.\n0\r".to_owned(),
+            issue_instant: Timestamp::UNIX_EPOCH,
+            destination: Some("dest\t\n\r".to_owned()),
+            consent: Some("consent\t\n\r".to_owned()),
+            issuer: Some(issuer.clone()),
+            signature: None,
+            status: Status {
+                status_code: StatusCode {
+                    value: "code\t\n\r".to_owned(),
+                    nested: None,
+                },
+                status_message: Some(status_msg),
+                status_detail: None,
+            },
+            encrypted_assertion: None,
+            assertion: Some(Assertion {
+                id: "aid\t\n\r".to_owned(),
+                issue_instant: Timestamp::UNIX_EPOCH,
+                version: "2\t.\n0\r".to_owned(),
+                issuer,
+                signature: None,
+                subject: Some(Subject {
+                    name_id: Some(name_id),
+                    subject_confirmations: vec![SubjectConfirmation {
+                        method: "meth\t\n\r".to_owned(),
+                        name_id: None,
+                        subject_confirmation_data: Some(SubjectConfirmationData {
+                            content: Some("a\rb\nc\td".to_owned()),
+                            ..SubjectConfirmationData::default()
+                        }),
+                    }],
+                }),
+                conditions: None,
+                authn_statements: Vec::new(),
+                attribute_statements: Vec::new(),
+            }),
+        };
+        let resp_xml = resp.to_xml().unwrap();
+        assert_eq!(Response::from_xml(&resp_xml).unwrap(), resp);
+    }
+
     pub(crate) mod props {
         use hegel::TestCase;
         use hegel::generators as gs;
@@ -1546,7 +2171,8 @@ mod test {
             Assertion, AudienceRestriction, AuthnContextComparison, AuthnContextRefs, AuthnRequest,
             Conditions, DEFAULT_MAX_XML_BYTES, Issuer, LogoutRequest, LogoutResponse, NameId,
             NameIdPolicy, OneTimeUse, ParseError, ProxyRestriction, RequestedAuthnContext,
-            Response, Subject, SubjectConfirmation, SubjectConfirmationData, ToXml,
+            Response, Status, StatusCode, StatusDetail, StatusMessage, Subject,
+            SubjectConfirmation, SubjectConfirmationData, ToXml,
         };
 
         // 0001-01-01T00:00:00Z in nanoseconds (smallest 4-digit RFC 3339 year).
@@ -1589,17 +2215,14 @@ mod test {
             "2.0",
         ];
 
-        // XML 1.0 §3.3.3 normalizes literal `\t`, `\n`, and `\r` in attribute values to `' '`.
-        const XML_ATTR_SPECIAL_CHARS: &[char] = &[
-            '<', '>', '&', '"', '\'', ' ', ':', '/', '=', '?', '!', '-', '_', '.', '[', ']', 'é',
-            '中', '🦀',
+        // `push_xml_attr` and `write_xml_text` escape XML 1.0 §3.3.3 attribute whitespace
+        // (`\t`, `\n`, `\r`) and §2.11 text `\r` as character references for lossless round-trips.
+        const XML_SPECIAL_CHARS: &[char] = &[
+            '<', '>', '&', '"', '\'', ' ', '\t', '\n', '\r', ':', '/', '=', '?', '!', '-', '_',
+            '.', '[', ']', 'é', '中', '🦀',
         ];
 
-        // XML 1.0 §2.11 normalizes `\r\n` and standalone `\r` to `\n`.
-        const XML_TEXT_SPECIAL_CHARS: &[char] = &[
-            '<', '>', '&', '"', '\'', ' ', '\t', '\n', ':', '/', '=', '?', '!', '-', '_', '.', '[',
-            ']', 'é', '中', '🦀',
-        ];
+        const XML_WS_CHARS: &[char] = &[' ', '\t', '\n', '\r'];
 
         // Non-XML-whitespace characters used to anchor generated text strings without filtering.
         const XML_NON_WS_SPECIAL_CHARS: &[char] = &[
@@ -1632,26 +2255,20 @@ mod test {
             s.insert(byte_idx, ch);
         }
 
-        fn draw_xml_string(
-            tc: &TestCase,
-            include_ws: Option<&str>,
-            special: &[char],
-            max_len: usize,
-        ) -> String {
-            let mut text_gen = gs::text()
+        fn draw_xml_string(tc: &TestCase, min_len: usize, max_len: usize) -> String {
+            let text_gen = gs::text()
+                .min_size(min_len)
                 .max_size(max_len)
                 .min_codepoint(0x20)
+                .include_characters("\t\n\r")
                 .exclude_characters("\u{FFFE}\u{FFFF}");
-            if let Some(ws) = include_ws {
-                text_gen = text_gen.include_characters(ws);
-            }
             let mut s = tc.draw_silent(text_gen);
             let mut char_count = s.chars().count();
             let max_extra = max_len.saturating_sub(char_count).min(3);
             if max_extra > 0 {
                 let extra =
                     tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(max_extra));
-                let special_gen = gs::sampled_from(special);
+                let special_gen = gs::sampled_from(XML_SPECIAL_CHARS);
                 for _ in 0..extra {
                     let ch = tc.draw_silent(&special_gen);
                     let idx =
@@ -1663,17 +2280,37 @@ mod test {
             s
         }
 
+        fn draw_xml_ws_string(tc: &TestCase, min_len: usize, max_len: usize) -> String {
+            let len = tc.draw_silent(
+                gs::integers::<usize>()
+                    .min_value(min_len)
+                    .max_value(max_len),
+            );
+            let ws_gen = gs::sampled_from(XML_WS_CHARS);
+            (0..len).map(|_| tc.draw_silent(&ws_gen)).collect()
+        }
+
         fn draw_xml_attr_string(tc: &TestCase, max_len: usize) -> String {
-            draw_xml_string(tc, None, XML_ATTR_SPECIAL_CHARS, max_len)
+            draw_xml_string(tc, 0, max_len)
         }
 
         fn draw_xml_text_string(tc: &TestCase, max_len: usize) -> String {
-            draw_xml_string(tc, Some("\t\n"), XML_TEXT_SPECIAL_CHARS, max_len)
+            draw_xml_string(tc, 0, max_len)
+        }
+
+        fn draw_non_empty_xml_text_string(tc: &TestCase, max_len: usize) -> String {
+            assert!(max_len >= 1);
+            if tc.draw_silent(gs::booleans()) {
+                draw_xml_ws_string(tc, 1, max_len.min(8))
+            } else {
+                draw_xml_string(tc, 1, max_len)
+            }
         }
 
         fn draw_non_xml_ws_text_string(tc: &TestCase, max_len: usize) -> String {
-            // Struct `$value`/`$text` deserialization skips XML-whitespace-only text tokens, and
-            // `RequestedAuthnContext` rejects entries that are empty after `trim_xml_ws`.
+            // Mixed-content `$text` (`SubjectConfirmationData`) skips XML-whitespace-only text
+            // tokens, and `RequestedAuthnContext` rejects entries that are empty after
+            // `trim_xml_ws`.
             let mut s = draw_xml_text_string(tc, max_len.saturating_sub(1));
             if trim_xml_ws(&s).is_empty() {
                 let anchor = if tc.draw_silent(gs::booleans()) {
@@ -1690,7 +2327,7 @@ mod test {
                     tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(char_count));
                 insert_char_at(&mut s, idx, anchor);
             }
-            debug_assert!(!trim_xml_ws(&s).is_empty());
+            assert!(!trim_xml_ws(&s).is_empty());
             s
         }
 
@@ -1733,15 +2370,15 @@ mod test {
                 sp_name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
                 format: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
                 sp_provided_id: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
-                value: draw_opt(tc, |tc| draw_non_xml_ws_text_string(tc, 24)),
+                value: draw_opt(tc, |tc| draw_non_empty_xml_text_string(tc, 24)),
             }
         }
 
         fn draw_name_id(tc: &TestCase) -> NameId {
-            let value = if tc.draw_silent(gs::booleans()) {
-                String::new()
-            } else {
-                draw_non_xml_ws_text_string(tc, 24)
+            let value = match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(2)) {
+                0 => String::new(),
+                1 => draw_xml_ws_string(tc, 1, 8),
+                _ => draw_xml_text_string(tc, 24),
             };
             NameId {
                 name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
@@ -1767,7 +2404,7 @@ mod test {
             Subject {
                 name_id: draw_opt(tc, draw_name_id),
                 subject_confirmations: draw_vec(tc, 0, 2, |tc| SubjectConfirmation {
-                    method: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                    method: draw_xml_attr_string(tc, 16),
                     name_id: draw_opt(tc, draw_name_id),
                     subject_confirmation_data: draw_opt(tc, draw_subject_confirmation_data),
                 }),
@@ -1779,11 +2416,11 @@ mod test {
                 not_before: draw_opt(tc, draw_timestamp),
                 not_on_or_after: draw_opt(tc, draw_timestamp),
                 audience_restrictions: draw_vec(tc, 0, 2, |tc| AudienceRestriction {
-                    audience: draw_vec(tc, 1, 2, |tc| draw_xml_text_string(tc, 16)),
+                    audiences: draw_vec(tc, 1, 2, |tc| draw_xml_text_string(tc, 16)),
                 }),
                 one_time_use: draw_opt(tc, |_| OneTimeUse {}),
                 proxy_restriction: draw_opt(tc, |tc| ProxyRestriction {
-                    count: draw_opt(tc, |tc| tc.draw_silent(gs::integers::<usize>())),
+                    count: draw_opt(tc, |tc| tc.draw_silent(gs::integers::<u64>())),
                     audiences: draw_vec(tc, 0, 2, |tc| draw_xml_text_string(tc, 16)),
                 }),
                 unknown_conditions: Vec::new(),
@@ -1805,6 +2442,20 @@ mod test {
         }
 
         fn draw_authn_request(tc: &TestCase) -> AuthnRequest {
+            let use_acs_index = tc.draw_silent(gs::booleans());
+            let (
+                assertion_consumer_service_index,
+                assertion_consumer_service_url,
+                protocol_binding,
+            ) = if use_acs_index {
+                (Some(tc.draw_silent(gs::integers::<u16>())), None, None)
+            } else {
+                (
+                    None,
+                    draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                    draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                )
+            };
             AuthnRequest {
                 id: draw_id_string(tc),
                 version: draw_xml_attr_string(tc, 12),
@@ -1823,13 +2474,11 @@ mod test {
                 requested_authn_context: draw_opt(tc, draw_requested_authn_context),
                 force_authn: draw_opt(tc, |tc| tc.draw_silent(gs::booleans())),
                 is_passive: draw_opt(tc, |tc| tc.draw_silent(gs::booleans())),
-                assertion_consumer_service_index: draw_opt(tc, |tc| {
-                    tc.draw_silent(gs::integers::<usize>())
-                }),
-                assertion_consumer_service_url: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
-                protocol_binding: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                assertion_consumer_service_index,
+                assertion_consumer_service_url,
+                protocol_binding,
                 attribute_consuming_service_index: draw_opt(tc, |tc| {
-                    tc.draw_silent(gs::integers::<usize>())
+                    tc.draw_silent(gs::integers::<u16>())
                 }),
                 provider_name: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
             }
@@ -1837,9 +2486,9 @@ mod test {
 
         fn draw_logout_request(tc: &TestCase) -> LogoutRequest {
             LogoutRequest {
-                id: draw_opt(tc, draw_id_string),
-                version: draw_opt(tc, |tc| draw_xml_attr_string(tc, 12)),
-                issue_instant: draw_opt(tc, draw_timestamp),
+                id: draw_id_string(tc),
+                version: draw_xml_attr_string(tc, 12),
+                issue_instant: draw_timestamp(tc),
                 destination: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
                 consent: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
                 reason: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
@@ -1847,7 +2496,42 @@ mod test {
                 issuer: draw_opt(tc, draw_issuer),
                 signature: None,
                 session_indexes: draw_vec(tc, 0, 3, |tc| draw_xml_text_string(tc, 20)),
-                name_id: draw_opt(tc, draw_name_id),
+                name_id: Some(draw_name_id(tc)),
+            }
+        }
+
+        fn draw_status(tc: &TestCase) -> Status {
+            let nested = draw_opt(tc, |tc| {
+                Box::new(StatusCode {
+                    value: draw_xml_attr_string(tc, 20),
+                    nested: None,
+                })
+            });
+            Status {
+                status_code: StatusCode {
+                    value: draw_xml_attr_string(tc, 20),
+                    nested,
+                },
+                status_message: draw_opt(tc, |tc| StatusMessage {
+                    value: draw_opt(tc, |tc| draw_non_empty_xml_text_string(tc, 20)),
+                }),
+                status_detail: draw_opt(tc, |_| StatusDetail {
+                    has_elements: false,
+                }),
+            }
+        }
+
+        fn draw_logout_response(tc: &TestCase) -> LogoutResponse {
+            LogoutResponse {
+                id: draw_id_string(tc),
+                in_response_to: draw_opt(tc, draw_id_string),
+                version: draw_xml_attr_string(tc, 12),
+                issue_instant: draw_timestamp(tc),
+                destination: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                consent: draw_opt(tc, |tc| draw_xml_attr_string(tc, 20)),
+                issuer: draw_opt(tc, draw_issuer),
+                signature: None,
+                status: draw_status(tc),
             }
         }
 
@@ -1928,6 +2612,40 @@ mod test {
             let xml = req.to_xml().unwrap();
             let parsed = LogoutRequest::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES);
             assert_eq_parsed(parsed, &req, &xml);
+        }
+
+        #[hegel::test]
+        fn logout_response_round_trip(tc: TestCase) {
+            let resp = draw_logout_response(&tc);
+            let xml = resp.to_xml().unwrap();
+            let parsed = LogoutResponse::from_xml_with_max_bytes(&xml, DEFAULT_MAX_XML_BYTES);
+            assert_eq_parsed(parsed, &resp, &xml);
+        }
+
+        #[hegel::test]
+        fn name_id_and_status_message_whitespace_only_round_trip(tc: TestCase) {
+            use samael_core::ns::SAML_PROTOCOL_NS;
+            use samael_core::traits::deserialize_xml;
+
+            let ws = draw_xml_ws_string(&tc, 1, 16);
+            let name_id = NameId {
+                name_qualifier: draw_opt(&tc, |tc| draw_xml_ws_string(tc, 1, 8)),
+                sp_name_qualifier: draw_opt(&tc, |tc| draw_xml_ws_string(tc, 1, 8)),
+                format: draw_opt(&tc, |tc| draw_xml_ws_string(tc, 1, 8)),
+                sp_provided_id: draw_opt(&tc, |tc| draw_xml_ws_string(tc, 1, 8)),
+                value: ws.clone(),
+            };
+            let name_id_xml = name_id.to_xml().unwrap();
+            assert_eq_parsed(deserialize_xml(&name_id_xml), &name_id, &name_id_xml);
+
+            let msg = StatusMessage { value: Some(ws) };
+            let msg_xml = msg.to_xml().unwrap();
+            let msg_with_ns = msg_xml.replacen(
+                "<saml2p:StatusMessage>",
+                &format!(r#"<saml2p:StatusMessage xmlns:saml2p="{SAML_PROTOCOL_NS}">"#),
+                1,
+            );
+            assert_eq_parsed(deserialize_xml(&msg_with_ns), &msg, &msg_with_ns);
         }
     }
 }

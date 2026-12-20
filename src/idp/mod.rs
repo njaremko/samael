@@ -9,11 +9,11 @@ mod verified_request;
 mod tests;
 
 use jiff::Timestamp;
-use samael_core::timing::now_millis;
-use samael_core::traits::ToXml;
+use samael_core::ns::MAX_ENTITY_ID_CHARS;
+use samael_core::traits::ToXmlDocument;
 use samael_crypto::{
     Certificate, EntropySource, PrivateKey, SignaturePolicy, SigningCredentials, SystemRng,
-    default_policy, sign_xml_with_rng,
+    sign_xml_with_rng,
 };
 use samael_schema::Response;
 
@@ -22,7 +22,7 @@ use self::response_builder::build_response_template;
 pub use self::error::Error;
 pub use self::response_builder::{
     AuthnResponseParams, DEFAULT_AUTHN_CONTEXT_CLASS_REF, DEFAULT_NAME_ID_FORMAT,
-    DEFAULT_RESPONSE_VALIDITY, ResponseAttribute,
+    DEFAULT_RESPONSE_VALIDITY, ResponseAttribute, ResponseSigning,
 };
 pub use self::sp_metadata::{RequiredAttribute, SpMetadata};
 pub use self::verified_request::{
@@ -30,10 +30,22 @@ pub use self::verified_request::{
 };
 pub use samael_crypto::CertificateParams;
 
+fn check_entity_id_length(entity_id: &str) -> Result<(), Error> {
+    let actual = entity_id.chars().count();
+    if actual > MAX_ENTITY_ID_CHARS {
+        return Err(Error::EntityIdTooLong {
+            actual,
+            max: MAX_ENTITY_ID_CHARS,
+        });
+    }
+    Ok(())
+}
+
 /// SAML 2.0 Identity Provider response signer backed by validated [`SigningCredentials`].
 #[derive(Clone, Debug)]
 pub struct IdentityProvider {
     credentials: SigningCredentials,
+    signature_policy: SignaturePolicy,
 }
 
 impl IdentityProvider {
@@ -41,7 +53,23 @@ impl IdentityProvider {
     /// deriving the signature and digest algorithms from `credentials.private_key()`.
     #[must_use]
     pub fn new(credentials: SigningCredentials) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            signature_policy: SignaturePolicy::default(),
+        }
+    }
+
+    /// Sets the policy used to sign responses and assertions, including algorithm and size limits.
+    #[must_use]
+    pub fn with_signature_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.signature_policy = policy;
+        self
+    }
+
+    /// The signing policy, initially [`SignaturePolicy::default`].
+    #[must_use]
+    pub fn signature_policy(&self) -> &SignaturePolicy {
+        &self.signature_policy
     }
 
     /// Generates a self-signed X.509 certificate for `key` valid from the current system
@@ -90,19 +118,20 @@ impl IdentityProvider {
         self.credentials.certificate()
     }
 
-    /// Builds an unsigned SAML 2.0 `Response` containing an enveloped `<ds:Signature>`
-    /// template at the current system timestamp (truncated to millisecond precision),
+    /// Builds a SAML 2.0 `Response` containing the requested empty `<ds:Signature>`
+    /// templates at the current system timestamp (truncated to millisecond precision),
     /// reusing the cached MIME base64 encoding of the signing certificate and emitting
     /// any intermediate certificates attached to the credentials.
     pub fn build_response_template(
         &self,
         params: &AuthnResponseParams<'_>,
     ) -> Result<Response, Error> {
-        self.build_response_template_at(params, now_millis())
+        let (params, issue_instant) = params.at_system_time(Timestamp::now())?;
+        self.build_response_template_at(&params, issue_instant)
     }
 
-    /// Builds an unsigned SAML 2.0 `Response` containing an enveloped `<ds:Signature>`
-    /// template at `now`, reusing the cached MIME base64 encoding of the signing
+    /// Builds a SAML 2.0 `Response` containing the requested empty `<ds:Signature>`
+    /// templates at `now`, reusing the cached MIME base64 encoding of the signing
     /// certificate and emitting any intermediate certificates attached to the credentials.
     pub fn build_response_template_at(
         &self,
@@ -126,63 +155,49 @@ impl IdentityProvider {
         build_response_template(params, &self.credentials, now, &mut rng)
     }
 
-    /// Builds and signs a SAML 2.0 `AuthnResponse` at the current system timestamp (truncated to
-    /// millisecond precision) using [`SignaturePolicy::default`], returning the exact signed XML
-    /// document without re-parsing.
+    /// Signs the response at the current time (millisecond precision) using
+    /// [`Self::signature_policy()`] and the selected [`ResponseSigning`] mode.
     pub fn sign_authn_response(&self, params: &AuthnResponseParams<'_>) -> Result<String, Error> {
-        self.sign_authn_response_at(params, now_millis())
+        self.sign_authn_response_with_rng(params, &mut SystemRng)
     }
 
-    /// Builds and signs a SAML 2.0 `AuthnResponse` at `now` using
-    /// [`SignaturePolicy::default`], returning the exact signed XML document without
-    /// re-parsing.
+    /// Like [`Self::sign_authn_response`], drawing identifier and signing randomness
+    /// from `rng` instead of [`SystemRng`]. Production callers must pass a CSPRNG.
+    pub fn sign_authn_response_with_rng<R: EntropySource + ?Sized>(
+        &self,
+        params: &AuthnResponseParams<'_>,
+        rng: &mut R,
+    ) -> Result<String, Error> {
+        let (params, issue_instant) = params.at_system_time(Timestamp::now())?;
+        self.sign_authn_response_at_with_rng(&params, issue_instant, rng)
+    }
+
+    /// Like [`Self::sign_authn_response`], using `now` as the issue instant.
     pub fn sign_authn_response_at(
         &self,
         params: &AuthnResponseParams<'_>,
         now: Timestamp,
     ) -> Result<String, Error> {
-        self.sign_authn_response_with_policy_at(params, default_policy(), now)
+        self.sign_authn_response_at_with_rng(params, now, &mut SystemRng)
     }
 
-    /// Builds and signs a SAML 2.0 `AuthnResponse` at the current system timestamp (truncated to
-    /// millisecond precision) validated against `policy` (for example, to sign with a custom
-    /// `min_rsa_bits` or XML size budget), returning the exact signed XML document without
-    /// re-parsing.
-    pub fn sign_authn_response_with_policy(
+    /// Like [`Self::sign_authn_response_at`], drawing identifier and signing randomness
+    /// from `rng` instead of [`SystemRng`]. Production callers must pass a CSPRNG.
+    pub fn sign_authn_response_at_with_rng<R: EntropySource + ?Sized>(
         &self,
         params: &AuthnResponseParams<'_>,
-        policy: &SignaturePolicy,
-    ) -> Result<String, Error> {
-        self.sign_authn_response_with_policy_at(params, policy, now_millis())
-    }
-
-    /// Builds and signs a SAML 2.0 `AuthnResponse` at `now` validated against `policy`
-    /// (for example, to sign with a custom `min_rsa_bits` or XML size budget), returning
-    /// the exact signed XML document without re-parsing.
-    pub fn sign_authn_response_with_policy_at(
-        &self,
-        params: &AuthnResponseParams<'_>,
-        policy: &SignaturePolicy,
-        now: Timestamp,
-    ) -> Result<String, Error> {
-        self.sign_authn_response_with_policy_at_with_rng(params, policy, now, &mut SystemRng)
-    }
-
-    /// Like [`Self::sign_authn_response_with_policy_at`], drawing identifier and signing
-    /// randomness from `rng` instead of [`SystemRng`].
-    ///
-    /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
-    pub fn sign_authn_response_with_policy_at_with_rng<R: EntropySource + ?Sized>(
-        &self,
-        params: &AuthnResponseParams<'_>,
-        policy: &SignaturePolicy,
         now: Timestamp,
         rng: &mut R,
     ) -> Result<String, Error> {
-        let template = self.build_response_template_at_with_rng(params, now, rng)?;
-        let unsigned_xml = template.to_xml_document()?;
-        let signed_xml =
-            sign_xml_with_rng(&unsigned_xml, self.credentials.private_key(), policy, rng)?;
-        Ok(signed_xml)
+        let key = self.credentials.private_key();
+        // The signer fills the deepest empty template first. The outer signature must
+        // cover the completed assertion signature, without reserializing either element.
+        let mut xml = self
+            .build_response_template_at_with_rng(params, now, rng)?
+            .to_xml_document()?;
+        if params.signing == ResponseSigning::ResponseAndAssertion {
+            xml = sign_xml_with_rng(&xml, key, &self.signature_policy, rng)?;
+        }
+        Ok(sign_xml_with_rng(&xml, key, &self.signature_policy, rng)?)
     }
 }

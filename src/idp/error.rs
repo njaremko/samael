@@ -11,6 +11,15 @@ pub enum Error {
     /// signature or HTTP-Redirect `SigAlg`/`Signature` query parameters).
     #[error("SAML AuthnRequest does not contain a digital signature")]
     NoSignature,
+    /// A signed or partially signed request was submitted for unsigned validation.
+    #[error("signed SAML AuthnRequest requires signature verification")]
+    SignatureVerificationRequired,
+    /// The SP metadata declares `AuthnRequestsSigned="true"`.
+    #[error("SP metadata requires signed AuthnRequests")]
+    UnsignedRequestNotAllowed,
+    /// A detached HTTP-Redirect signature has no embedded X.509 certificate.
+    #[error("self-signed verification requires an XML signature with embedded KeyInfo")]
+    SelfSignedVerificationRequiresXml,
     /// No active signing X.509 certificate was available to verify the request.
     #[error("no signing X.509 certificate found")]
     NoCertificate,
@@ -35,6 +44,14 @@ pub enum Error {
     /// The SP metadata `entityID` is missing, empty, or whitespace-only.
     #[error("SP metadata is missing an entityID")]
     MissingEntityId,
+    /// An SP or IdP entity ID exceeds the SAML 2.0 length limit.
+    #[error("entity ID is {actual} characters; maximum is {max}")]
+    EntityIdTooLong {
+        /// Character count of the trimmed entity ID.
+        actual: usize,
+        /// Maximum permitted character count.
+        max: usize,
+    },
     /// The SP metadata does not contain any `AssertionConsumerService` endpoint.
     #[error("SP metadata does not contain an AssertionConsumerService URL")]
     MissingAcsUrl,
@@ -45,9 +62,9 @@ pub enum Error {
     /// The SAML `AuthnRequest` specifies a `Version` other than `"2.0"`; contains the received version.
     #[error("invalid SAML protocol version: {0:?}")]
     InvalidProtocolVersion(String),
-    /// The SAML `AuthnRequest` is missing a non-empty `ID` attribute.
-    #[error("SAML AuthnRequest is missing a non-empty ID")]
-    MissingRequestId,
+    /// The SAML `AuthnRequest` ID is not an XML NCName.
+    #[error("SAML AuthnRequest ID must be a valid XML NCName")]
+    InvalidRequestId,
     /// The SAML `AuthnRequest` `IssueInstant` is older than permitted by the timing policy.
     #[error("SAML AuthnRequest has expired")]
     RequestExpired,
@@ -60,6 +77,15 @@ pub enum Error {
     /// The SAML `AuthnRequest` `Issuer` is missing or does not match the SP metadata `entityID`.
     #[error("SAML AuthnRequest Issuer does not match SP metadata entityID")]
     IssuerMismatch,
+    /// The SP used for verification has a different entity ID than the SP used for validation.
+    #[error("AuthnRequest was verified against a different SP entityID")]
+    VerifiedSpMismatch,
+    /// Entity-format issuers must not specify qualifiers or `SPProvidedID` (Core §8.3.6).
+    #[error("entity-format Issuer must not carry NameQualifier, SPNameQualifier or SPProvidedID")]
+    InvalidIssuerQualifier,
+    /// Web Browser SSO requests cannot specify subject confirmations (Profiles §4.1.4.1).
+    #[error("SAML AuthnRequest Subject must not contain SubjectConfirmation")]
+    UnexpectedSubjectConfirmation,
     /// The SAML `AuthnRequest` `Issuer` specifies a `Format` other than `entity`; contains the received format.
     #[error("SAML AuthnRequest Issuer has an invalid Format attribute: {0:?}")]
     InvalidIssuerFormat(String),
@@ -69,15 +95,24 @@ pub enum Error {
     /// The signed XML document does not have a SAML 2.0 `AuthnRequest` root element.
     #[error("signed XML document does not have a SAML 2.0 AuthnRequest root element")]
     UnexpectedRootElement,
-    /// The XML digital signature does not cover the root `AuthnRequest` element.
-    #[error("XML digital signature does not cover the root AuthnRequest element")]
-    RootNotSigned,
     /// The SP metadata (or all of its SAML 2.0 `SPSSODescriptor`s) has expired.
     #[error("SP metadata expired at {valid_until}")]
     MetadataExpired {
         /// The `validUntil` timestamp at which the metadata expired.
         valid_until: Timestamp,
     },
+    /// The authentication event cannot occur after the response was issued.
+    #[error("AuthnInstant must not be later than the response IssueInstant")]
+    AuthnInstantInFuture,
+    /// The returned subject identifier does not satisfy the requested `NameIDPolicy`.
+    #[error("response NameID format does not match the requested NameIDPolicy Format")]
+    NameIdFormatMismatch,
+    /// The builder can only emit an unqualified, plaintext `NameID`.
+    #[error("response cannot fulfill a NameIDPolicy requiring EncryptedID or SPNameQualifier")]
+    NameIdPolicyMismatch,
+    /// The returned class does not satisfy an exact authentication context request.
+    #[error("response AuthnContextClassRef does not satisfy the exact RequestedAuthnContext")]
+    AuthnContextMismatch,
     /// An IdP or response-building parameter is invalid; contains a description.
     #[error("invalid IdP configuration: {0}")]
     InvalidConfiguration(String),

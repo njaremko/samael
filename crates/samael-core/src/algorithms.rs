@@ -380,7 +380,7 @@ pub const DEFAULT_ALLOWED_C14N_ALGORITHMS: &[C14nAlgorithm] = &[
 /// Known URIs deserialize into [`AlgorithmUri::Known`] without allocating;
 /// unrecognized URIs are preserved verbatim in [`AlgorithmUri::Unknown`] so
 /// XML ASTs round-trip cleanly while policy checks can still reject them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone)]
 pub enum AlgorithmUri<T> {
     /// A recognized canonical algorithm identifier.
     Known(T),
@@ -394,18 +394,41 @@ impl<T> From<T> for AlgorithmUri<T> {
     }
 }
 
-impl<T: Copy> AlgorithmUri<T> {
-    /// Returns the known algorithm identifier, or `None` if unrecognized.
-    #[must_use]
-    pub const fn as_known(&self) -> Option<T> {
-        match *self {
-            Self::Known(alg) => Some(alg),
-            Self::Unknown(_) => None,
+impl<T: AlgorithmId> From<&str> for AlgorithmUri<T> {
+    fn from(value: &str) -> Self {
+        Self::from_uri(value)
+    }
+}
+
+impl<T: AlgorithmId> From<String> for AlgorithmUri<T> {
+    fn from(value: String) -> Self {
+        match T::from_uri(&value) {
+            Some(alg) => Self::Known(alg),
+            None => Self::Unknown(value),
         }
     }
 }
 
 impl<T: AlgorithmId> AlgorithmUri<T> {
+    /// Parses `uri` into [`AlgorithmUri::Known`] without allocating when recognized, or
+    /// preserves it verbatim in [`AlgorithmUri::Unknown`].
+    #[must_use]
+    pub fn from_uri(uri: &str) -> Self {
+        match T::from_uri(uri) {
+            Some(alg) => Self::Known(alg),
+            None => Self::Unknown(uri.to_owned()),
+        }
+    }
+
+    /// Returns the known algorithm identifier, or `None` if unrecognized.
+    #[must_use]
+    pub fn as_known(&self) -> Option<T> {
+        match self {
+            Self::Known(alg) => Some(*alg),
+            Self::Unknown(uri) => T::from_uri(uri),
+        }
+    }
+
     /// Returns the canonical URI for known values, or the preserved raw URI.
     #[must_use]
     pub fn uri(&self) -> &str {
@@ -413,6 +436,38 @@ impl<T: AlgorithmId> AlgorithmUri<T> {
             Self::Known(alg) => alg.uri(),
             Self::Unknown(uri) => uri.as_str(),
         }
+    }
+}
+
+impl<T: AlgorithmId> PartialEq for AlgorithmUri<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri() == other.uri()
+    }
+}
+
+impl<T: AlgorithmId> Eq for AlgorithmUri<T> {}
+
+impl<T: AlgorithmId> PartialEq<T> for AlgorithmUri<T> {
+    fn eq(&self, other: &T) -> bool {
+        self.uri() == other.uri()
+    }
+}
+
+impl<T: AlgorithmId> std::hash::Hash for AlgorithmUri<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.uri().hash(state);
+    }
+}
+
+impl<T: AlgorithmId> PartialOrd for AlgorithmUri<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: AlgorithmId> Ord for AlgorithmUri<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.uri().cmp(other.uri())
     }
 }
 
@@ -426,10 +481,7 @@ impl<T: AlgorithmId> FromStr for AlgorithmUri<T> {
     type Err = Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match T::from_uri(s) {
-            Some(alg) => Self::Known(alg),
-            None => Self::Unknown(s.to_owned()),
-        })
+        Ok(Self::from(s))
     }
 }
 

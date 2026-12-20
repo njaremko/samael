@@ -30,30 +30,34 @@ use samael::algorithms::{
     AlgorithmUri, C14nAlgorithm, ContentEncryptionAlgorithm, DigestAlgorithm, MgfAlgorithm,
     SignatureAlgorithm,
 };
+use samael::attribute::Attribute;
 use samael::crypto::{
     Certificate, CryptoError, DEFAULT_MAX_XML_BYTES, KeyAlgorithm, KeySpec, KeyTransportParams,
     PrivateKey, PublicKey, SignaturePolicy, SigningCredentials, TRANSFORM_ENVELOPED,
     TRANSFORM_EXCL_C14N, TRANSFORM_INCL_C14N, UrlVerifier, UrlVerifierError, XMLENC_RSA_1_5,
     XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P, decode_encrypted_value, decrypt_assertion_key_info,
-    decrypt_assertion_value_bytes, decrypt_assertion_value_bytes_ct, percent_decode_form_strict,
-    rfc3986_percent_encode, sign_url, sign_xml, verify_and_extract_self_signed,
-    verify_and_extract_signed, verify_and_extract_signed_with_keys,
+    decrypt_assertion_value_bytes, percent_decode_form_strict, rfc3986_percent_encode, sign_url,
+    sign_xml, verify_and_extract_self_signed, verify_and_extract_signed,
+    verify_and_extract_signed_with_keys,
 };
 use samael::key_info::{KeyInfo, X509Data};
 use samael::metadata::{
-    Binding, ContactPerson, EncryptionMethod as MetadataEncryptionMethod, Endpoint,
-    EntitiesDescriptor, EntityDescriptor, EntityDescriptorType, IdpSsoDescriptor, IndexedEndpoint,
-    KeyDescriptor, LocalizedName, Organization, RoleExtensions, SpSsoDescriptor, UiInfo,
+    Binding, ContactPerson, Endpoint, EntitiesDescriptor, EntityDescriptor, EntityDescriptorType,
+    IdpSsoDescriptor, IndexedEndpoint, KeyDescriptor, LocalizedName, Organization, RoleExtensions,
+    SpSsoDescriptor, UiInfo,
 };
-use samael::ns::{NAMEID_FORMAT_ENTITY, SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS};
+use samael::ns::{
+    NAMEID_FORMAT_ENTITY, SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS, XML_XSI_NS,
+};
 use samael::schema::{
     Assertion, AudienceRestriction, CipherData, CipherValue, Conditions, EncryptedData,
-    EncryptedKey, EncryptionMethod, Issuer, LogoutRequest, LogoutResponse, Mgf, NameId,
-    NameIdPolicy, OneTimeUse, Response, Status, StatusCode, StatusMessage,
+    EncryptedKey, EncryptionMethod, Issuer, LogoutRequest, LogoutResponse, NameId, NameIdPolicy,
+    OneTimeUse, Response, Status, StatusCode, StatusMessage,
 };
 use samael::signature::{DigestMethod, Signature};
 use samael::traits::{
-    IgnoredElement, ParseError, ToXml, deserialize_xml, deserialize_xml_bounded_strict_root,
+    IgnoredElement, ParseError, ToXml, ToXmlDocument, deserialize_xml,
+    deserialize_xml_bounded_strict_root,
 };
 use samael::{
     AuthnContextComparison, AuthnRequest, AuthnRequestSignExt, AuthnResponseParams,
@@ -377,15 +381,34 @@ fn parse_xmlconf_tests(xml: &str) -> Vec<XmlConfEntry> {
     entries
 }
 
-/// W3C `xmlconf` `not-wf` DTD-free XML 1.0 + NS 1.0 cases deliberately accepted by non-strict
-/// `deserialize_xml` (which leaves `reject_unbound_prefixes = false`). Each entry here is still
-/// strictly asserted to fail under `deserialize_xml_bounded_strict_root`.
-const XMLCONF_NOT_WF_ALLOWLIST: &[&str] = &[
-    // `eduni/namespaces/1.0/025.xml`: unbound element prefix `<a:foo/>`.
-    "rmt-ns10-025",
-    // `eduni/namespaces/1.0/026.xml`: unbound attribute prefix `<foo a:attr="1"/>`.
-    "rmt-ns10-026",
-];
+#[test]
+fn saml_attribute_distinguishes_nil_from_empty_and_rejects_unbound_prefixes() {
+    let saml = format!(r#"xmlns:saml="{SAML_ASSERTION_NS}""#);
+    let xsi = format!(r#"xmlns:xsi="{XML_XSI_NS}""#);
+    let xml = format!(
+        r#"<saml:Attribute {saml} {xsi} Name="uid">
+            <saml:AttributeValue xsi:nil="true"/>
+            <saml:AttributeValue/>
+        </saml:Attribute>"#
+    );
+    let attr: Attribute = deserialize_xml(&xml).expect("namespace-bound attribute");
+    assert_eq!(attr.name, "uid");
+    assert_eq!(attr.values.len(), 2);
+    assert_eq!(attr.values[0].value, None);
+    assert_eq!(attr.values[1].value.as_deref(), Some(""));
+
+    for binding in [saml, xsi] {
+        let unbound = xml.replace(&binding, "");
+        assert!(
+            matches!(
+                deserialize_xml::<Attribute>(&unbound),
+                Err(ParseError::InvalidValue(_))
+            ),
+            "expected namespace rejection without {binding}"
+        );
+        check_strict_ns_rejected(&unbound, &binding);
+    }
+}
 
 #[test]
 #[ignore = "requires external conformance suites (set SAMAEL_* env vars or run nix flake check)"]
@@ -411,7 +434,8 @@ fn w3c_xmlconf_conformance() {
     let mut not_wf_checked = 0usize;
     let mut ns10_not_wf_checked = 0usize;
     let mut wf_dtd_free_checked = 0usize;
-    let mut saw_allowlist: BTreeSet<String> = BTreeSet::new();
+    // Both the element and attribute cases must also fail inside a namespace-bound root.
+    let mut unbound_prefix_cases = BTreeSet::from(["rmt-ns10-025", "rmt-ns10-026"]);
     let mut unexpected_ok: Vec<String> = Vec::new();
     let mut unexpected_wf_err: Vec<String> = Vec::new();
 
@@ -516,6 +540,7 @@ fn w3c_xmlconf_conformance() {
                 continue;
             }
             if entry.namespace == "no" {
+                assert!(de_res.is_err(), "expected namespace rejection for `{rel}`");
                 assert!(
                     !matches!(sig_res, Err(CryptoError::MissingSignature)),
                     "expected NAMESPACE=no DTD-free `{}` ({rel}) to be rejected as malformed by `dom.rs`, not MissingSignature",
@@ -537,12 +562,10 @@ fn w3c_xmlconf_conformance() {
                         entry.id
                     );
                     if de_res.is_ok() {
-                        if XMLCONF_NOT_WF_ALLOWLIST.contains(&entry.id.as_str()) {
-                            saw_allowlist.insert(entry.id.clone());
-                            check_strict_ns_rejected(xml, &entry.id);
-                        } else {
-                            unexpected_ok.push(format!("{} ({rel})", entry.id));
-                        }
+                        unexpected_ok.push(format!("{} ({rel})", entry.id));
+                    }
+                    if unbound_prefix_cases.remove(entry.id.as_str()) {
+                        check_strict_ns_rejected(xml, &entry.id);
                     }
                 }
                 // In W3C XML 1.0, `TYPE="valid"` mandates a `<!DOCTYPE>`, so DTD-free well-formed
@@ -618,10 +641,9 @@ fn w3c_xmlconf_conformance() {
         sig_doctype_exact_err >= 1000,
         "expected >= 1000 exact CryptoError::DtdNotAllowed errors, found {sig_doctype_exact_err}"
     );
-    assert_eq!(
-        saw_allowlist.len(),
-        XMLCONF_NOT_WF_ALLOWLIST.len(),
-        "stale entries in XMLCONF_NOT_WF_ALLOWLIST: saw {saw_allowlist:?}"
+    assert!(
+        unbound_prefix_cases.is_empty(),
+        "missing unbound prefix cases: {unbound_prefix_cases:?}"
     );
     assert!(
         not_wf_checked >= 190,
@@ -758,6 +780,8 @@ fn mattermost_xml_roundtrip_validator() {
         extracted.len()
     );
 
+    const RELATIVE_NAMESPACE: &str = r#"<Root xmlns="x"/>"#;
+    assert!(extracted.contains(RELATIVE_NAMESPACE));
     const UNBOUND_PREFIX_PAYLOADS: &[&str] = &[
         r#"<x:Root></x:Root>"#,
         r#"<x:Root xmlns="http://example.com/"></x:Root>"#,
@@ -809,7 +833,20 @@ fn mattermost_xml_roundtrip_validator() {
                 .expect("BenchmarkSAMLResponse should parse as Response");
             assert_eq!(parsed.version, "2.0");
             parsed_benchmark_response = true;
-        } else if !UNBOUND_PREFIX_PAYLOADS.contains(&payload.as_str()) {
+        } else if payload == RELATIVE_NAMESPACE {
+            // Namespaces 1.0 permits a relative URI, but Canonical XML 1.0 forbids it.
+            assert!(de_res.is_ok(), "relative namespace: {de_res:?}");
+            for err in [
+                sig_res.unwrap_err(),
+                self_sig_res.unwrap_err(),
+                sign_res.unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&err, CryptoError::InvalidXml(msg) if msg.contains("relative namespace URI")),
+                    "relative namespace: {err:?}"
+                );
+            }
+        } else {
             assert_eq!(
                 de_res.is_ok(),
                 matches!(sig_res, Err(CryptoError::MissingSignature)),
@@ -879,17 +916,18 @@ fn mattermost_xml_roundtrip_validator() {
         Err(CryptoError::DtdNotAllowed)
     ));
 
-    // Unbound-prefix inputs accepted by Go's `encoding/xml` must fail under strict namespace mode.
-    for unbound in UNBOUND_PREFIX_PAYLOADS {
-        assert!(extracted.contains(*unbound));
+    // Go's `encoding/xml` accepts these unbound prefixes. Both XML parsers must reject them.
+    for &unbound in UNBOUND_PREFIX_PAYLOADS {
+        assert!(extracted.contains(unbound));
+        assert!(matches!(
+            deserialize_xml::<IgnoredElement>(unbound),
+            Err(ParseError::InvalidValue(_))
+        ));
         check_strict_ns_rejected(unbound, unbound);
-        assert!(
-            !matches!(
-                verify_and_extract_signed(unbound, std::slice::from_ref(&dummy_cert), &policy),
-                Err(CryptoError::MissingSignature)
-            ),
-            "expected `dom.rs` to reject unbound-prefix payload as malformed, not MissingSignature: {unbound:?}"
-        );
+        assert!(matches!(
+            verify_and_extract_signed(unbound, std::slice::from_ref(&dummy_cert), &policy),
+            Err(CryptoError::InvalidXml(_))
+        ));
     }
 }
 
@@ -1198,21 +1236,20 @@ fn decrypt_encrypted_data_xml(
     let ek = ed
         .key_info
         .as_ref()
-        .and_then(|ki| ki.encrypted_key.first())
+        .and_then(|ki| ki.encrypted_keys.first())
         .expect("EncryptedData inline EncryptedKey");
     let em = ek
         .encryption_method
         .as_ref()
         .expect("EncryptedKey EncryptionMethod");
-    let method = em.algorithm.as_deref().expect("EncryptedKey Algorithm");
     let key_cv = ek
         .cipher_data
         .as_ref()
         .and_then(|cd| cd.cipher_value.as_ref())
         .expect("EncryptedKey CipherValue");
-    let params = KeyTransportParams::new(method)
+    let params = KeyTransportParams::new(&em.algorithm)
         .with_digest_method(em.digest_method.as_ref().map(|dm| dm.algorithm.uri()))
-        .with_mgf(em.mgf.as_ref().map(|m| m.algorithm.as_str()))
+        .with_mgf(em.mgf.as_ref().map(|m| m.algorithm.uri()))
         .with_oaep_params(em.oaep_params.as_deref())
         .with_allow_rsa_1_5(allow_rsa_1_5);
     let cek = decrypt_assertion_key_info(&key_cv.value, &params, key)?;
@@ -1411,7 +1448,6 @@ fn xmlsec_xmlenc_and_nist_aesgcm_vectors() {
             let encoded = decode_encrypted_value(&cv.value).expect("decode NIST CipherValue");
             let data_path = path.with_extension("data");
             let res = decrypt_assertion_value_bytes(&encoded, alg, key);
-            let res_ct = decrypt_assertion_value_bytes_ct(&encoded, alg, key);
             if data_path.is_file() {
                 nist_valid += 1;
                 let expected = decode_b64_ws(&read_utf8(&data_path));
@@ -1420,25 +1456,11 @@ fn xmlsec_xmlenc_and_nist_aesgcm_vectors() {
                         .as_slice(),
                     expected.as_slice()
                 );
-                assert_eq!(
-                    res_ct
-                        .unwrap_or_else(|err| panic!(
-                            "NIST valid ct {} failed: {err}",
-                            path.display()
-                        ))
-                        .as_slice(),
-                    expected.as_slice()
-                );
             } else {
                 nist_invalid += 1;
                 assert!(
                     matches!(res, Err(CryptoError::DecryptionFailed)),
                     "NIST invalid {} unexpectedly returned {res:?}",
-                    path.display()
-                );
-                assert!(
-                    matches!(res_ct, Err(CryptoError::DecryptionFailed)),
-                    "NIST invalid ct {} unexpectedly returned {res_ct:?}",
                     path.display()
                 );
             }
@@ -1526,7 +1548,7 @@ fn oasis_saml2_xsd_validation() {
             not_before: Some(now),
             not_on_or_after: Some(later),
             audience_restrictions: vec![AudienceRestriction {
-                audience: vec!["https://idp.example.com/metadata".to_owned()],
+                audiences: vec!["https://idp.example.com/metadata".to_owned()],
             }],
             one_time_use: Some(OneTimeUse {}),
             ..Conditions::default()
@@ -1592,11 +1614,7 @@ fn oasis_saml2_xsd_validation() {
         .build_response_template_at(&params, now)
         .expect("build response template");
     resp_unsigned.signature = None;
-    resp_unsigned
-        .status
-        .as_mut()
-        .expect("response status")
-        .status_message = Some(StatusMessage {
+    resp_unsigned.status.status_message = Some(StatusMessage {
         value: Some("Authenticated".to_owned()),
     });
     xmllint_validate(
@@ -1702,12 +1720,10 @@ fn oasis_saml2_xsd_validation() {
     // `xenc11:MGF` child) while separately verifying the XML-Enc 1.1 `rsa-oaep` decrypt path.
     let ek_v10 = EncryptedKey {
         encryption_method: Some(EncryptionMethod {
-            algorithm: Some(samael::crypto::XMLENC_RSA_OAEP_MGF1P.to_owned()),
             digest_method: Some(DigestMethod {
                 algorithm: AlgorithmUri::Known(DigestAlgorithm::Sha1),
             }),
-            mgf: None,
-            oaep_params: None,
+            ..EncryptionMethod::new(XMLENC_RSA_OAEP_MGF1P)
         }),
         cipher_data: Some(CipherData {
             cipher_value: Some(CipherValue {
@@ -1717,16 +1733,7 @@ fn oasis_saml2_xsd_validation() {
         ..EncryptedKey::default()
     };
     let ek_v11 = EncryptedKey {
-        encryption_method: Some(EncryptionMethod {
-            algorithm: Some(XMLENC_RSA_OAEP.to_owned()),
-            digest_method: Some(DigestMethod {
-                algorithm: AlgorithmUri::Known(DigestAlgorithm::Sha256),
-            }),
-            mgf: Some(Mgf {
-                algorithm: MgfAlgorithm::Mgf1Sha256.uri().to_owned(),
-            }),
-            oaep_params: None,
-        }),
+        encryption_method: Some(EncryptionMethod::rsa_oaep_sha256()),
         cipher_data: Some(CipherData {
             cipher_value: Some(CipherValue {
                 value: general_purpose::STANDARD.encode(wrapped_cek_v11),
@@ -1747,7 +1754,7 @@ fn oasis_saml2_xsd_validation() {
     );
     assert_eq!(
         encrypted_assertion_v11
-            .decrypt_to_xml(&rsa_key, false)
+            .decrypt_to_xml(&rsa_key)
             .expect("decrypt XML-Enc 1.1 EncryptedAssertion round-trip")
             .as_str(),
         assertion_no_decl
@@ -1759,7 +1766,7 @@ fn oasis_saml2_xsd_validation() {
         &ct,
     );
     let decrypted = encrypted_assertion
-        .decrypt_to_xml(&rsa_key, false)
+        .decrypt_to_xml(&rsa_key)
         .expect("decrypt EncryptedAssertion round-trip");
     assert_eq!(decrypted.as_str(), assertion_no_decl);
 
@@ -1778,9 +1785,9 @@ fn oasis_saml2_xsd_validation() {
 
     // 9-10. LogoutRequest & LogoutResponse.
     let logout_req = LogoutRequest {
-        id: Some("_slo-req-1".to_owned()),
-        version: Some("2.0".to_owned()),
-        issue_instant: Some(now),
+        id: "_slo-req-1".to_owned(),
+        version: "2.0".to_owned(),
+        issue_instant: now,
         destination: Some("https://idp.example.com/saml/slo".to_owned()),
         consent: Some("urn:oasis:names:tc:SAML:2.0:consent:unspecified".to_owned()),
         reason: Some("urn:oasis:names:tc:SAML:2.0:logout:user".to_owned()),
@@ -1804,26 +1811,26 @@ fn oasis_saml2_xsd_validation() {
     );
 
     let logout_resp = LogoutResponse {
-        id: Some("_slo-resp-1".to_owned()),
+        id: "_slo-resp-1".to_owned(),
         in_response_to: Some("_slo-req-1".to_owned()),
-        version: Some("2.0".to_owned()),
-        issue_instant: Some(now),
+        version: "2.0".to_owned(),
+        issue_instant: now,
         destination: Some("https://sp.example.com/saml/slo".to_owned()),
         consent: Some("urn:oasis:names:tc:SAML:2.0:consent:unspecified".to_owned()),
         issuer: Some(Issuer {
             value: Some("https://idp.example.com/metadata".to_owned()),
             ..Issuer::default()
         }),
-        status: Some(Status {
+        status: Status {
             status_code: StatusCode {
-                value: Some(SAML_STATUS_SUCCESS.to_owned()),
+                value: SAML_STATUS_SUCCESS.to_owned(),
                 nested: None,
             },
             status_message: Some(StatusMessage {
                 value: Some("Logged out".to_owned()),
             }),
             status_detail: None,
-        }),
+        },
         signature: None,
     };
     xmllint_validate(
@@ -1875,7 +1882,7 @@ fn oasis_saml2_xsd_validation() {
     };
 
     let sp_ed = EntityDescriptor {
-        entity_id: Some("https://sp.example.com/metadata".to_owned()),
+        entity_id: "https://sp.example.com/metadata".to_owned(),
         id: Some("_ed-sp-1".to_owned()),
         valid_until: Some(later),
         cache_duration: Some("PT1H".to_owned()),
@@ -1883,7 +1890,7 @@ fn oasis_saml2_xsd_validation() {
             protocol_support_enumeration: Some(SAML_PROTOCOL_NS.to_owned()),
             authn_requests_signed: Some(true),
             want_assertions_signed: Some(true),
-            // `RoleExtensions` / `UiInfo` is read-only and omitted by `ToXml`.
+            // `RoleExtensions` / `UiInfo` is serialized as `<md:Extensions><mdui:UIInfo>...</mdui:UIInfo></md:Extensions>`.
             extensions: Some(Box::new(RoleExtensions {
                 ui_info: Some(UiInfo {
                     display_names: vec![LocalizedName {
@@ -1902,9 +1909,9 @@ fn oasis_saml2_xsd_validation() {
                 KeyDescriptor {
                     key_use: Some("encryption".to_owned()),
                     key_info: key_info.clone(),
-                    encryption_methods: vec![MetadataEncryptionMethod {
-                        algorithm: ContentEncryptionAlgorithm::Aes256Gcm.uri().to_owned(),
-                    }],
+                    encryption_methods: vec![EncryptionMethod::new(
+                        ContentEncryptionAlgorithm::Aes256Gcm.uri(),
+                    )],
                 },
             ],
             assertion_consumer_services: vec![IndexedEndpoint {
@@ -1928,7 +1935,7 @@ fn oasis_saml2_xsd_validation() {
     );
 
     let idp_ed = EntityDescriptor {
-        entity_id: Some("https://idp.example.com/metadata".to_owned()),
+        entity_id: "https://idp.example.com/metadata".to_owned(),
         id: Some("_ed-idp-1".to_owned()),
         valid_until: Some(later),
         idp_sso_descriptors: vec![IdpSsoDescriptor {
@@ -1989,7 +1996,7 @@ fn oasis_saml2_xsd_validation() {
             .expect("EntitiesDescriptor to_xml"),
     );
 
-    // MDUI extension parsing (note `RoleExtensions` is read-only and `mdui:DiscoHints` is ignored).
+    // MDUI extension parsing (`mdui:UIInfo` is preserved and serialized; `mdui:DiscoHints` is ignored).
     let mdui_xml = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:mdui="urn:oasis:names:tc:SAML:metadata:ui" entityID="https://sp.example.com/mdui" ID="_ed-mdui">
   <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
     <md:Extensions>
@@ -2115,25 +2122,18 @@ fn wycheproof_crypto_glue() {
                     decrypt_assertion_value_bytes(&encoded, alg, &key),
                     Err(CryptoError::DecryptionFailed)
                 ));
-                assert!(matches!(
-                    decrypt_assertion_value_bytes_ct(&encoded, alg, &key),
-                    Err(CryptoError::DecryptionFailed)
-                ));
                 gcm_aad_rejected += 1;
                 continue;
             }
             let res = decrypt_assertion_value_bytes(&encoded, alg, &key);
-            let res_ct = decrypt_assertion_value_bytes_ct(&encoded, alg, &key);
             match result {
                 "valid" => {
                     gcm_valid += 1;
                     assert_eq!(res.expect("valid AES-GCM").as_slice(), msg.as_slice());
-                    assert_eq!(res_ct.expect("valid AES-GCM ct").as_slice(), msg.as_slice());
                 }
                 "invalid" => {
                     gcm_invalid += 1;
                     assert!(matches!(res, Err(CryptoError::DecryptionFailed)));
-                    assert!(matches!(res_ct, Err(CryptoError::DecryptionFailed)));
                 }
                 _ => {}
             }

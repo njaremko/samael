@@ -46,9 +46,8 @@ pub(crate) struct DocumentScan<'a> {
     pub(crate) signature_nodes: Vec<NodeId>,
     /// `true` if a direct child of the document root element is `{SAML_ASSERTION_NS}EncryptedAssertion`.
     pub(crate) root_has_encrypted_assertion: bool,
-    /// `true` if an element with depth `> DEFAULT_MAX_XML_DEPTH` was encountered in document
-    /// order before any direct-child `{SAML_ASSERTION_NS}EncryptedAssertion`.
-    pub(crate) depth_exceeded_before_encrypted: bool,
+    /// `true` if an element with depth `> DEFAULT_MAX_XML_DEPTH` occurs anywhere.
+    pub(crate) exceeds_default_depth: bool,
 }
 
 /// Iteratively scans `doc`, enforcing `max_depth`, rejecting nested `<ds:Signature>` elements
@@ -66,17 +65,22 @@ pub(crate) fn scan_document<'a>(
     let mut id_to_node: HashMap<&str, Option<NodeId>> = HashMap::new();
     let mut signature_nodes: Vec<NodeId> = Vec::new();
     let mut root_has_encrypted_assertion = false;
-    let mut depth_exceeded_before_encrypted = false;
+    let mut exceeds_default_depth = false;
 
-    let mut stack: Vec<(Node<'_>, usize, bool)> = Vec::with_capacity(32);
-    stack.push((root, 1, false));
-
-    while let Some((node, depth, inside_sig)) = stack.pop() {
+    // One sibling cursor per open parent, including the synthetic document root.
+    let mut stack = vec![(doc.root().children(), false)];
+    while let Some((children, inside_sig)) = stack.last_mut() {
+        let Some(node) = children.find(Node::is_element) else {
+            stack.pop();
+            continue;
+        };
+        let inside_sig = *inside_sig;
+        let depth = stack.len();
         if depth > max_depth {
             return Err(CryptoError::XmlDepthExceeded { max: max_depth });
         }
-        if depth > DEFAULT_MAX_XML_DEPTH && !root_has_encrypted_assertion {
-            depth_exceeded_before_encrypted = true;
+        if depth > DEFAULT_MAX_XML_DEPTH {
+            exceeds_default_depth = true;
         }
 
         for attr in node.attributes() {
@@ -111,15 +115,7 @@ pub(crate) fn scan_document<'a>(
             inside_sig
         };
 
-        // Push child elements in reverse so `signature_nodes` stays in document order.
-        let next_depth = depth.saturating_add(1);
-        let base = stack.len();
-        for c in node.children() {
-            if c.is_element() {
-                stack.push((c, next_depth, child_inside_sig));
-            }
-        }
-        stack[base..].reverse();
+        stack.push((node.children(), child_inside_sig));
     }
 
     Ok(DocumentScan {
@@ -127,7 +123,7 @@ pub(crate) fn scan_document<'a>(
         id_to_node,
         signature_nodes,
         root_has_encrypted_assertion,
-        depth_exceeded_before_encrypted,
+        exceeds_default_depth,
     })
 }
 

@@ -42,7 +42,7 @@ pub enum VerifyResponseOutcome {
     /// At least one XML signature was present and verified.
     Verified(VerifiedXml),
     /// The document is an unsigned `samlp:Response` containing a direct-child
-    /// `saml:EncryptedAssertion` without exceeding `DEFAULT_MAX_XML_DEPTH` before it.
+    /// `saml:EncryptedAssertion` without exceeding `DEFAULT_MAX_XML_DEPTH`.
     UnsignedEncryptedResponse,
 }
 
@@ -142,7 +142,7 @@ struct VerifiedSignatureCandidate<'a> {
     sig_bytes: Vec<u8>,
 }
 
-/// Validates every `<ds:Signature>` in `scan` against `policy` (count, cumulative references,
+/// Validates every `<ds:Signature>` in `scan` against `policy` (count,
 /// grammar, and unique targets), invoking `on_sig` before recording each target so callers can
 /// enforce template checks ahead of duplicate-target errors.
 pub(crate) fn for_each_signature<'a>(
@@ -161,11 +161,10 @@ pub(crate) fn for_each_signature<'a>(
         });
     }
 
-    let mut total_references = 0usize;
     let mut seen_targets = SeenTargets::with_capacity(scan.signature_nodes.len());
     for &sig_id in &scan.signature_nodes {
         let sig_node = doc.node(sig_id);
-        let meta = parse_signature_structure(sig_node, scan, policy, &mut total_references)?;
+        let meta = parse_signature_structure(sig_node, scan, policy)?;
         let target_id = meta.target.id();
         on_sig(meta)?;
         if !seen_targets.insert(target_id) {
@@ -229,7 +228,6 @@ fn parse_signature_structure<'a>(
     sig_node: Node<'a>,
     scan: &DocumentScan<'_>,
     policy: &SignaturePolicy,
-    total_references: &mut usize,
 ) -> Result<ParsedSignature<'a>, CryptoError> {
     let sig_parent = sig_node
         .parent()
@@ -283,13 +281,6 @@ fn parse_signature_structure<'a>(
             max: 1,
         });
     }
-    *total_references = total_references.saturating_add(1);
-    if *total_references > policy.max_references {
-        return Err(CryptoError::TooManyReferences {
-            actual: *total_references,
-            max: policy.max_references,
-        });
-    }
     if unprefixed_attr(reference, "Type").is_some() {
         return Err(CryptoError::InvalidSignature);
     }
@@ -330,7 +321,17 @@ fn parse_signature_structure<'a>(
                 uri: "<missing>".to_owned(),
             });
         }
-        Some("") => (scan.root_id, true),
+        Some("") => {
+            // SAML Core §5.4.2 and Metadata §3.1.2 require a same-document ID reference.
+            if matches!(
+                sig_parent.namespace(),
+                Some(SAML_PROTOCOL_NS | SAML_METADATA_NS)
+            ) || is_element_qname(sig_parent, SAML_ASSERTION_NS, "Assertion")
+            {
+                return Err(CryptoError::InvalidReferenceUri { uri: String::new() });
+            }
+            (scan.root_id, true)
+        }
         Some(raw) => {
             let id = raw
                 .strip_prefix('#')
@@ -389,6 +390,11 @@ fn parse_reference_transforms<'a>(
     let Some(second) = iter.next() else {
         // W3C XMLDSig §4.3.3.5: single `[enveloped-signature]` uses implicit Inclusive C14N 1.0
         // without comments to convert the node-set to octets.
+        if !policy.allows_c14n(C14nAlgorithm::Inclusive) {
+            return Err(CryptoError::TransformNotAllowed {
+                transform: C14nAlgorithm::Inclusive.uri().to_owned(),
+            });
+        }
         return Ok((C14nMode::Inclusive, PrefixList::empty()));
     };
     if !is_element_qname(second, XML_DSIG_NS, "Transform") {
@@ -411,13 +417,14 @@ fn parse_reference_transforms<'a>(
 
 enum KeySource<'a> {
     Certs(&'a [Certificate]),
+    Embedded(&'a [Certificate]),
     Keys(&'a [PublicKey]),
 }
 
 impl<'a> KeySource<'a> {
     fn len(&self) -> usize {
         match self {
-            Self::Certs(c) => c.len(),
+            Self::Certs(c) | Self::Embedded(c) => c.len(),
             Self::Keys(k) => k.len(),
         }
     }
@@ -428,7 +435,7 @@ impl<'a> KeySource<'a> {
 
     fn get(&self, idx: usize) -> Result<&'a PublicKey, CryptoError> {
         match self {
-            Self::Certs(certs) => certs[idx].public_key(),
+            Self::Certs(certs) | Self::Embedded(certs) => certs[idx].public_key(),
             Self::Keys(keys) => Ok(&keys[idx]),
         }
     }
@@ -453,7 +460,7 @@ pub fn verify_and_extract_signed(
 /// Like [`verify_and_extract_signed`], but returns
 /// [`VerifyResponseOutcome::UnsignedEncryptedResponse`] when the document has no
 /// `<ds:Signature>` elements and is a `samlp:Response` with a direct-child
-/// `saml:EncryptedAssertion` (without exceeding `DEFAULT_MAX_XML_DEPTH` before it).
+/// `saml:EncryptedAssertion` (without exceeding `DEFAULT_MAX_XML_DEPTH`).
 #[doc(hidden)]
 pub fn verify_and_extract_signed_or_unsigned_encrypted(
     xml: &str,
@@ -465,7 +472,7 @@ pub fn verify_and_extract_signed_or_unsigned_encrypted(
         if scan.signature_nodes.is_empty()
             && is_element_qname(doc.root_element(), SAML_PROTOCOL_NS, "Response")
             && scan.root_has_encrypted_assertion
-            && !scan.depth_exceeded_before_encrypted
+            && !scan.exceeds_default_depth
         {
             return Ok(VerifyResponseOutcome::UnsignedEncryptedResponse);
         }
@@ -483,9 +490,9 @@ pub fn verify_and_extract_signed_with_keys(
 }
 
 /// Parses `xml` once, extracts up to `max_certs` embedded `{XML_DSIG_NS}X509Certificate` entries
-/// from the root element's direct-child `<ds:Signature>`'s `<ds:KeyInfo>`, verifies all
-/// signatures against those embedded certificates, and returns the verified XML alongside the
-/// matching **untrusted** certificate.
+/// from the root element's direct-child `<ds:Signature>`'s `<ds:KeyInfo>`, finds the certificate
+/// that signed the root, and verifies every other signature with that same certificate.
+/// Returns the verified XML (matched index zero) and the single **untrusted** certificate.
 ///
 /// Returns [`CryptoError::MissingSignature`] if the root element has no direct-child
 /// `<ds:Signature>`, [`CryptoError::TooManyCertificates`] if the embedded certificate count
@@ -520,8 +527,9 @@ pub fn verify_and_extract_self_signed(
     if certs.is_empty() {
         return Err(CryptoError::EmptyCertificates);
     }
-    let verified = verify_scanned_doc(&doc, scan, &KeySource::Certs(&certs), policy)?;
+    let mut verified = verify_scanned_doc(&doc, scan, &KeySource::Embedded(&certs), policy)?;
     let cert = certs.swap_remove(verified.matched_cert_index());
+    verified.matched_cert_index = 0;
     Ok((verified, cert))
 }
 
@@ -634,9 +642,9 @@ fn verify_scanned_doc(
         }
     }
 
-    // Pass 2: stream each `SignedInfo` into a digest and verify its prehash against `source`.
-    let mut primary_matched_cert_index = 0usize;
-    for (idx, candidate) in candidates.iter().enumerate() {
+    // Pass 2: authenticate the primary signer first, even when its signature comes last.
+    let mut verify_candidate = |idx: usize, source: &KeySource<'_>| {
+        let candidate = &candidates[idx];
         let meta = &candidate.meta;
         let si_opts = meta.signed_info_c14n_options(policy.max_xml_depth, None);
         let si_hasher = Hasher::new(meta.sig_alg.digest())?;
@@ -650,7 +658,6 @@ fn verify_scanned_doc(
         )?;
         let si_digest = si_sink.finalize();
 
-        let mut matched: Option<usize> = None;
         let mut any_usable_key = false;
         let mut key_too_small_err: Option<CryptoError> = None;
         let mut last_key_err: Option<CryptoError> = None;
@@ -676,10 +683,7 @@ fn verify_scanned_doc(
                 si_digest.as_slice(),
                 &candidate.sig_bytes,
             ) {
-                Ok(true) => {
-                    matched = Some(key_idx);
-                    break;
-                }
+                Ok(true) => return Ok(key_idx),
                 Ok(false) => {
                     any_usable_key = true;
                 }
@@ -688,17 +692,23 @@ fn verify_scanned_doc(
             }
         }
 
-        let Some(matched_idx) = matched else {
-            if !any_usable_key {
-                return Err(key_too_small_err
-                    .or(last_key_err)
-                    .unwrap_or(CryptoError::InvalidSignature));
-            }
-            return Err(CryptoError::InvalidSignature);
-        };
-
-        if idx == primary_idx {
-            primary_matched_cert_index = matched_idx;
+        if !any_usable_key {
+            return Err(key_too_small_err
+                .or(last_key_err)
+                .unwrap_or(CryptoError::InvalidSignature));
+        }
+        Err(CryptoError::InvalidSignature)
+    };
+    let primary_matched_cert_index = verify_candidate(primary_idx, source)?;
+    let remaining = match source {
+        KeySource::Embedded(certs) => {
+            &KeySource::Certs(std::slice::from_ref(&certs[primary_matched_cert_index]))
+        }
+        _ => source,
+    };
+    for idx in 0..candidates.len() {
+        if idx != primary_idx {
+            verify_candidate(idx, remaining)?;
         }
     }
 

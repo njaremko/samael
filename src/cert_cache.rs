@@ -54,9 +54,9 @@ pub(crate) fn for_each_active_descriptor<T>(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DescriptorCertRange {
-    pub(crate) valid_until: Option<Timestamp>,
-    pub(crate) range: Range<usize>,
+struct DescriptorCertRange {
+    valid_until: Option<Timestamp>,
+    range: Range<usize>,
 }
 
 /// Pre-decoded signing-capable X.509 certificates from a metadata `EntityDescriptor`,
@@ -115,12 +115,6 @@ impl ActiveCerts<'_> {
 
 fn is_cert_valid_at(cert: &Certificate, now: Timestamp) -> bool {
     cert.not_before() <= now && now <= cert.not_after()
-}
-
-enum ActiveSpan {
-    Empty,
-    Single(Range<usize>),
-    Multiple(usize),
 }
 
 impl MetadataCertCache {
@@ -236,38 +230,16 @@ impl MetadataCertCache {
         self.all_certs.get(index)
     }
 
-    fn active_span_at(&self, now: Timestamp) -> Result<ActiveSpan, Timestamp> {
-        let mut span = ActiveSpan::Empty;
-        let mut active_cert_count = 0usize;
-
-        for_each_active_descriptor(
-            self.entity_valid_until,
-            now,
-            self.descriptors.iter().map(|desc| (desc.valid_until, desc)),
-            |desc| {
-                if desc.range.is_empty() {
-                    return;
-                }
-                active_cert_count += desc.range.len();
-                match &mut span {
-                    ActiveSpan::Empty => span = ActiveSpan::Single(desc.range.clone()),
-                    ActiveSpan::Single(current) if current.end == desc.range.start => {
-                        current.end = desc.range.end;
-                    }
-                    ActiveSpan::Single(_) => span = ActiveSpan::Multiple(active_cert_count),
-                    ActiveSpan::Multiple(count) => *count = active_cert_count,
-                }
-            },
-        )?;
-
-        Ok(span)
-    }
-
     /// Returns `Err(valid_until)` if `entity_valid_until <= now`, or if `has_descriptors()` is true
     /// and all SAML 2.0 descriptors are expired (`<= now`, reporting the latest `valid_until`).
     #[cfg(feature = "idp")]
     pub(crate) fn validate_not_expired_at(&self, now: Timestamp) -> Result<(), Timestamp> {
-        self.active_span_at(now).map(|_| ())
+        for_each_active_descriptor(
+            self.entity_valid_until,
+            now,
+            self.descriptors.iter().map(|desc| (desc.valid_until, ())),
+            |()| {},
+        )
     }
 
     /// Returns `Err(valid_until)` if `entity_valid_until <= now`, or if `has_descriptors()` is true
@@ -275,53 +247,68 @@ impl MetadataCertCache {
     ///
     /// When `enforce_validity` is `true`, only certificates satisfying
     /// `not_before() <= now && now <= not_after()` are included, preserving stable global indices.
+    /// Any single contiguous run of surviving certificates (including rollover windows where
+    /// expired certificates sit at the front or back) is returned zero-allocation.
     pub(crate) fn active_at(
         &self,
         now: Timestamp,
         enforce_validity: bool,
     ) -> Result<ActiveCerts<'_>, Timestamp> {
-        match self.active_span_at(now)? {
-            ActiveSpan::Empty => Ok(ActiveCerts::Contiguous {
-                slice: &[],
-                offset: 0,
-            }),
-            ActiveSpan::Single(range) => {
-                let offset = range.start;
-                let slice = &self.all_certs[range.clone()];
-                if !enforce_validity || slice.iter().all(|cert| is_cert_valid_at(cert, now)) {
-                    return Ok(ActiveCerts::Contiguous { slice, offset });
+        let mut span = 0..0;
+        let mut filtered = None;
+        let mut append = |range: Range<usize>| {
+            if range.is_empty() {
+                return;
+            }
+            if filtered.is_none() {
+                if span.is_empty() {
+                    span = range;
+                    return;
                 }
-                let mut certs = Vec::with_capacity(slice.len());
-                let mut indices = Vec::with_capacity(slice.len());
-                for idx in range {
-                    let cert = &self.all_certs[idx];
-                    if is_cert_valid_at(cert, now) {
-                        certs.push(cert.clone());
-                        indices.push(idx);
+                if span.end == range.start {
+                    span.end = range.end;
+                    return;
+                }
+            }
+
+            // Materialize the borrowed span only when a second, disjoint run survives.
+            let (certs, indices) = filtered.get_or_insert_with(|| {
+                let mut certs = Vec::with_capacity(self.all_certs.len());
+                let mut indices = Vec::with_capacity(self.all_certs.len());
+                certs.extend_from_slice(&self.all_certs[span.clone()]);
+                indices.extend(span.clone());
+                (certs, indices)
+            });
+            certs.extend_from_slice(&self.all_certs[range.clone()]);
+            indices.extend(range);
+        };
+
+        for_each_active_descriptor(
+            self.entity_valid_until,
+            now,
+            self.descriptors
+                .iter()
+                .map(|desc| (desc.valid_until, desc.range.clone())),
+            |mut range| {
+                if enforce_validity {
+                    for idx in range.clone() {
+                        if !is_cert_valid_at(&self.all_certs[idx], now) {
+                            append(range.start..idx);
+                            range.start = idx + 1;
+                        }
                     }
                 }
-                Ok(ActiveCerts::Filtered { certs, indices })
-            }
-            ActiveSpan::Multiple(count) => {
-                let mut certs = Vec::with_capacity(count);
-                let mut indices = Vec::with_capacity(count);
-                for_each_active_descriptor(
-                    self.entity_valid_until,
-                    now,
-                    self.descriptors.iter().map(|desc| (desc.valid_until, desc)),
-                    |desc| {
-                        for idx in desc.range.clone() {
-                            let cert = &self.all_certs[idx];
-                            if !enforce_validity || is_cert_valid_at(cert, now) {
-                                certs.push(cert.clone());
-                                indices.push(idx);
-                            }
-                        }
-                    },
-                )?;
-                Ok(ActiveCerts::Filtered { certs, indices })
-            }
-        }
+                append(range);
+            },
+        )?;
+
+        Ok(match filtered {
+            Some((certs, indices)) => ActiveCerts::Filtered { certs, indices },
+            None => ActiveCerts::Contiguous {
+                offset: span.start,
+                slice: &self.all_certs[span],
+            },
+        })
     }
 }
 
@@ -575,6 +562,11 @@ mod tests {
 
         match (actual, expected) {
             (Ok(active), Ok(exp)) => {
+                let contiguous = exp.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0);
+                assert_eq!(
+                    matches!(active, super::ActiveCerts::Contiguous { .. }),
+                    contiguous
+                );
                 let slice = active.as_slice();
                 assert_eq!(active.is_empty(), exp.is_empty());
                 assert_eq!(slice.len(), exp.len());

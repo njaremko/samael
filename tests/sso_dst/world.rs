@@ -826,10 +826,7 @@ impl SimWorld {
         let (ed, effective_valid_until, applied_tighter) = if tighter_outer {
             let outer_vu = ts_from_ms(self.sim_ms.saturating_add(entity_ttl_ms.min(25_000)));
             let agg = wrap_in_entities_descriptor(vec![raw_ed], Some(outer_vu));
-            let (leaf, eff) = agg
-                .iter_with_valid_until()
-                .next()
-                .expect("EntitiesDescriptor yields leaf");
+            let (leaf, eff) = agg.iter().next().expect("EntitiesDescriptor yields leaf");
             let effective_ed = leaf.with_effective_valid_until(eff);
             let is_tighter = entity_valid_until.is_some_and(|e| eff.is_some_and(|o| o < e));
             (effective_ed, eff, is_tighter)
@@ -901,7 +898,7 @@ impl SimWorld {
         for idp in &mut self.idps {
             let meta = SpMetadata::from_descriptor(ed.clone())
                 .expect("parse SP metadata")
-                .with_enforce_certificate_validity(idp.enforce_sp_cert_validity);
+                .with_certificate_validity_enforced(idp.enforce_sp_cert_validity);
             let _ = idp.sp_views.insert(
                 sp_idx,
                 BoundSpView {
@@ -1165,7 +1162,7 @@ impl SimWorld {
             );
             return Ok(());
         } else if use_html_form {
-            let html_res = if signed {
+            let post_res = if signed {
                 req.signed_post_with_policy_and_rng(
                     &relay,
                     &sp_key.creds,
@@ -1175,8 +1172,8 @@ impl SimWorld {
             } else {
                 req.post(&relay)
             };
-            let html = match html_res {
-                Ok(h) => h,
+            let pb = match post_res {
+                Ok(p) => p,
                 Err(SpError::SignXml(samael::SignXmlError::Crypto(
                     samael::crypto::CryptoError::RandomGenerationFailed(_),
                 ))) => {
@@ -1190,6 +1187,7 @@ impl SimWorld {
                     return Ok(());
                 }
             };
+            let html = pb.to_html_form();
             let b64 = extract_hidden_input(&html, "SAMLRequest")
                 .expect("HTML form contains SAMLRequest")
                 .to_owned();
@@ -1207,14 +1205,14 @@ impl SimWorld {
             )
         } else {
             let post_res = if signed {
-                req.signed_post_payload_with_policy_and_rng(
+                req.signed_post_with_policy_and_rng(
                     &relay,
                     &sp_key.creds,
                     &policy,
                     &mut self.sps[sp_idx].entropy,
                 )
             } else {
-                req.post_payload(&relay)
+                req.post(&relay)
             };
             let pb = match post_res {
                 Ok(p) => p,
@@ -1226,7 +1224,7 @@ impl SimWorld {
                 }
                 Err(err) => {
                     if self.cfg.require_all_honest_succeed {
-                        return Err(format!("honest post_payload failed: {err:?}"));
+                        return Err(format!("honest post failed: {err:?}"));
                     }
                     return Ok(());
                 }
@@ -1522,84 +1520,87 @@ impl SimWorld {
             && self.profile != FaultProfile::Clean
             && self.buggify.fire(BuggifySite::ExtraXmlComments);
 
-        // Exercise the production `sign_authn_response_with_policy_at_with_rng` on plain Case1a
-        // when no SHA-1 or comment override is active.
-        let built =
-            if mode == ResponseMode::Case1a && !use_sha1_sig && !use_sha1_digest && !add_comments {
-                let xml_res = {
-                    let idp = &mut self.idps[idp_idx];
-                    idp.idp.sign_authn_response_with_policy_at_with_rng(
-                        &params,
-                        &policy,
-                        now,
-                        &mut idp.entropy,
-                    )
-                };
-                let xml = match xml_res {
-                    Ok(x) => x,
-                    Err(samael::idp::Error::Crypto(
-                        samael::crypto::CryptoError::RandomGenerationFailed(_),
-                    )) => {
-                        self.probes.record(Probe::SometimesRejectedEntropyFault);
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        return Err(format!("sign_authn_response failed: {err:?}"));
-                    }
-                };
-                let response_id = extract_id_after(&xml, "<saml2p:Response")
-                    .expect("Response ID")
-                    .to_owned();
-                let assertion_id = extract_id_after(&xml, "<saml2:Assertion")
-                    .expect("Assertion ID")
-                    .to_owned();
-                BuiltResponse {
-                    xml,
-                    inner_assertion_xml: String::new(),
-                    response_id,
-                    assertion_id,
-                    mode,
-                    outer_cert: Some(signer_entry.cert.clone()),
-                    inner_cert: None,
-                    key_wrap: None,
-                    content_alg: None,
-                    used_sibling_key: false,
-                    used_decoy_key: false,
-                    used_fallback_decryption_key: false,
-                    used_sha1: false,
-                    not_on_or_after: now.checked_add(params.validity).expect("noa"),
+        // Exercise the production `IdentityProvider::sign_authn_response_at_with_rng` across all
+        // three `ResponseSigning` modes (`Response`, `Assertion`, `ResponseAndAssertion`) when no
+        // SHA-1 or comment override is active.
+        let built = if let Some(signing_mode) = mode.response_signing()
+            && !use_sha1_sig
+            && !use_sha1_digest
+            && !add_comments
+        {
+            let signed_params = params.signing(signing_mode);
+            let xml_res = {
+                let idp = &mut self.idps[idp_idx];
+                idp.idp
+                    .clone()
+                    .with_signature_policy(policy.clone())
+                    .sign_authn_response_at_with_rng(&signed_params, now, &mut idp.entropy)
+            };
+            let xml = match xml_res {
+                Ok(x) => x,
+                Err(samael::idp::Error::Crypto(
+                    samael::crypto::CryptoError::RandomGenerationFailed(_),
+                )) => {
+                    self.probes.record(Probe::SometimesRejectedEntropyFault);
+                    return Ok(());
                 }
-            } else {
-                let mut opts = ResponseBuildOpts::new(mode, &signer_entry.creds);
-                opts.use_sha1_sig = use_sha1_sig;
-                opts.use_sha1_digest = use_sha1_digest;
-                opts.enc = enc_opts;
-                opts.add_extra_xml_comments = add_comments;
-                let res = {
-                    let idp = &mut self.idps[idp_idx];
-                    build_response_at_with_rng(
-                        &idp.idp,
-                        &params,
-                        &opts,
-                        now,
-                        &policy,
-                        &mut self.encrypt_rng,
-                        &mut idp.entropy,
-                    )
-                };
-                match res {
-                    Ok(b) => b,
-                    Err(samael::idp::Error::Crypto(
-                        samael::crypto::CryptoError::RandomGenerationFailed(_),
-                    )) => {
-                        self.probes.record(Probe::SometimesRejectedEntropyFault);
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        return Err(format!("build_response failed ({mode:?}): {err:?}"));
-                    }
+                Err(err) => {
+                    return Err(format!("sign_authn_response ({mode:?}) failed: {err:?}"));
                 }
             };
+            let response_id = extract_id_after(&xml, "<saml2p:Response")
+                .expect("Response ID")
+                .to_owned();
+            let assertion_id = extract_id_after(&xml, "<saml2:Assertion")
+                .expect("Assertion ID")
+                .to_owned();
+            BuiltResponse {
+                xml,
+                inner_assertion_xml: String::new(),
+                response_id,
+                assertion_id,
+                mode,
+                outer_cert: mode.outer_signed().then(|| signer_entry.cert.clone()),
+                inner_cert: mode.inner_signed().then(|| signer_entry.cert.clone()),
+                key_wrap: None,
+                content_alg: None,
+                used_sibling_key: false,
+                used_decoy_key: false,
+                used_fallback_decryption_key: false,
+                used_sha1: false,
+                not_on_or_after: now.checked_add(params.validity).expect("noa"),
+            }
+        } else {
+            let mut opts = ResponseBuildOpts::new(mode, &signer_entry.creds);
+            opts.use_sha1_sig = use_sha1_sig;
+            opts.use_sha1_digest = use_sha1_digest;
+            opts.enc = enc_opts;
+            opts.add_extra_xml_comments = add_comments;
+            let res = {
+                let idp = &mut self.idps[idp_idx];
+                build_response_at_with_rng(
+                    &idp.idp,
+                    &params,
+                    &opts,
+                    now,
+                    &policy,
+                    &mut self.encrypt_rng,
+                    &mut idp.entropy,
+                )
+            };
+            match res {
+                Ok(b) => b,
+                Err(samael::idp::Error::Crypto(
+                    samael::crypto::CryptoError::RandomGenerationFailed(_),
+                )) => {
+                    self.probes.record(Probe::SometimesRejectedEntropyFault);
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(format!("build_response failed ({mode:?}): {err:?}"));
+                }
+            }
+        };
 
         let used_rsa_1_5 = built.key_wrap.is_some_and(KeyWrapSpec::is_rsa_1_5);
         let used_cbc = built.content_alg.is_some_and(|a| !a.is_aead());
@@ -1963,9 +1964,11 @@ impl SimWorld {
             ResponseAttackKind::SwapDestination,
             ResponseAttackKind::SwapAudience,
             ResponseAttackKind::SwapIssuer,
+            ResponseAttackKind::RemoveResponseIssuer,
             ResponseAttackKind::SwapIssuerFormat,
             ResponseAttackKind::NonSuccessStatusCode,
             ResponseAttackKind::RemoveAuthnInstant,
+            ResponseAttackKind::RemoveAuthnContext,
             ResponseAttackKind::AddNotBeforeOnBearer,
             ResponseAttackKind::NbspPadIssuer,
             ResponseAttackKind::NbspPadDestination,
@@ -2101,21 +2104,18 @@ impl SimWorld {
         if sp.timing.check_issue_instant(resp.issue_instant, now) != IssueInstantStatus::Valid {
             return false;
         }
-        if let Some(ref iss) = resp.issuer
-            && (iss
-                .format
-                .as_deref()
-                .is_some_and(|f| trim_xml_ws(f) != NAMEID_FORMAT_ENTITY)
-                || iss.value.as_deref().map(trim_xml_ws)
-                    != Some(self.idps[idp_idx].entity_id.as_str()))
+        let Some(ref iss) = resp.issuer else {
+            return false;
+        };
+        if iss
+            .format
+            .as_deref()
+            .is_some_and(|f| trim_xml_ws(f) != NAMEID_FORMAT_ENTITY)
+            || iss.value.as_deref().map(trim_xml_ws) != Some(self.idps[idp_idx].entity_id.as_str())
         {
             return false;
         }
-        resp.status
-            .as_ref()
-            .and_then(|s| s.status_code.value.as_deref())
-            .map(trim_xml_ws)
-            == Some(SAML_STATUS_SUCCESS)
+        trim_xml_ws(&resp.status.status_code.value) == SAML_STATUS_SUCCESS
     }
 
     fn emit_request_attack(&mut self) {
@@ -2505,7 +2505,7 @@ impl SimWorld {
                     Some(inner_vu),
                 );
                 let agg = wrap_in_entities_descriptor(vec![raw_ed], Some(outer_vu));
-                let (leaf, eff) = agg.iter_with_valid_until().next().expect("leaf");
+                let (leaf, eff) = agg.iter().next().expect("leaf");
                 let effective_ed = leaf.with_effective_valid_until(eff);
                 let bound = self.sps[sp_idx]
                     .config
@@ -3007,12 +3007,19 @@ impl SimWorld {
                             "IdP {idp_idx} redirect re-parse for verify_self_signed failed: {e:?}"
                         )
                     })?;
-                    if !matches!(
-                        reparsed.verify_self_signed(&policy),
-                        Err(IdpError::NoSignature)
-                    ) {
+                    let has_sig = reparsed.has_signature();
+                    let self_signed_res = reparsed.verify_self_signed(&policy);
+                    let expected_err = if has_sig {
+                        matches!(
+                            self_signed_res,
+                            Err(IdpError::SelfSignedVerificationRequiresXml)
+                        )
+                    } else {
+                        matches!(self_signed_res, Err(IdpError::NoSignature))
+                    };
+                    if !expected_err {
                         return Err(format!(
-                            "IdP {idp_idx} verify_self_signed() on redirect did not return Err(NoSignature)"
+                            "IdP {idp_idx} verify_self_signed() on redirect (has_signature={has_sig}) returned unexpected {self_signed_res:?}"
                         ));
                     }
                 }
@@ -3059,11 +3066,34 @@ impl SimWorld {
                         sp_meta_expired = view.effective_valid_until.is_some_and(|v| v <= idp_now)
                             || view.desc_valid_until.is_some_and(|v| v <= idp_now);
                         if signed {
+                            if unverified.has_signature()
+                                && !matches!(
+                                    unverified.clone().validate_unsigned_at(
+                                        &view.metadata,
+                                        &expected_dest,
+                                        idp_now,
+                                    ),
+                                    Err(IdpError::SignatureVerificationRequired)
+                                )
+                            {
+                                return Err(format!(
+                                    "IdP {idp_idx} validate_unsigned_at() accepted or misclassified a signed AuthnRequest"
+                                ));
+                            }
                             let self_signed = !is_redirect && req.use_self_signed_path;
                             let ver_res = if self_signed {
                                 unverified.verify_self_signed(&policy).and_then(|ss| {
                                     let active = view.metadata.signing_certs_at(idp_now)?;
-                                    ss.trust_with(|cert| {
+                                    ss.trust_with(|trusted_req, cert| {
+                                        if trusted_req
+                                            .issuer
+                                            .as_ref()
+                                            .and_then(|i| i.value.as_deref())
+                                            .map(trim_xml_ws)
+                                            != Some(view.metadata.entity_id())
+                                        {
+                                            return Err(IdpError::IssuerMismatch);
+                                        }
                                         if active.iter().any(|c| c == cert) {
                                             Ok(())
                                         } else {
@@ -3106,6 +3136,11 @@ impl SimWorld {
                                             VerifiedReqOutcome::Rejected(classify_idp_req_err(&err))
                                         }
                                         Ok(val) => {
+                                            if !val.is_signed() {
+                                                return Err(format!(
+                                                    "IdP {idp_idx} signed ValidatedAuthnRequest reported is_signed() == false"
+                                                ));
+                                            }
                                             if val.is_redirect() != is_redirect {
                                                 return Err(format!(
                                                     "IdP {idp_idx} ValidatedAuthnRequest::is_redirect()={} != expected {is_redirect}",
@@ -3123,6 +3158,12 @@ impl SimWorld {
                                                     req.origin
                                                 ));
                                             }
+                                            let Some(verified_cert) = val.signing_cert().cloned()
+                                            else {
+                                                return Err(format!(
+                                                    "IdP {idp_idx} signed ValidatedAuthnRequest missing signing_cert()"
+                                                ));
+                                            };
                                             let r = val.request();
                                             let signing_cert_index = val.signing_cert_index();
                                             VerifiedReqOutcome::Accepted {
@@ -3143,7 +3184,7 @@ impl SimWorld {
                                                     .assertion_consumer_service_index
                                                     .is_some()
                                                     && r.protocol_binding.is_some(),
-                                                verified_cert: Some(val.signing_cert().clone()),
+                                                verified_cert: Some(verified_cert),
                                                 signing_cert_index,
                                             }
                                         }
@@ -3151,37 +3192,62 @@ impl SimWorld {
                                 }
                             }
                         } else {
-                            let r = unverified.unverified_request();
-                            match validate_unsigned_authn_request(
-                                r,
+                            match unverified.validate_unsigned_at(
                                 &view.metadata,
                                 &expected_dest,
-                                timing,
                                 idp_now,
                             ) {
-                                Ok((acs_url, acs_binding)) => VerifiedReqOutcome::Accepted {
-                                    sp_idx,
-                                    request_id: r.id.clone(),
-                                    sp_entity_id: view.metadata.entity_id().to_owned(),
-                                    acs_url,
-                                    acs_binding,
-                                    signed: false,
-                                    redirect: is_redirect,
-                                    self_signed: false,
-                                    html_form: from_html_form,
-                                    has_acs_index_and_url: r
-                                        .assertion_consumer_service_index
-                                        .is_some()
-                                        && r.assertion_consumer_service_url.is_some(),
-                                    has_acs_index_and_binding: r
-                                        .assertion_consumer_service_index
-                                        .is_some()
-                                        && r.protocol_binding.is_some(),
-                                    verified_cert: None,
-                                    signing_cert_index: None,
-                                },
-                                Err(tag) => {
-                                    VerifiedReqOutcome::Rejected(ReqRejectKind::Unsigned(tag))
+                                Ok(val) => {
+                                    if val.is_signed()
+                                        || val.signing_cert().is_some()
+                                        || val.signing_cert_index().is_some()
+                                    {
+                                        return Err(format!(
+                                            "IdP {idp_idx} unsigned ValidatedAuthnRequest reported signing metadata"
+                                        ));
+                                    }
+                                    if val.is_redirect() != is_redirect {
+                                        return Err(format!(
+                                            "IdP {idp_idx} unsigned ValidatedAuthnRequest::is_redirect()={} != expected {is_redirect}",
+                                            val.is_redirect()
+                                        ));
+                                    }
+                                    if !is_invalidating
+                                        && val.raw_relay_state()
+                                            != req.expected_raw_relay_state.as_deref()
+                                    {
+                                        return Err(format!(
+                                            "IdP {idp_idx} unsigned validated raw_relay_state()={:?} != expected {:?} (origin={:?})",
+                                            val.raw_relay_state(),
+                                            req.expected_raw_relay_state,
+                                            req.origin
+                                        ));
+                                    }
+                                    let r = val.request();
+                                    VerifiedReqOutcome::Accepted {
+                                        sp_idx,
+                                        request_id: r.id.clone(),
+                                        sp_entity_id: val.sp_entity_id().to_owned(),
+                                        acs_url: val.acs_url().to_owned(),
+                                        acs_binding: val.acs_binding().to_owned(),
+                                        signed: false,
+                                        redirect: is_redirect,
+                                        self_signed: false,
+                                        html_form: from_html_form,
+                                        has_acs_index_and_url: r
+                                            .assertion_consumer_service_index
+                                            .is_some()
+                                            && r.assertion_consumer_service_url.is_some(),
+                                        has_acs_index_and_binding: r
+                                            .assertion_consumer_service_index
+                                            .is_some()
+                                            && r.protocol_binding.is_some(),
+                                        verified_cert: None,
+                                        signing_cert_index: None,
+                                    }
+                                }
+                                Err(err) => {
+                                    VerifiedReqOutcome::Rejected(classify_idp_req_err(&err))
                                 }
                             }
                         }
@@ -3362,7 +3428,6 @@ impl SimWorld {
                                 | ReqRejectKind::Crypto
                                 | ReqRejectKind::Validation
                                 | ReqRejectKind::UnknownSp
-                                | ReqRejectKind::Unsigned(_)
                         ) {
                             self.probes
                                 .record(Probe::SometimesRejectedAuthnRequestAttack);
@@ -3798,6 +3863,7 @@ impl SimWorld {
                                 | SpError::ParseSamlAssertion(_)
                                 | SpError::DecryptionFailed
                                 | SpError::ResponseIssuerMismatch { .. }
+                                | SpError::MissingResponseIssuer
                                 | SpError::AssertionIssuerMismatch { .. }
                                 | SpError::DestinationValidationError { .. }
                                 | SpError::ResponseExpired { .. }
@@ -3836,11 +3902,16 @@ impl SimWorld {
                             | SpError::AssertionRecipientMismatch { .. }
                             | SpError::DestinationValidationError { .. }
                             | SpError::AssertionConditionAudienceRestrictionFailed { .. }
+                            | SpError::MissingResponseIssuer
                             | SpError::ResponseIssuerMismatch { .. }
                             | SpError::AssertionIssuerMismatch { .. }
                             | SpError::InvalidIssuerFormat { .. }
+                            | SpError::InvalidIssuerQualifier
                             | SpError::ResponseBadStatusCode { .. }
                             | SpError::AssertionMissingAuthnInstant
+                            | SpError::AssertionMissingAuthnContext
+                            | SpError::AssertionSubjectConfirmationNotBeforeForbidden
+                            | SpError::AssertionSubjectConfirmationNotOnOrAfterMissing
                             | SpError::AssertionInvalidValidityWindow
                             | SpError::ParseSamlResponse(_)
                             | SpError::ParseSamlAssertion(_)
@@ -3959,6 +4030,7 @@ impl SimWorld {
         let num_idps = self.idps.len();
         let liveness_modes = [
             ResponseMode::Case1a,
+            ResponseMode::Case1aInnerSigned,
             ResponseMode::Case1b,
             ResponseMode::Case2,
             ResponseMode::Case3,
@@ -4018,16 +4090,16 @@ impl SimWorld {
                         }
                     } else {
                         let pb = if signed {
-                            req.signed_post_payload_with_policy_and_rng(
+                            req.signed_post_with_policy_and_rng(
                                 "healed",
                                 &sp_key.creds,
                                 &policy,
                                 &mut self.sps[j].entropy,
                             )
                         } else {
-                            req.post_payload("healed")
+                            req.post("healed")
                         }
-                        .map_err(|e| format!("healed post_payload failed: {e:?}"))?;
+                        .map_err(|e| format!("healed post failed: {e:?}"))?;
                         RequestPayload::Post {
                             saml_request_b64: pb.saml_request,
                             from_html_form: false,
@@ -4141,7 +4213,6 @@ enum ReqRejectKind {
     MetadataExpired,
     Validation,
     UnknownSp,
-    Unsigned(&'static str),
 }
 
 impl ReqRejectKind {
@@ -4161,7 +4232,6 @@ impl ReqRejectKind {
             Self::MetadataExpired => "metadata_expired",
             Self::Validation => "validation",
             Self::UnknownSp => "unknown_sp",
-            Self::Unsigned(tag) => tag,
         }
     }
 }
@@ -4225,42 +4295,6 @@ fn is_xmlenc_tamper(attack: ResponseAttackKind) -> bool {
     )
 }
 
-pub(crate) fn validate_unsigned_authn_request(
-    req: &AuthnRequest,
-    sp_meta: &SpMetadata,
-    expected_dest: &str,
-    timing: TimingPolicy,
-    now: Timestamp,
-) -> Result<(String, String), &'static str> {
-    if trim_xml_ws(&req.version) != "2.0" {
-        return Err("req_version");
-    }
-    if trim_xml_ws(&req.id).is_empty() {
-        return Err("req_empty_id");
-    }
-    if timing.check_issue_instant(req.issue_instant, now) != IssueInstantStatus::Valid {
-        return Err("req_issue_instant");
-    }
-    if req.destination.as_deref().map(trim_xml_ws) != Some(expected_dest) {
-        return Err("req_dest");
-    }
-    let Some(issuer) = req.issuer.as_ref() else {
-        return Err("req_issuer_missing");
-    };
-    if let Some(fmt) = issuer.format.as_deref()
-        && trim_xml_ws(fmt) != NAMEID_FORMAT_ENTITY
-    {
-        return Err("req_issuer_fmt");
-    }
-    if issuer.value.as_deref().map(trim_xml_ws) != Some(sp_meta.entity_id()) {
-        return Err("req_issuer_mismatch");
-    }
-    let acs = sp_meta
-        .acs_for_request_at(req, now)
-        .map_err(|_| "req_acs_invalid")?;
-    Ok((acs.location.clone(), acs.binding.clone()))
-}
-
 fn sp_error_tag(err: &SpError) -> &'static str {
     match err {
         SpError::DecryptionFailed => "DecryptionFailed",
@@ -4272,18 +4306,26 @@ fn sp_error_tag(err: &SpError) -> &'static str {
         SpError::DestinationValidationError { .. } => "DestinationValidationError",
         SpError::ResponseInResponseToInvalid { .. } => "ResponseInResponseToInvalid",
         SpError::AssertionInResponseToInvalid { .. } => "AssertionInResponseToInvalid",
+        SpError::MissingResponseIssuer => "MissingResponseIssuer",
         SpError::ResponseIssuerMismatch { .. } => "ResponseIssuerMismatch",
         SpError::AssertionIssuerMismatch { .. } => "AssertionIssuerMismatch",
         SpError::ResponseExpired { .. } => "ResponseExpired",
         SpError::ResponseIssuedInFuture { .. } => "ResponseIssuedInFuture",
         SpError::AssertionExpired { .. } => "AssertionExpired",
         SpError::AssertionIssuedInFuture { .. } => "AssertionIssuedInFuture",
+        SpError::AssertionSubjectConfirmationNotOnOrAfterMissing => {
+            "AssertionSubjectConfirmationNotOnOrAfterMissing"
+        }
+        SpError::AssertionSubjectConfirmationNotBeforeForbidden => {
+            "AssertionSubjectConfirmationNotBeforeForbidden"
+        }
         SpError::AssertionSubjectConfirmationExpired { .. } => {
             "AssertionSubjectConfirmationExpired"
         }
         SpError::AssertionConditionExpired { .. } => "AssertionConditionExpired",
-        SpError::AssertionConditionExpiredBefore { .. } => "AssertionConditionExpiredBefore",
+        SpError::AssertionConditionNotYetValid { .. } => "AssertionConditionNotYetValid",
         SpError::AssertionConditionAudienceRestrictionFailed { .. } => "AudienceFailed",
+        SpError::AssertionMissingAuthnContext => "AssertionMissingAuthnContext",
         SpError::AssertionRecipientMismatch { .. } => "RecipientMismatch",
         SpError::ResponseBadStatusCode { .. } => "ResponseBadStatusCode",
         SpError::ResponseContainsMultipleAssertions => "MultipleAssertions",
@@ -4291,6 +4333,9 @@ fn sp_error_tag(err: &SpError) -> &'static str {
         SpError::ParseSamlAssertion(_) => "ParseSamlAssertion",
         SpError::EncryptedAssertionKeyMethodUnsupported { .. } => "KeyMethodUnsupported",
         SpError::EncryptedAssertionValueMethodUnsupported { .. } => "ValueMethodUnsupported",
+        SpError::RelayStateTooLong { .. } => "RelayStateTooLong",
+        SpError::InvalidPostRelayState => "InvalidPostRelayState",
+        SpError::InvalidIssuerQualifier => "InvalidIssuerQualifier",
         _ => "Other",
     }
 }

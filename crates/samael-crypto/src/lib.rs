@@ -26,15 +26,14 @@ pub use samael_core::cert_encoding::{
     Base64DecodeError, decode_base64_xml, decode_base64_xml_bounded, mime_encode_x509_cert,
 };
 pub use samael_core::ns::{
-    DEFAULT_MAX_CANONICAL_BYTES, DEFAULT_MAX_REFERENCES, DEFAULT_MAX_SIGNATURES,
-    DEFAULT_MAX_XML_BYTES, DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, MAX_CERT_DER_BYTES,
-    MAX_ENCRYPTED_VALUE_BYTES, MAX_XML_ATTRS_PER_ELEMENT, MAX_XML_NS_IN_SCOPE,
-    MAX_XML_NS_PER_ELEMENT, MAX_XMLNS_URI_BYTES, SAML_ASSERTION_NS, SAML_PROTOCOL_NS,
-    TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N, TRANSFORM_EXCL_C14N_WITH_COMMENTS,
-    TRANSFORM_INCL_C14N, TRANSFORM_INCL_C14N_WITH_COMMENTS, XML_DSIG_NS, XML_ENC_NS, XML_ENC11_NS,
-    XML_EXC_C14N_NS, XML_NAMESPACE, XMLENC_AES128_CBC, XMLENC_AES128_GCM, XMLENC_AES192_CBC,
-    XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_ELEMENT_TYPE, XMLENC_RSA_1_5,
-    XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
+    DEFAULT_MAX_CANONICAL_BYTES, DEFAULT_MAX_SIGNATURES, DEFAULT_MAX_XML_BYTES,
+    DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, MAX_CERT_DER_BYTES, MAX_ENCRYPTED_VALUE_BYTES,
+    MAX_XML_ATTRS_PER_ELEMENT, MAX_XML_NS_IN_SCOPE, MAX_XML_NS_PER_ELEMENT, MAX_XMLNS_URI_BYTES,
+    SAML_ASSERTION_NS, SAML_PROTOCOL_NS, TRANSFORM_ENVELOPED, TRANSFORM_EXCL_C14N,
+    TRANSFORM_EXCL_C14N_WITH_COMMENTS, TRANSFORM_INCL_C14N, TRANSFORM_INCL_C14N_WITH_COMMENTS,
+    XML_DSIG_NS, XML_ENC_NS, XML_ENC11_NS, XML_EXC_C14N_NS, XML_NAMESPACE, XMLENC_AES128_CBC,
+    XMLENC_AES128_GCM, XMLENC_AES192_CBC, XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM,
+    XMLENC_ELEMENT_TYPE, XMLENC_RSA_1_5, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
 };
 pub use samael_core::url::{UrlError, percent_decode_form_strict, rfc3986_percent_encode};
 
@@ -50,7 +49,7 @@ pub use crate::secrets::{SecretBytes, SecretString};
 #[doc(hidden)]
 pub use crate::url_verification::{
     RedirectRequestParts, extract_redirect_request_query, extract_redirect_request_url,
-    verify_redirect_request_parts,
+    sign_redirect_request_params_with_alg_policy_and_rng, verify_redirect_request_parts,
 };
 pub use crate::url_verification::{
     UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with, sign_url_with_alg_policy_and_rng,
@@ -70,7 +69,7 @@ pub use crate::xmldsig::{
 pub use crate::xmlenc::{
     SUPPORTED_ENCRYPTION_METHODS, decode_encrypted_value, decrypt_assertion_key_info,
     decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes,
-    decrypt_assertion_value_bytes_ct, decrypt_assertion_value_bytes_ct_with_rng,
+    decrypt_assertion_value_bytes_with_rng,
 };
 
 /// Default minimum RSA modulus size in bits accepted by [`SignaturePolicy::default`].
@@ -85,23 +84,15 @@ pub struct SignaturePolicy {
     pub signature_algorithms: Vec<SignatureAlgorithm>,
     /// Allowed XMLDSig reference digest algorithms.
     pub digest_algorithms: Vec<DigestAlgorithm>,
-    /// Allowed explicit XML canonicalization algorithms (for `<ds:CanonicalizationMethod>`
-    /// and explicit `<ds:Transform>` entries).
+    /// Allowed canonicalization algorithms, including implicit Inclusive C14N 1.0
+    /// when a reference specifies only the enveloped-signature transform.
     pub canonicalization_algorithms: Vec<C14nAlgorithm>,
     /// Maximum accepted XML document length in bytes before parsing.
     ///
-    /// # Memory amplification note
-    /// The internal flat-arena DOM caps `nodes` at `max_xml_nodes`, cumulative attributes
-    /// (including `xmlns` declarations) at `(max_xml_nodes * 8).min(65_536)`, and normalized text
-    /// at `max_xml_bytes` — yielding at most `~2.9×` retained capacity (`11.6 MiB`) and `~3.9×`
-    /// steady / `~4.7×` realloc-overlap peak relative to `max_xml_bytes` on 64-bit targets at the
-    /// default 4 MiB / 131,072-node limits (up to `~11×`–`17.6×` of actual input length at full
-    /// 131,072-node capacity, or `~22×`–`35.2×` right after the 65,537-node doubling cliff, while
-    /// `nodes` stays capped at `5.5 MiB`), `176 B` retained (`4 × 44 B`) on `=`-dense 4 MiB input, and on
-    /// unsigned probes lacking `Signature`, `EncryptedAssertion` (when allowed), `ID`, and
-    /// `xml:id` attributes: `0 B` for `nodes`/`ns_decls`, with `xmlns` URIs scoped and truncated
-    /// on element close (`<= 1024` live URIs) and `AttrScratch` byte storage dropped above
-    /// `64 KiB` (plus transient per-tag prefixed attributes and `quick-xml`'s `opened_buffer`).
+    /// The parser caps normalized text at this limit, nodes at `max_xml_nodes`, and
+    /// attributes (including namespace declarations) at `min(max_xml_nodes * 8, 65_536)`.
+    /// At the default 4 MiB and 131,072 nodes on 64-bit targets, the DOM retains up to
+    /// about 11.6 MiB, with a peak near 4.7 times the byte limit during reallocation.
     pub max_xml_bytes: usize,
     /// Maximum number of XML nodes parsed from a single document.
     ///
@@ -115,8 +106,6 @@ pub struct SignaturePolicy {
     pub max_canonical_bytes: usize,
     /// Maximum number of `<ds:Signature>` elements accepted in a single document.
     pub max_signatures: usize,
-    /// Maximum cumulative number of `<ds:Reference>` elements accepted across all signatures.
-    pub max_references: usize,
     /// Minimum accepted RSA modulus size in bits.
     ///
     /// [`PrivateKey`] and [`PublicKey`] enforce `1024..=8192` bits at parse time, so values
@@ -135,7 +124,6 @@ impl Default for SignaturePolicy {
             max_xml_depth: DEFAULT_MAX_XML_DEPTH,
             max_canonical_bytes: DEFAULT_MAX_CANONICAL_BYTES,
             max_signatures: DEFAULT_MAX_SIGNATURES,
-            max_references: DEFAULT_MAX_REFERENCES,
             min_rsa_bits: DEFAULT_MIN_RSA_BITS,
         }
     }
@@ -182,7 +170,7 @@ impl SignaturePolicy {
         self
     }
 
-    /// Replaces the list of allowed explicit canonicalization algorithms.
+    /// Replaces the list of allowed canonicalization algorithms.
     #[must_use]
     pub fn with_canonicalization_algorithms(mut self, algs: impl Into<Vec<C14nAlgorithm>>) -> Self {
         self.canonicalization_algorithms = algs.into();
@@ -236,13 +224,6 @@ impl SignaturePolicy {
     #[must_use]
     pub fn with_max_signatures(mut self, max_signatures: usize) -> Self {
         self.max_signatures = max_signatures;
-        self
-    }
-
-    /// Sets the maximum cumulative number of `<ds:Reference>` elements in a document.
-    #[must_use]
-    pub fn with_max_references(mut self, max_references: usize) -> Self {
-        self.max_references = max_references;
         self
     }
 
@@ -398,11 +379,8 @@ pub struct KeyTransportParams<'a> {
     pub method: &'a str,
     /// Optional OAEP digest algorithm URI (from `<ds:DigestMethod Algorithm="..."/>`).
     pub digest_method: Option<&'a str>,
-    /// Optional `<xenc:OAEPparams>` value (currently rejected when `Some`, including empty).
-    ///
-    /// Note that `EncryptedAssertionExt` (in the root `samael` crate) normalizes whitespace-only
-    /// `<xenc:OAEPparams>` to `None` on RSA-OAEP while still passing it through (and rejecting it)
-    /// on `xmlenc#rsa-1_5`.
+    /// RSA-OAEP accepts absent, empty or XML-whitespace-only `<xenc:OAEPparams>`.
+    /// RSA PKCS#1 v1.5 rejects the element even when empty.
     pub oaep_params: Option<&'a str>,
     /// Optional XML-Enc 1.1 MGF algorithm URI (from `<xenc11:MGF Algorithm="..."/>`).
     pub mgf: Option<&'a str>,

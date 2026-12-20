@@ -32,7 +32,6 @@ impl ToXml for NameIdPolicy {
             self.sp_name_qualifier.as_deref(),
         );
         push_opt_bool_attr(&mut root, "AllowCreate", self.allow_create);
-        writer.inner_mut().write_event(Event::Empty(root))?;
-        Ok(())
+        writer.write_event(Event::Empty(root))
     }
 }

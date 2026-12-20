@@ -21,10 +21,15 @@ fn exercise(req: UnverifiedAuthnRequest<'_>) {
     assert_eq!(owned.has_signature(), has_signature);
 
     if is_redirect {
-        assert!(matches!(
-            owned.verify_self_signed(&SignaturePolicy::default()),
-            Err(IdpError::NoSignature)
-        ));
+        let result = owned.verify_self_signed(&SignaturePolicy::default());
+        if has_signature {
+            assert!(matches!(
+                result,
+                Err(IdpError::SelfSignedVerificationRequiresXml)
+            ));
+        } else {
+            assert!(matches!(result, Err(IdpError::NoSignature)));
+        }
     }
 }
 

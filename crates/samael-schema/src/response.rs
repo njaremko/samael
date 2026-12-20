@@ -2,13 +2,13 @@ use std::io::Write;
 
 use jiff::Timestamp;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
-use samael_core::impl_xml_parse;
 use samael_core::ns::SAML_PROTOCOL_NS;
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_timestamp_attr, write_opt,
+    ToXml, ToXmlDocument, XmlWriteError, XmlWriter, push_opt_attr, push_timestamp_attr,
+    push_xml_attr, write_opt,
 };
-use serde::Deserialize;
+use samael_core::{impl_xml_parse, impl_xml_struct_deserialize};
 
 use crate::{Assertion, EncryptedAssertion, Issuer, Status};
 
@@ -17,45 +17,53 @@ const SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 
 /// SAML 2.0 `<saml2p:Response>` protocol message carrying a status and an optional assertion.
 ///
-/// Only a single `<saml2:Assertion>` or `<saml2:EncryptedAssertion>` is supported per `Response`.
-#[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
+/// This AST represents at most one plaintext `<saml2:Assertion>` ([`Self::assertion`]) and at most
+/// one `<saml2:EncryptedAssertion>` ([`Self::encrypted_assertion`]); `ServiceProvider` rejects
+/// responses containing both.
+#[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Response {
     /// Unique XML identifier for this response (`ID`).
-    #[serde(rename = "@ID")]
     pub id: String,
     /// Identifier of the SAML request to which this response corresponds (`InResponseTo`).
-    #[serde(rename = "@InResponseTo")]
     pub in_response_to: Option<String>,
     /// SAML protocol version string, typically `"2.0"` (`Version`).
-    #[serde(rename = "@Version")]
     pub version: String,
     /// UTC timestamp when the response was issued (`IssueInstant`).
-    #[serde(
-        rename = "@IssueInstant",
-        deserialize_with = "samael_core::timing::deserialize_saml_timestamp"
-    )]
     pub issue_instant: Timestamp,
     /// URI indicating the intended recipient address of this response (`Destination`).
-    #[serde(rename = "@Destination")]
     pub destination: Option<String>,
     /// URI indicating whether or how user consent was obtained (`Consent`).
-    #[serde(rename = "@Consent")]
     pub consent: Option<String>,
     /// Entity that generated this response (`<saml2:Issuer>`).
-    #[serde(rename = "Issuer")]
     pub issuer: Option<Issuer>,
     /// Optional enveloped XML signature authenticating the response (`<ds:Signature>`).
-    #[serde(rename = "Signature")]
     pub signature: Option<Signature>,
-    /// Processing status reported for the corresponding request (`<saml2p:Status>`).
-    #[serde(rename = "Status")]
-    pub status: Option<Status>,
+    /// Processing status reported for the corresponding request (`<saml2p:Status>`, required by SAML 2.0 Core §3.2.2).
+    pub status: Status,
     /// Encrypted assertion carried by this response (`<saml2:EncryptedAssertion>`).
-    #[serde(rename = "EncryptedAssertion")]
     pub encrypted_assertion: Option<EncryptedAssertion>,
     /// Plaintext assertion carried by this response (`<saml2:Assertion>`).
-    #[serde(rename = "Assertion")]
     pub assertion: Option<Assertion>,
+}
+
+impl_xml_struct_deserialize! {
+    for Response ("a Response attribute or child element", "a SAML2 Response element") {
+        req {
+            "@ID" => id,
+            "@Version" => version,
+            "@IssueInstant" => issue_instant [timestamp],
+            "Status" => status,
+        }
+        opt {
+            "@InResponseTo" => in_response_to,
+            "@Destination" => destination,
+            "@Consent" => consent,
+            "Issuer" => issuer,
+            "Signature" => signature,
+            "EncryptedAssertion" => encrypted_assertion,
+            "Assertion" => assertion,
+        }
+    }
 }
 
 impl_xml_parse!(Response, "a `<Response>`", ["Response"], SAML_PROTOCOL_NS);
@@ -64,25 +72,22 @@ impl ToXml for Response {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
-        root.push_attribute(("ID", self.id.as_str()));
+        push_xml_attr(&mut root, "ID", &self.id);
         push_opt_attr(&mut root, "InResponseTo", self.in_response_to.as_deref());
-        root.push_attribute(("Version", self.version.as_str()));
+        push_xml_attr(&mut root, "Version", &self.version);
         push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
         push_opt_attr(&mut root, "Consent", self.consent.as_deref());
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         write_opt(writer, self.issuer.as_ref())?;
         write_opt(writer, self.signature.as_ref())?;
-        write_opt(writer, self.status.as_ref())?;
+        self.status.write_xml(writer)?;
         write_opt(writer, self.assertion.as_ref())?;
         write_opt(writer, self.encrypted_assertion.as_ref())?;
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
@@ -90,9 +95,11 @@ impl ToXml for Response {
     }
 }
 
+impl ToXmlDocument for Response {}
+
 #[cfg(test)]
 mod test {
-    use samael_core::traits::{ParseError, ToXml, assert_strict_namespaces};
+    use samael_core::traits::{ParseError, ToXml, ToXmlDocument, assert_strict_namespaces};
 
     use super::Response;
 
@@ -199,13 +206,12 @@ mod test {
 
     #[test]
     fn test_deserialize_serialize_response_encrypted_assertion() {
-        let response_xml = include_str!(concat!(
+        let expected_response: Response = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../test_vectors/response_encrypted.xml",
-        ));
-        let expected_response: Response = response_xml
-            .parse()
-            .expect("failed to parse response_encrypted.xml");
+        ))
+        .parse()
+        .expect("failed to parse response_encrypted.xml");
         assert!(expected_response.encrypted_assertion.is_some());
         assert!(expected_response.assertion.is_none());
         let serialized_response = expected_response
@@ -218,5 +224,14 @@ mod test {
             .expect("failed to re-parse response");
 
         assert_eq!(expected_response, actual_response);
+    }
+
+    #[test]
+    fn test_response_requires_status() {
+        let missing_status = r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="_1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"/>"#;
+        assert!(matches!(
+            Response::from_xml(missing_status),
+            Err(ParseError::Xml(ref msg)) if msg.contains("missing field `Status`")
+        ));
     }
 }

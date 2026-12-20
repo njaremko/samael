@@ -199,7 +199,6 @@ impl<'de> Deserialize<'de> for RequestedAuthnContext {
 
 impl ToXml for RequestedAuthnContext {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(NAME);
         for &attr in SCHEMA {
             root.push_attribute(attr);
@@ -217,8 +216,7 @@ impl ToXml for RequestedAuthnContext {
             AuthnContextRefs::DeclRefs(refs) => write_text_elements(writer, DECL_REF_NAME, refs)?,
         }
 
-        writer.write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 }
 

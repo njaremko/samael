@@ -2,12 +2,12 @@ use std::fmt;
 use std::io::Write;
 
 use jiff::Timestamp;
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::ns::SAML_ASSERTION_NS;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
-    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_timestamp_attr, set_unique_field,
-    write_all, write_opt,
+    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_timestamp_attr, push_xml_attr,
+    set_unique_field, write_all, write_opt, write_xml_text,
 };
 use samael_core::{define_field_enum, impl_xml_struct_deserialize};
 use serde::{Deserialize, Deserializer, de};
@@ -48,13 +48,10 @@ impl ToXml for Subject {
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
 
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_opt(writer, self.name_id.as_ref())?;
         write_all(writer, &self.subject_confirmations)?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 }
 
@@ -63,9 +60,9 @@ const SUBJECT_CONFIRMATION_NAME: &str = "saml2:SubjectConfirmation";
 /// SAML 2.0 `<saml2:SubjectConfirmation>` element specifying a subject confirmation method.
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct SubjectConfirmation {
-    /// URI identifying the protocol-specific confirmation method (`Method`).
+    /// URI identifying the protocol-specific confirmation method (`Method`, required by SAML 2.0 Core §2.4.1.1).
     #[serde(rename = "@Method")]
-    pub method: Option<String>,
+    pub method: String,
     /// Optional `<saml2:NameID>` identifying the entity expected to satisfy confirmation.
     #[serde(rename = "NameID")]
     pub name_id: Option<NameId>,
@@ -77,14 +74,11 @@ pub struct SubjectConfirmation {
 impl ToXml for SubjectConfirmation {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(SUBJECT_CONFIRMATION_NAME);
-        push_opt_attr(&mut root, "Method", self.method.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        push_xml_attr(&mut root, "Method", &self.method);
+        writer.write_event(Event::Start(root))?;
         write_opt(writer, self.name_id.as_ref())?;
         write_opt(writer, self.subject_confirmation_data.as_ref())?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(SUBJECT_CONFIRMATION_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(SUBJECT_CONFIRMATION_NAME)))
     }
 }
 
@@ -214,7 +208,6 @@ impl<'de> Deserialize<'de> for SubjectConfirmationData {
 
 impl ToXml for SubjectConfirmationData {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(SUBJECT_CONFIRMATION_DATA_NAME);
         push_opt_timestamp_attr(&mut root, "NotBefore", self.not_before);
         push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after);
@@ -223,10 +216,9 @@ impl ToXml for SubjectConfirmationData {
         push_opt_attr(&mut root, "Address", self.address.as_deref());
         writer.write_event(Event::Start(root))?;
         if let Some(content) = &self.content {
-            writer.write_event(Event::Text(BytesText::new(content)))?;
+            write_xml_text(writer, content)?;
         }
-        writer.write_event(Event::End(BytesEnd::new(SUBJECT_CONFIRMATION_DATA_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(SUBJECT_CONFIRMATION_DATA_NAME)))
     }
 }
 
@@ -243,7 +235,7 @@ mod test {
                 "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
             )),
             subject_confirmations: vec![SubjectConfirmation {
-                method: Some("urn:oasis:names:tc:SAML:2.0:cm:bearer".to_owned()),
+                method: "urn:oasis:names:tc:SAML:2.0:cm:bearer".to_owned(),
                 name_id: Some(NameId::new("conf-user")),
                 subject_confirmation_data: Some(SubjectConfirmationData {
                     not_before: Some("2025-01-01T00:00:00.123456Z".parse().unwrap()),
@@ -345,12 +337,12 @@ mod test {
         assert_eq!(empty_attrs.address.as_deref(), Some(""));
 
         for bad_ts in [
-            r#"<saml2:SubjectConfirmationData NotBefore=""/>"#,
-            r#"<saml2:SubjectConfirmationData NotBefore="  "/>"#,
-            r#"<saml2:SubjectConfirmationData NotBefore="2025-01-01T00:00:00"/>"#,
-            r#"<saml2:SubjectConfirmationData NotOnOrAfter=""/>"#,
-            r#"<saml2:SubjectConfirmationData NotOnOrAfter="  "/>"#,
-            r#"<saml2:SubjectConfirmationData NotOnOrAfter="2025-01-01T00:00:00"/>"#,
+            r#"<saml2:SubjectConfirmationData xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotBefore=""/>"#,
+            r#"<saml2:SubjectConfirmationData xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotBefore="  "/>"#,
+            r#"<saml2:SubjectConfirmationData xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotBefore="2025-01-01T00:00:00"/>"#,
+            r#"<saml2:SubjectConfirmationData xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotOnOrAfter=""/>"#,
+            r#"<saml2:SubjectConfirmationData xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotOnOrAfter="  "/>"#,
+            r#"<saml2:SubjectConfirmationData xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" NotOnOrAfter="2025-01-01T00:00:00"/>"#,
         ] {
             let res = deserialize_xml::<SubjectConfirmationData>(bad_ts);
             assert!(
@@ -361,8 +353,17 @@ mod test {
     }
 
     #[test]
-    fn test_subject_confirmations_limit() {
-        let ok_items = "<saml2:SubjectConfirmation/>".repeat(MAX_SUBJECT_CONFIRMATIONS);
+    fn test_subject_confirmations_limit_and_required_method() {
+        let missing_method = deserialize_xml::<SubjectConfirmation>(
+            r#"<saml2:SubjectConfirmation xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"/>"#,
+        );
+        assert!(
+            matches!(&missing_method, Err(ParseError::Xml(msg)) if msg.contains("missing field `@Method`")),
+            "expected missing @Method error, got {missing_method:?}"
+        );
+
+        let item = r#"<saml2:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"/>"#;
+        let ok_items = item.repeat(MAX_SUBJECT_CONFIRMATIONS);
         let at_limit = format!(
             r#"<saml2:Subject xmlns:saml2="{SAML_ASSERTION_NS}">{ok_items}</saml2:Subject>"#
         );
@@ -372,7 +373,7 @@ mod test {
             MAX_SUBJECT_CONFIRMATIONS
         );
 
-        let over_items = "<saml2:SubjectConfirmation/>".repeat(MAX_SUBJECT_CONFIRMATIONS + 1);
+        let over_items = item.repeat(MAX_SUBJECT_CONFIRMATIONS + 1);
         let over_limit = format!(
             r#"<saml2:Subject xmlns:saml2="{SAML_ASSERTION_NS}">{over_items}</saml2:Subject>"#
         );

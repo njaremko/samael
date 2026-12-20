@@ -33,6 +33,16 @@ pub const SUBJECT_CONFIRMATION_METHOD_BEARER: &str = "urn:oasis:names:tc:SAML:2.
 pub const SAML_STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 /// SAML 2.0 entity `NameID` format URI.
 pub const NAMEID_FORMAT_ENTITY: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:entity";
+/// SAML 2.0 encrypted `NameID` format URI (Core §8.3.5 / §3.4.1.1).
+pub const NAMEID_FORMAT_ENCRYPTED: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:encrypted";
+/// SAML 2.0 persistent `NameID` format URI (Core §8.3.7).
+pub const NAMEID_FORMAT_PERSISTENT: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
+/// SAML 2.0 transient `NameID` format URI (Core §8.3.8).
+pub const NAMEID_FORMAT_TRANSIENT: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient";
+/// Maximum SAML 2.0 entity identifier length in Unicode characters (Metadata §2.2.1 / Core §8.3.6).
+pub const MAX_ENTITY_ID_CHARS: usize = 1024;
+/// Maximum SAML 2.0 persistent or transient `NameID` value length in Unicode characters (Core §§8.3.7–8.3.8).
+pub const MAX_NAME_ID_CHARS: usize = 256;
 
 /// XMLDSig enveloped-signature transform URI.
 pub const TRANSFORM_ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
@@ -78,8 +88,6 @@ pub const DEFAULT_MAX_XML_DEPTH: usize = 128;
 pub const DEFAULT_MAX_CANONICAL_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum number of `<ds:Signature>` elements per document.
 pub const DEFAULT_MAX_SIGNATURES: usize = 8;
-/// Default maximum cumulative number of `<ds:Reference>` elements per document.
-pub const DEFAULT_MAX_REFERENCES: usize = 8;
 /// Maximum number of attributes (including `xmlns` declarations) allowed on a single XML element.
 pub const MAX_XML_ATTRS_PER_ELEMENT: usize = 2048;
 /// Maximum number of `xmlns` / `xmlns:*` declarations allowed on a single XML element.

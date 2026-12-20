@@ -22,6 +22,8 @@ use samael_core::ns::{
     XMLENC_AES192_GCM, XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_RSA_OAEP,
 };
 
+use samael_core::traits::is_xml_whitespace;
+
 use crate::KeyTransportParams;
 use crate::error::CryptoError;
 use crate::keys::PrivateKey;
@@ -144,7 +146,7 @@ macro_rules! decrypt_oaep {
 /// Decrypts the wrapped symmetric content-encryption key from an `<xenc:EncryptedKey>`
 /// `CipherValue` text string.
 ///
-/// Always uses RSA blinding via [`SystemRng`]. Rejects `Some(_)` `oaep_params` (including empty).
+/// Always uses RSA blinding via [`SystemRng`]. RSA-OAEP accepts only the empty label.
 /// RSA-OAEP SHA-1 support (`rsa-oaep-mgf1p` / MGF1-SHA1, and `rsa-oaep` with an explicit or
 /// omitted default SHA-1 digest or MGF) is governed exclusively by the `sha1` Cargo feature, not by
 /// [`SignaturePolicy`](crate::SignaturePolicy). When the `sha1` feature is disabled, those
@@ -157,7 +159,7 @@ macro_rules! decrypt_oaep {
 /// # Note on `rsa-1_5` implicit rejection
 /// When `rsa-1-5` is enabled and `params.allow_rsa_1_5` is `true`, `rsa` implements
 /// implicit rejection: invalid PKCS#1 v1.5 padding returns `Ok(synthetic_bytes)` rather
-/// than `Err`. Callers MUST pair this call with [`decrypt_assertion_value_bytes_ct`] inside
+/// than `Err`. Callers MUST pair this call with [`decrypt_assertion_value_bytes`] inside
 /// the candidate loop so synthetic keys do not abort before a later matching recipient key.
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
 pub fn decrypt_assertion_key_info(
@@ -192,7 +194,11 @@ fn decrypt_assertion_key_info_inner(
     let scheme = match KeyTransportAlgorithm::from_uri(params.method) {
         #[cfg(feature = "sha1")]
         Some(KeyTransportAlgorithm::RsaOaepMgf1p) => {
-            if params.oaep_params.is_some() || params.mgf.is_some() {
+            if params
+                .oaep_params
+                .is_some_and(|label| !is_xml_whitespace(label.as_bytes()))
+                || params.mgf.is_some()
+            {
                 return Err(CryptoError::DecryptionFailed);
             }
             let digest = parse_oaep_digest(params.digest_method, params.method)?;
@@ -202,7 +208,10 @@ fn decrypt_assertion_key_info_inner(
             }
         }
         Some(KeyTransportAlgorithm::RsaOaep11) => {
-            if params.oaep_params.is_some() {
+            if params
+                .oaep_params
+                .is_some_and(|label| !is_xml_whitespace(label.as_bytes()))
+            {
                 return Err(CryptoError::DecryptionFailed);
             }
             let digest = parse_oaep_digest(params.digest_method, params.method)?;
@@ -255,8 +264,7 @@ fn decrypt_assertion_key_info_inner(
 /// [`MAX_ENCRYPTED_VALUE_BYTES`].
 ///
 /// Callers iterating over multiple `<xenc:EncryptedKey>` candidates should invoke this once
-/// before the loop and pass the decoded slice to [`decrypt_assertion_value_bytes`] or
-/// [`decrypt_assertion_value_bytes_ct`].
+/// before the loop and pass the decoded slice to [`decrypt_assertion_value_bytes`].
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
 pub fn decode_encrypted_value(cipher_value_b64: &str) -> Result<Vec<u8>, CryptoError> {
     decode_base64_xml_bounded(cipher_value_b64, MAX_ENCRYPTED_VALUE_BYTES)
@@ -324,31 +332,8 @@ where
 
 /// Decrypts raw decoded `<xenc:EncryptedData>` ciphertext bytes (IV-prefixed, and tag-suffixed
 /// for AES-GCM) using `alg` and `key`.
-#[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
-pub fn decrypt_assertion_value_bytes(
-    encoded: &[u8],
-    alg: ContentEncryptionAlgorithm,
-    key: &[u8],
-) -> Result<SecretBytes, CryptoError> {
-    if encoded.len() > MAX_ENCRYPTED_VALUE_BYTES || key.len() != alg.key_len() {
-        return Err(CryptoError::DecryptionFailed);
-    }
-    match alg {
-        ContentEncryptionAlgorithm::Aes128Gcm => decrypt_gcm::<Aes128Gcm>(encoded, key),
-        ContentEncryptionAlgorithm::Aes192Gcm => decrypt_gcm::<Aes192Gcm>(encoded, key),
-        ContentEncryptionAlgorithm::Aes256Gcm => decrypt_gcm::<Aes256Gcm>(encoded, key),
-        ContentEncryptionAlgorithm::Aes128Cbc => decrypt_cbc::<Aes128>(encoded, key),
-        ContentEncryptionAlgorithm::Aes192Cbc => decrypt_cbc::<Aes192>(encoded, key),
-        ContentEncryptionAlgorithm::Aes256Cbc => decrypt_cbc::<Aes256>(encoded, key),
-        other => Err(CryptoError::EncryptedAssertionValueMethodUnsupported {
-            method: other.uri().to_owned(),
-        }),
-    }
-}
-
-/// Like [`decrypt_assertion_value_bytes`], but avoids skipping AES decryption when `key.len()`
-/// does not match `alg.key_len()` by substituting an ephemeral random dummy key (mitigating
-/// timing oracles against `rsa-1_5` implicit rejection).
+/// Always draws a fresh dummy key and substitutes it when the supplied key has the
+/// wrong length, so a length mismatch does not skip AES decryption.
 ///
 /// # Residual `rsa-1_5` length exposure and AES-CBC interaction
 /// `rsa` 0.10.0's `pkcs1v15_decrypt_with_rng` allocates a `Vec<u8>` sized to the selected
@@ -362,33 +347,24 @@ pub fn decrypt_assertion_value_bytes(
 /// Prefer RSA-OAEP with AES-GCM, require an authenticated outer envelope when enabling `rsa-1-5`,
 /// and do not reuse RSA decryption keys across protocols.
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
-pub fn decrypt_assertion_value_bytes_ct(
+pub fn decrypt_assertion_value_bytes(
     encoded: &[u8],
     alg: ContentEncryptionAlgorithm,
     key: &[u8],
 ) -> Result<SecretBytes, CryptoError> {
-    decrypt_assertion_value_bytes_ct_inner(encoded, alg, key, &mut SystemRng)
+    decrypt_assertion_value_bytes_with_rng(encoded, alg, key, &mut SystemRng)
 }
 
-/// Like [`decrypt_assertion_value_bytes_ct`], supplying `rng` for the ephemeral dummy key.
+/// Like [`decrypt_assertion_value_bytes`], supplying `rng` for the ephemeral dummy key.
 ///
-/// Any error from `rng` is mapped to an opaque [`CryptoError::DecryptionFailed`]. Production
+/// Any error from `rng` is returned as [`CryptoError::RandomGenerationFailed`]. Production
 /// callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
-pub fn decrypt_assertion_value_bytes_ct_with_rng<R: EntropySource + ?Sized>(
+pub fn decrypt_assertion_value_bytes_with_rng<R: EntropySource + ?Sized>(
     encoded: &[u8],
     alg: ContentEncryptionAlgorithm,
     key: &[u8],
-    mut rng: &mut R,
-) -> Result<SecretBytes, CryptoError> {
-    decrypt_assertion_value_bytes_ct_inner(encoded, alg, key, &mut rng)
-}
-
-fn decrypt_assertion_value_bytes_ct_inner(
-    encoded: &[u8],
-    alg: ContentEncryptionAlgorithm,
-    key: &[u8],
-    rng: &mut dyn EntropySource,
+    rng: &mut R,
 ) -> Result<SecretBytes, CryptoError> {
     if encoded.len() > MAX_ENCRYPTED_VALUE_BYTES {
         return Err(CryptoError::DecryptionFailed);
@@ -398,8 +374,7 @@ fn decrypt_assertion_value_bytes_ct_inner(
     if expected_len > candidate.len() {
         return Err(CryptoError::DecryptionFailed);
     }
-    rng.fill_bytes(&mut candidate[..expected_len])
-        .map_err(|_| CryptoError::DecryptionFailed)?;
+    rng.fill_bytes(&mut candidate[..expected_len])?;
 
     let len_ok = key.len().ct_eq(&expected_len);
     for (i, slot) in candidate.iter_mut().take(expected_len).enumerate() {
@@ -407,7 +382,18 @@ fn decrypt_assertion_value_bytes_ct_inner(
         slot.conditional_assign(&src, len_ok);
     }
 
-    let result = decrypt_assertion_value_bytes(encoded, alg, &candidate[..expected_len]);
+    let key = &candidate[..expected_len];
+    let result = match alg {
+        ContentEncryptionAlgorithm::Aes128Gcm => decrypt_gcm::<Aes128Gcm>(encoded, key),
+        ContentEncryptionAlgorithm::Aes192Gcm => decrypt_gcm::<Aes192Gcm>(encoded, key),
+        ContentEncryptionAlgorithm::Aes256Gcm => decrypt_gcm::<Aes256Gcm>(encoded, key),
+        ContentEncryptionAlgorithm::Aes128Cbc => decrypt_cbc::<Aes128>(encoded, key),
+        ContentEncryptionAlgorithm::Aes192Cbc => decrypt_cbc::<Aes192>(encoded, key),
+        ContentEncryptionAlgorithm::Aes256Cbc => decrypt_cbc::<Aes256>(encoded, key),
+        other => Err(CryptoError::EncryptedAssertionValueMethodUnsupported {
+            method: other.uri().to_owned(),
+        }),
+    };
     if bool::from(len_ok) {
         result
     } else {
@@ -486,14 +472,8 @@ mod tests {
                     .as_slice(),
                 pt
             );
-            assert_eq!(
-                decrypt_assertion_value_bytes_ct(&encoded, alg, &key)
-                    .unwrap()
-                    .as_slice(),
-                pt
-            );
             assert!(matches!(
-                decrypt_assertion_value_bytes_ct(&encoded, alg, &key[..key.len() - 1]),
+                decrypt_assertion_value_bytes(&encoded, alg, &key[..key.len() - 1]),
                 Err(CryptoError::DecryptionFailed)
             ));
             let mut tampered = encoded.clone();
@@ -601,6 +581,15 @@ mod tests {
                 .as_slice(),
             &cek
         );
+        for label in ["", " \t\r\n"] {
+            let params = oaep256_params.with_oaep_params(Some(label));
+            assert_eq!(
+                decrypt_assertion_key_info(&oaep256_b64, &params, &priv_key)
+                    .unwrap()
+                    .as_slice(),
+                &cek
+            );
+        }
         // Non-empty oaep_params rejected.
         assert!(matches!(
             decrypt_assertion_key_info(
@@ -679,6 +668,15 @@ mod tests {
                     .as_slice(),
                 &cek
             );
+            for label in ["", " \t\r\n"] {
+                let params = mgf1p_params.with_oaep_params(Some(label));
+                assert_eq!(
+                    decrypt_assertion_key_info(&b64, &params, &priv_key)
+                        .unwrap()
+                        .as_slice(),
+                    &cek
+                );
+            }
             assert!(matches!(
                 decrypt_assertion_key_info(
                     &b64,
@@ -748,7 +746,7 @@ mod tests {
         let encoded = encrypt_gcm::<Aes256Gcm>(&zero_key, &iv, pt);
 
         assert_eq!(
-            decrypt_assertion_value_bytes_ct(
+            decrypt_assertion_value_bytes(
                 &encoded,
                 ContentEncryptionAlgorithm::Aes256Gcm,
                 &zero_key,
@@ -759,7 +757,7 @@ mod tests {
         );
         for bad_key in [&[][..], &[0u8; 16][..], &[0u8; 31][..], &[0u8; 33][..]] {
             assert!(matches!(
-                decrypt_assertion_value_bytes_ct(
+                decrypt_assertion_value_bytes(
                     &encoded,
                     ContentEncryptionAlgorithm::Aes256Gcm,
                     bad_key,
@@ -771,7 +769,6 @@ mod tests {
 
     #[test]
     fn key_info_and_cipher_edge_cases() {
-        let rsa_key = PrivateKey::from_rsa_pkcs1_der(RSA_KEY_DER).unwrap();
         let ec_key = PrivateKey::from_pem(EC_KEY_PEM).unwrap();
 
         let oaep256_params = KeyTransportParams::new(XMLENC_RSA_OAEP)
@@ -779,34 +776,6 @@ mod tests {
             .with_mgf(Some(MgfAlgorithm::Mgf1Sha256.uri()))
             .with_oaep_params(None)
             .with_allow_rsa_1_5(false);
-
-        // Empty oaep_params (`Some("")`) is rejected directly.
-        assert!(matches!(
-            decrypt_assertion_key_info(
-                "AAAA",
-                &KeyTransportParams {
-                    oaep_params: Some(""),
-                    ..oaep256_params
-                },
-                &rsa_key,
-            ),
-            Err(CryptoError::DecryptionFailed)
-        ));
-        #[cfg(feature = "sha1")]
-        assert!(matches!(
-            decrypt_assertion_key_info(
-                "AAAA",
-                &KeyTransportParams {
-                    method: XMLENC_RSA_OAEP_MGF1P,
-                    digest_method: Some(DigestAlgorithm::Sha256.uri()),
-                    oaep_params: Some(""),
-                    mgf: None,
-                    allow_rsa_1_5: false,
-                },
-                &rsa_key,
-            ),
-            Err(CryptoError::DecryptionFailed)
-        ));
 
         // Non-RSA (EC) private key is rejected before base64 decoding.
         assert!(matches!(
@@ -830,14 +799,14 @@ mod tests {
             .is_empty()
         );
 
-        // `decrypt_assertion_value_bytes_ct` with Aes128Cbc rejects wrong-length keys.
+        // `decrypt_assertion_value_bytes` with Aes128Cbc rejects wrong-length keys.
         let cbc_iv = [0x77u8; CBC_IV_LEN];
         let mut padded = [0x11u8; CBC_BLOCK_SIZE];
         padded[..5].copy_from_slice(b"hello");
         padded[CBC_BLOCK_SIZE - 1] = 11;
         let cbc_encoded = encrypt_cbc::<Aes128>(&key128, &cbc_iv, &padded);
         assert_eq!(
-            decrypt_assertion_value_bytes_ct(
+            decrypt_assertion_value_bytes(
                 &cbc_encoded,
                 ContentEncryptionAlgorithm::Aes128Cbc,
                 &key128,
@@ -853,7 +822,7 @@ mod tests {
             &[0x55u8; 32][..],
         ] {
             assert!(matches!(
-                decrypt_assertion_value_bytes_ct(
+                decrypt_assertion_value_bytes(
                     &cbc_encoded,
                     ContentEncryptionAlgorithm::Aes128Cbc,
                     bad_key,

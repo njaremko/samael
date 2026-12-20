@@ -15,6 +15,7 @@ use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::name::QName;
 use quick_xml::{Writer, XmlVersion};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -34,9 +35,12 @@ pub enum XmlWriteError {
     /// Underlying I/O error returned by the output writer.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// Serialized XML buffer did not contain valid UTF-8.
-    #[error("invalid UTF-8 in serialized XML: {0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
+    /// Input contained a character forbidden by XML 1.0 §2.2 (e.g. control character or U+FFFE/U+FFFF).
+    #[error("disallowed XML 1.0 character U+{:04X}", u32::from(*.0))]
+    InvalidChar(char),
+    /// Value contains state that cannot be serialized losslessly or conformantly to SAML 2.0 XML.
+    #[error("unsupported XML content for serialization: {0}")]
+    UnsupportedContent(&'static str),
 }
 
 /// Unified error returned when parsing SAML2 or metadata XML values.
@@ -102,24 +106,40 @@ impl<W> XmlWriter<W> {
         self.0.into_inner()
     }
 
-    /// Returns a mutable reference to the underlying `quick_xml::Writer`.
+    /// Writes a validated `quick_xml` event, rejecting invalid UTF-8 and characters disallowed by XML 1.0 §2.2.
     #[doc(hidden)]
-    pub fn inner_mut(&mut self) -> &mut Writer<W> {
-        &mut self.0
+    pub fn write_event(&mut self, event: Event<'_>) -> Result<(), XmlWriteError>
+    where
+        W: Write,
+    {
+        validate_xml_write_bytes(&event)?;
+        self.0.write_event(event)?;
+        Ok(())
     }
+}
+
+#[inline]
+fn validate_xml_write_bytes(bytes: &[u8]) -> Result<(), XmlWriteError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    if let Some(ch) = find_disallowed_xml_char(text) {
+        return Err(XmlWriteError::InvalidChar(ch));
+    }
+    Ok(())
 }
 
 /// Streams a SAML2 or metadata value directly into a single [`XmlWriter`].
 ///
-/// [`XmlWriter`] is intentionally opaque (it exposes no public element-writing methods), so
-/// external crates can consume `ToXml` or implement delegating wrappers rather than emit custom
-/// XML elements from scratch.
+/// [`XmlWriter`]'s documented public API is intentionally opaque (internal workspace serializers
+/// use hidden implementation hooks), so external crates can consume `ToXml` or implement
+/// delegating wrappers without coupling to internal XML writer types.
 ///
 /// Implementations must NOT emit an XML declaration (`<?xml ...?>`); callers
-/// that need a standalone document declaration should call [`ToXml::to_xml_document`],
-/// [`ToXml::to_writer_document`], or [`ToXml::write_xml_document`]. All leaf text values
-/// must be properly escaped (never written raw). Nested element structs rely on enclosing
-/// elements to declare their namespace prefixes.
+/// that need a standalone document declaration on a self-contained root type should call
+/// [`ToXmlDocument::to_xml_document`], [`ToXmlDocument::to_writer_document`], or
+/// [`ToXmlDocument::write_xml_document`]. All leaf text values must be properly escaped
+/// (never written raw). Nested element structs rely on enclosing elements to declare their
+/// namespace prefixes.
 pub trait ToXml {
     /// Writes this element and its descendants into `writer`.
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError>;
@@ -131,14 +151,6 @@ pub trait ToXml {
         256
     }
 
-    /// Writes `<?xml version="1.0" encoding="UTF-8"?>` followed by [`Self::write_xml`].
-    fn write_xml_document<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        writer
-            .inner_mut()
-            .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-        self.write_xml(writer)
-    }
-
     /// Serializes this value into an XML byte vector (without an XML declaration).
     fn to_vec(&self) -> Result<Vec<u8>, XmlWriteError> {
         let mut buf = Vec::with_capacity(self.xml_size_hint());
@@ -148,26 +160,14 @@ pub trait ToXml {
 
     /// Serializes this value into a UTF-8 XML string (without an XML declaration).
     fn to_xml(&self) -> Result<String, XmlWriteError> {
-        Ok(String::from_utf8(self.to_vec()?)?)
-    }
-
-    /// Serializes this value as a standalone UTF-8 XML document with an XML declaration.
-    fn to_xml_document(&self) -> Result<String, XmlWriteError> {
-        let mut buf = Vec::with_capacity(self.xml_size_hint().saturating_add(48));
-        self.to_writer_document(&mut buf)?;
-        Ok(String::from_utf8(buf)?)
+        let buf = self.to_vec()?;
+        Ok(String::from_utf8(buf).expect("XmlWriter only emits valid UTF-8"))
     }
 
     /// Serializes this value into `writer` (without an XML declaration).
     fn to_writer<W: Write>(&self, writer: W) -> Result<(), XmlWriteError> {
         let mut xml_writer = XmlWriter::new(writer);
         self.write_xml(&mut xml_writer)
-    }
-
-    /// Serializes this value as a standalone XML document with an XML declaration into `writer`.
-    fn to_writer_document<W: Write>(&self, writer: W) -> Result<(), XmlWriteError> {
-        let mut xml_writer = XmlWriter::new(writer);
-        self.write_xml_document(&mut xml_writer)
     }
 }
 
@@ -181,12 +181,72 @@ impl<T: ToXml + ?Sized> ToXml for &T {
     }
 }
 
+/// Extension of [`ToXml`] for self-contained SAML 2.0 and metadata root elements that declare
+/// their own XML namespaces and can therefore be serialized as standalone XML documents with
+/// an `<?xml version="1.0" encoding="UTF-8"?>` declaration.
+pub trait ToXmlDocument: ToXml {
+    /// Writes `<?xml version="1.0" encoding="UTF-8"?>` followed by [`ToXml::write_xml`].
+    fn write_xml_document<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
+        self.write_xml(writer)
+    }
+
+    /// Serializes this value as a standalone UTF-8 XML document with an XML declaration.
+    fn to_xml_document(&self) -> Result<String, XmlWriteError> {
+        let mut buf = Vec::with_capacity(self.xml_size_hint().saturating_add(48));
+        self.to_writer_document(&mut buf)?;
+        Ok(String::from_utf8(buf).expect("XmlWriter only emits valid UTF-8"))
+    }
+
+    /// Serializes this value as a standalone XML document with an XML declaration into `writer`.
+    fn to_writer_document<W: Write>(&self, writer: W) -> Result<(), XmlWriteError> {
+        let mut xml_writer = XmlWriter::new(writer);
+        self.write_xml_document(&mut xml_writer)
+    }
+}
+
+impl<T: ToXmlDocument + ?Sized> ToXmlDocument for &T {}
+
+/// Pushes `name="value"` onto `elem`, escaping XML markup and XML 1.0 §3.3.3 normalized
+/// whitespace (`\t`, `\n`, `\r`) as character references so attribute values round-trip
+/// losslessly.
+#[doc(hidden)]
+#[inline]
+pub fn push_xml_attr(elem: &mut BytesStart<'_>, name: &str, value: &str) {
+    if !value
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        elem.push_attribute((name, value));
+        return;
+    }
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            '\t' => escaped.push_str("&#x9;"),
+            '\n' => escaped.push_str("&#xA;"),
+            '\r' => escaped.push_str("&#xD;"),
+            _ => escaped.push(ch),
+        }
+    }
+    elem.push_attribute(Attribute {
+        key: QName(name.as_bytes()),
+        value: Cow::Borrowed(escaped.as_bytes()),
+    });
+}
+
 /// Pushes `name="value"` onto `elem` when `value` is `Some`.
 #[doc(hidden)]
 #[inline]
 pub fn push_opt_attr(elem: &mut BytesStart<'_>, name: &str, value: Option<&str>) {
     if let Some(value) = value {
-        elem.push_attribute((name, value));
+        push_xml_attr(elem, name, value);
     }
 }
 
@@ -238,7 +298,7 @@ pub fn write_all<W: Write, T: ToXml>(
 #[doc(hidden)]
 #[inline]
 pub fn write_text_elements<W: Write, S: AsRef<str>>(
-    writer: &mut Writer<W>,
+    writer: &mut XmlWriter<W>,
     name: &str,
     items: &[S],
 ) -> Result<(), XmlWriteError> {
@@ -248,15 +308,38 @@ pub fn write_text_elements<W: Write, S: AsRef<str>>(
     Ok(())
 }
 
-/// Writes `<name>escaped_text</name>` using `BytesText::new` (safe against XML injection).
+/// Writes escaped XML character data, encoding literal `\r` as `&#xD;` so XML 1.0 §2.11
+/// end-of-line normalization does not alter round-tripped text.
+#[doc(hidden)]
+pub fn write_xml_text<W: Write>(
+    writer: &mut XmlWriter<W>,
+    text: &str,
+) -> Result<(), XmlWriteError> {
+    if !text.as_bytes().contains(&b'\r') {
+        return writer.write_event(Event::Text(BytesText::new(text)));
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\r' => escaped.push_str("&#xD;"),
+            _ => escaped.push(ch),
+        }
+    }
+    writer.write_event(Event::Text(BytesText::from_escaped(escaped)))
+}
+
+/// Writes `<name>escaped_text</name>`, escaping XML markup and literal `\r`.
 #[doc(hidden)]
 pub fn write_text_element<W: Write>(
-    writer: &mut Writer<W>,
+    writer: &mut XmlWriter<W>,
     name: &str,
     text: &str,
 ) -> Result<(), XmlWriteError> {
     writer.write_event(Event::Start(BytesStart::new(name)))?;
-    writer.write_event(Event::Text(BytesText::new(text)))?;
+    write_xml_text(writer, text)?;
     writer.write_event(Event::End(BytesEnd::new(name)))?;
     Ok(())
 }
@@ -509,12 +592,22 @@ macro_rules! impl_xml_struct_deserialize {
     };
 }
 
-/// Implements `from_xml_with_max_bytes` and `core::str::FromStr` for a top-level XML type.
+/// Implements `from_xml`, `from_xml_with_max_bytes`, and `core::str::FromStr` for a top-level XML type.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_xml_parse {
     ($ty:ty, $doc_target:literal, [$($local:literal),+ $(,)?], $ns:expr $(,)?) => {
         impl $ty {
+            #[doc = concat!(
+                "Parses ", $doc_target, " XML document with the default ",
+                "4 MiB (`DEFAULT_MAX_XML_BYTES`) size limit."
+            )]
+            pub fn from_xml(
+                xml: &str,
+            ) -> ::core::result::Result<Self, $crate::traits::ParseError> {
+                Self::from_xml_with_max_bytes(xml, $crate::ns::DEFAULT_MAX_XML_BYTES)
+            }
+
             #[doc = concat!("Parses ", $doc_target, " XML document, rejecting inputs whose UTF-8 byte length exceeds `max_bytes`.")]
             pub fn from_xml_with_max_bytes(
                 xml: &str,
@@ -534,8 +627,8 @@ macro_rules! impl_xml_parse {
 
             #[doc = concat!(
                 "Parses ", $doc_target, " XML document without an input byte-length limit.\n\n",
-                "Callers parsing untrusted XML should prefer [`Self::from_xml_with_max_bytes`] ",
-                "(for example with [`DEFAULT_MAX_XML_BYTES`](crate::DEFAULT_MAX_XML_BYTES))."
+                "Callers parsing untrusted XML should prefer [`Self::from_xml`] (bounded at 4 MiB) ",
+                "or [`Self::from_xml_with_max_bytes`]."
             )]
             fn from_str(s: &str) -> ::core::result::Result<Self, Self::Err> {
                 $crate::traits::deserialize_xml_with_root(s, &[$($local),+], $ns)
@@ -565,6 +658,7 @@ where
 }
 
 /// Consumes and ignores an arbitrary XML element subtree iteratively without recursion.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IgnoredElement;
 
@@ -657,7 +751,7 @@ pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Returns the first character disallowed by XML 1.0 §2.2 in `input`
 /// (ASCII controls other than HT/LF/CR, or `U+FFFE`/`U+FFFF`).
-fn find_disallowed_xml_char(input: &str) -> Option<char> {
+pub(crate) fn find_disallowed_xml_char(input: &str) -> Option<char> {
     let b = input.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -1044,9 +1138,9 @@ pub fn visit_valid_start_tag_attrs<'t>(
             )));
         }
         let (prefix, local) = is_valid_qname(key)?;
-        if prefix.is_some() && local == "xmlns" {
+        if prefix == Some("xmlns") && local == "xmlns" {
             return Err(ParseError::InvalidValue(
-                "the 'xmlns' prefix or local name is reserved".to_owned(),
+                "the 'xmlns' prefix cannot be declared".to_owned(),
             ));
         }
         if attr.value.contains(&b'<') {
@@ -1472,11 +1566,11 @@ pub fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
     value.map(trim_xml_ws).filter(|s| !s.is_empty())
 }
 
-/// Returns `true` if a metadata `protocolSupportEnumeration` attribute is omitted
-/// or lists the SAML 2.0 protocol namespace.
+/// Returns `true` if a metadata `protocolSupportEnumeration` attribute explicitly lists
+/// the SAML 2.0 protocol namespace (per SAML 2.0 Metadata §2.4.1).
 #[doc(hidden)]
 pub fn supports_saml2_protocol(enumeration: Option<&str>) -> bool {
-    enumeration.is_none_or(|protos| {
+    enumeration.is_some_and(|protos| {
         protos
             .split([' ', '\t', '\r', '\n'])
             .any(|proto| proto == SAML_PROTOCOL_NS)
@@ -1512,7 +1606,7 @@ pub fn deserialize_xml<T: DeserializeOwned>(xml: &str) -> Result<T, ParseError> 
 }
 
 /// Like [`deserialize_xml`], additionally requiring the root element's local name to be in
-/// `expected_locals` and its namespace URI (when bound) to equal `expected_ns`.
+/// `expected_locals` and its namespace URI to equal `expected_ns`.
 #[doc(hidden)]
 pub fn deserialize_xml_with_root<T: DeserializeOwned>(
     xml: &str,
@@ -1557,13 +1651,9 @@ pub fn deserialize_xml_bounded_with_root<T: DeserializeOwned>(
     deserialize_xml_with_root(xml, expected_locals, expected_ns)
 }
 
-/// Like [`deserialize_xml_bounded_with_root`], requiring the root element's namespace to be
-/// explicitly bound to `expected_ns` and rejecting unbound namespace prefixes on any element or
-/// prefixed attribute.
-///
-/// Returns `(value, node_count, max_depth)`, where `node_count` is `elem_count.saturating_add(1)`
-/// (counting the synthetic document root node to match `samael-crypto`'s XML parser) and
-/// `max_depth` is the peak element nesting depth.
+/// Like [`deserialize_xml_bounded_with_root`], additionally returning `(value, node_count, max_depth)`,
+/// where `node_count` is `elem_count.saturating_add(1)` (counting the synthetic document root node to
+/// match `samael-crypto`'s XML parser) and `max_depth` is the peak element nesting depth.
 #[doc(hidden)]
 pub fn deserialize_xml_bounded_strict_root<T: DeserializeOwned>(
     xml: &str,
@@ -1574,6 +1664,29 @@ pub fn deserialize_xml_bounded_strict_root<T: DeserializeOwned>(
     check_xml_len(xml, max_bytes)?;
     deserialize_xml_inner(xml, |input| {
         crate::xml_de::deserialize_xml_str_strict_root(input, expected_locals, expected_ns)
+    })
+}
+
+/// Like [`deserialize_xml_bounded_strict_root`], enforcing caller-supplied element nesting depth
+/// and element count limits and optionally rejecting trailing comments/PIs after the root element.
+#[doc(hidden)]
+pub fn deserialize_xml_strict_root_with_limits<T: DeserializeOwned>(
+    xml: &str,
+    expected_locals: &[&str],
+    expected_ns: &str,
+    max_depth: usize,
+    max_nodes: u32,
+    allow_trailing_misc: bool,
+) -> Result<T, ParseError> {
+    deserialize_xml_inner(xml, |input| {
+        crate::xml_de::deserialize_xml_str_strict_root_with_limits(
+            input,
+            expected_locals,
+            expected_ns,
+            max_depth,
+            max_nodes,
+            allow_trailing_misc,
+        )
     })
 }
 
@@ -2040,7 +2153,7 @@ mod tests {
             Some("\u{00A0}hi\u{00A0}")
         );
         assert_eq!(non_empty_trimmed(Some("\u{00A0}")), Some("\u{00A0}"));
-        assert!(supports_saml2_protocol(None));
+        assert!(!supports_saml2_protocol(None));
         assert!(supports_saml2_protocol(Some(SAML_PROTOCOL_NS)));
         assert!(!supports_saml2_protocol(Some("")));
         assert!(!supports_saml2_protocol(Some(&format!(
@@ -2255,23 +2368,35 @@ mod tests {
             f1.push_str(&format!(r#"<a xmlns:p{i:04}="urn:example:{i}"><b/></a>"#));
         }
         f1.push_str(&format!(r#"<ext xmlns:xsi="{XML_XSI_NS}"><c/></ext>"#));
-        // If `xsi` had leaked from `<ext>`, `xsi:nil="true"` on `<Val>admin</Val>` would reject.
-        f1.push_str(r#"<Val xsi:nil="true">admin</Val></Root>"#);
+        // Because `xsi` does not leak from `<ext>`, an unbound `xsi:` prefix fails XML Namespaces 1.0,
+        // and rebinding `xsi` to a non-XSI URI treats `xsi:nil` as a foreign attribute (not XMLSchema-instance).
+        let mut f1_unbound = f1.clone();
+        f1_unbound.push_str(r#"<Val xsi:nil="true">admin</Val></Root>"#);
+        assert!(matches!(
+            deserialize_xml::<Root>(&f1_unbound),
+            Err(ParseError::InvalidValue(_))
+        ));
+        f1.push_str(r#"<Val xmlns:xsi="urn:not-xsi" xsi:nil="true">admin</Val></Root>"#);
         let parsed_f1: Root = deserialize_xml(&f1).expect("sibling xmlns must not leak");
         assert_eq!(
             parsed_f1.val.as_ref().and_then(|v| v.value.as_deref()),
             Some("admin")
         );
 
-        // F3: xml:* attributes work; invalid QNames, xmlns:* violations, *:xmlns, and <xmlns:Foo/> are rejected.
+        // F3: xml:* and non-xmlns prefixed `foo:xmlns` attributes are valid per Namespaces 1.0 §3;
+        // invalid QNames, xmlns:xmlns, expanded duplicates, and <xmlns:Foo/> are rejected.
         let with_lang: Root = deserialize_xml(r#"<Root xml:lang="en-US"/>"#).unwrap();
         assert_eq!(with_lang.lang.as_deref(), Some("en-US"));
+        let with_foo_xmlns: Root =
+            deserialize_xml(r#"<Root xmlns:foo="urn:example" foo:xmlns="1"/>"#).unwrap();
+        assert_eq!(with_foo_xmlns.lang, None);
+        assert_eq!(with_foo_xmlns.id, None);
 
         for bad_qname in [
             r#"<Root :foo="1"/>"#,
             r#"<Root foo:="1"/>"#,
             r#"<Root xmlns:a:b="urn:example"/>"#,
-            r#"<Root xmlns:foo="urn:example" foo:xmlns="1"/>"#,
+            r#"<Root xmlns:xmlns="urn:example"/>"#,
             r#"<Root xmlns:a="urn:same" xmlns:b="urn:same" a:x="1" b:x="2"/>"#,
             r#"<xmlns:Foo/>"#,
             r#"<Root><:Bad/></Root>"#,
@@ -2427,11 +2552,17 @@ mod tests {
             None
         );
 
-        // Conditions child namespace isolation and ConsecutiveElemSeqAccess.
-        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        // Conditions child namespace isolation and explicit-map repeated elements.
+        #[derive(Debug, Default, PartialEq, Eq)]
         struct SeqWrap {
-            #[serde(rename = "Item", default)]
             items: Vec<String>,
+        }
+        crate::impl_xml_struct_deserialize! {
+            for SeqWrap ("SeqWrap child", "SeqWrap") {
+                vec {
+                    "Item" => items,
+                }
+            }
         }
         assert_eq!(
             deserialize_xml::<SeqWrap>("<W><Item>a</Item><!-- c --><Item>b</Item></W>")
@@ -2678,9 +2809,15 @@ mod tests {
             .0,
             vec!["{}"]
         );
-        assert_eq!(
+        assert!(matches!(
             deserialize_xml::<Conditions>(
                 r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><ext:OneTimeUse/></saml2:Conditions>"#,
+            ),
+            Err(ParseError::InvalidValue(_))
+        ));
+        assert_eq!(
+            deserialize_xml::<Conditions>(
+                r#"<saml2:Conditions xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ext="urn:ext"><ext:OneTimeUse/></saml2:Conditions>"#,
             )
             .unwrap()
             .0,
@@ -2702,12 +2839,16 @@ mod tests {
             .0,
             vec!["OneTimeUse"]
         );
-        assert_eq!(
+        assert!(matches!(
             deserialize_xml::<Conditions>(
                 "<saml2:Conditions><saml2:OneTimeUse/></saml2:Conditions>"
-            )
-            .unwrap()
-            .0,
+            ),
+            Err(ParseError::InvalidValue(_))
+        ));
+        assert_eq!(
+            deserialize_xml::<Conditions>("<Conditions><OneTimeUse/></Conditions>")
+                .unwrap()
+                .0,
             vec!["OneTimeUse"]
         );
 
@@ -2719,10 +2860,6 @@ mod tests {
         );
         assert!(matches!(
             deserialize_xml::<Wrapper>(&format!(r#"<Wrapper name="x"/>{deep_128}"#)),
-            Err(ParseError::TrailingContent)
-        ));
-        assert!(matches!(
-            deserialize_xml::<Vec<Wrapper>>(&format!(r#"<Wrapper name="x"/>{deep_128}"#)),
             Err(ParseError::TrailingContent)
         ));
 
@@ -2862,52 +2999,15 @@ mod tests {
             .is_ok()
         );
 
-        // XML L2: deserialize_xml::<Vec<Wrapper>> rejects multiple roots with TrailingContent,
-        // and early-returning seq visitors still skip the unconsumed element.
-        assert_eq!(
-            deserialize_xml::<Vec<Wrapper>>("<Wrapper/>").unwrap().len(),
-            1
-        );
+        // Sequence deserialization is intentionally unsupported (repeated children use map visitors).
         assert!(matches!(
-            deserialize_xml::<Vec<Wrapper>>("<Wrapper/><Wrapper/>"),
-            Err(ParseError::TrailingContent)
-        ));
-
-        #[derive(Debug, PartialEq, Eq)]
-        struct EmptySeqVisitor;
-
-        impl<'de> Deserialize<'de> for EmptySeqVisitor {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct V;
-                impl<'de> serde::de::Visitor<'de> for V {
-                    type Value = EmptySeqVisitor;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("seq")
-                    }
-                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                        self,
-                        _seq: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        Ok(EmptySeqVisitor)
-                    }
-                }
-                d.deserialize_seq(V)
-            }
-        }
-        assert_eq!(
-            deserialize_xml::<EmptySeqVisitor>(r#"<Root a="1"><Child/></Root>"#).unwrap(),
-            EmptySeqVisitor
-        );
-        assert!(matches!(
-            deserialize_xml::<EmptySeqVisitor>(&format!(
-                r#"<Root xmlns:xsi="{XML_XSI_NS}" xsi:nil="true">bad</Root>"#
-            )),
-            Err(ParseError::InvalidValue(_))
+            deserialize_xml::<Vec<Wrapper>>("<Wrapper/>"),
+            Err(ParseError::Xml(_))
         ));
 
         // M1 + Crypto L1: unprefixed <Conditions> inside prefix-bound <saml:Assertion> is treated
-        // as foreign (ignored); prefixed <saml:Conditions> and unbound-prefix <ext:Conditions>
-        // inherit the bound-namespace mask and qualify unprefixed <OneTimeUse/> as "{}".
+        // as foreign (ignored); prefixed <saml:Conditions> inherits the bound-namespace count and
+        // qualifies unprefixed <OneTimeUse/> as "{}"; unbound <ext:Conditions> is rejected.
         #[derive(Debug, Deserialize)]
         struct AssertionWrap {
             #[serde(rename = "Conditions")]
@@ -2929,11 +3029,10 @@ mod tests {
         let unbound_cond_xml = format!(
             r#"<saml:Assertion xmlns:saml="{SAML_ASSERTION_NS}"><ext:Conditions><OneTimeUse/><saml:OneTimeUse/></ext:Conditions></saml:Assertion>"#
         );
-        let unbound_assertion: AssertionWrap = deserialize_xml(&unbound_cond_xml).unwrap();
-        assert_eq!(
-            unbound_assertion.conditions.unwrap().0,
-            vec!["{}", "OneTimeUse"]
-        );
+        assert!(matches!(
+            deserialize_xml::<AssertionWrap>(&unbound_cond_xml),
+            Err(ParseError::InvalidValue(_))
+        ));
 
         // XML L6: <!Dog> returns ParseError::Xml, not DtdNotAllowed; truncated <!DO returns DtdNotAllowed.
         assert!(matches!(
@@ -2974,11 +3073,18 @@ mod tests {
             })
         ));
 
-        // API H1: ToXml::to_writer_document works via opaque XmlWriter.
-        let val = AttributeValue {
+        // API H1: ToXmlDocument::to_writer_document works via opaque XmlWriter.
+        struct DocVal(AttributeValue);
+        impl ToXml for DocVal {
+            fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+                self.0.write_xml(writer)
+            }
+        }
+        impl ToXmlDocument for DocVal {}
+        let val = DocVal(AttributeValue {
             attribute_type: Some("xs:string".to_owned()),
             value: Some("hi".to_owned()),
-        };
+        });
         let mut buf = Vec::new();
         val.to_writer_document(&mut buf).unwrap();
         let doc = String::from_utf8(buf).unwrap();
@@ -2987,7 +3093,7 @@ mod tests {
 
         let mut xw = XmlWriter::new(Vec::new());
         let val_ref = &val;
-        ToXml::write_xml_document(&val_ref, &mut xw).unwrap();
+        ToXmlDocument::write_xml_document(&val_ref, &mut xw).unwrap();
         assert_eq!(String::from_utf8(xw.into_inner()).unwrap(), doc);
 
         struct NotDebug;
@@ -3014,11 +3120,10 @@ mod tests {
             format!(
                 r#"<saml2p:LogoutRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns="urn:other" ID="1"/>"#
             ),
-            // Unbound default namespace or unbound prefix are permitted.
-            r#"<LogoutRequest ID="1"/>"#.to_owned(),
-            r#"<LogoutRequest xmlns:other="urn:other" ID="1"/>"#.to_owned(),
-            r#"<saml2p:LogoutRequest ID="1"/>"#.to_owned(),
-            r#"<saml2p:LogoutRequest xmlns="" ID="1"/>"#.to_owned(),
+            // Prefixed expected namespace with sibling foreign declaration.
+            format!(
+                r#"<saml2p:LogoutRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns:other="urn:other" ID="1"/>"#
+            ),
             // Leading whitespace, comment, and XML declaration.
             format!(
                 "  <!-- prolog -->\n<samlp:LogoutRequest xmlns:samlp=\"{SAML_PROTOCOL_NS}\" ID=\"1\"/>"
@@ -3049,8 +3154,10 @@ mod tests {
             );
         }
 
-        // Explicit empty namespace, wrong default/prefixed foreign namespace, and wrong known SAML namespace.
+        // Unbound default namespace, explicit empty namespace, wrong foreign/SAML namespace.
         for bad_ns in [
+            r#"<LogoutRequest ID="1"/>"#.to_owned(),
+            r#"<LogoutRequest xmlns:other="urn:other" ID="1"/>"#.to_owned(),
             r#"<LogoutRequest xmlns=""/>"#.to_owned(),
             r#"<LogoutRequest xmlns=""></LogoutRequest>"#.to_owned(),
             r#"<LogoutRequest xmlns="urn:evil"/>"#.to_owned(),
@@ -3102,12 +3209,13 @@ mod tests {
 
         // `expected_locals` with 2 entries.
         let two = &["AuthnRequest", "LogoutRequest"];
-        assert!(deserialize_xml_with_root::<Req>("<AuthnRequest/>", two, SAML_PROTOCOL_NS).is_ok());
-        assert!(
-            deserialize_xml_with_root::<Req>("<LogoutRequest/>", two, SAML_PROTOCOL_NS).is_ok()
-        );
+        let authn_ok = format!(r#"<AuthnRequest xmlns="{SAML_PROTOCOL_NS}"/>"#);
+        let logout_ok = format!(r#"<LogoutRequest xmlns="{SAML_PROTOCOL_NS}"/>"#);
+        let resp_bad = format!(r#"<Response xmlns="{SAML_PROTOCOL_NS}"/>"#);
+        assert!(deserialize_xml_with_root::<Req>(&authn_ok, two, SAML_PROTOCOL_NS).is_ok());
+        assert!(deserialize_xml_with_root::<Req>(&logout_ok, two, SAML_PROTOCOL_NS).is_ok());
         assert!(matches!(
-            deserialize_xml_with_root::<Req>("<Response/>", two, SAML_PROTOCOL_NS),
+            deserialize_xml_with_root::<Req>(&resp_bad, two, SAML_PROTOCOL_NS),
             Err(ParseError::InvalidValue(_))
         ));
 
@@ -3126,7 +3234,9 @@ mod tests {
         #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
         struct OneRoot;
         crate::impl_xml_parse!(OneRoot, "a one-root", ["One"], SAML_PROTOCOL_NS);
-        assert_eq!("<One/>".parse::<OneRoot>().unwrap(), OneRoot);
+        let one_ok = format!(r#"<One xmlns="{SAML_PROTOCOL_NS}"/>"#);
+        assert_eq!(one_ok.parse::<OneRoot>().unwrap(), OneRoot);
+        assert_eq!(OneRoot::from_xml(&one_ok).unwrap(), OneRoot);
         assert!(matches!(
             OneRoot::from_xml_with_max_bytes("<Two/>", 2),
             Err(ParseError::InputTooLarge { actual: 6, max: 2 })
@@ -3144,14 +3254,35 @@ mod tests {
             ["First", "Second",],
             SAML_PROTOCOL_NS,
         );
-        assert_eq!("<First/>".parse::<TwoRoot>().unwrap(), TwoRoot);
+        let first_ok = format!(r#"<First xmlns="{SAML_PROTOCOL_NS}"/>"#);
+        let second_ok = format!(r#"<Second xmlns="{SAML_PROTOCOL_NS}"/>"#);
+        assert_eq!(first_ok.parse::<TwoRoot>().unwrap(), TwoRoot);
+        assert_eq!(TwoRoot::from_xml(&first_ok).unwrap(), TwoRoot);
         assert_eq!(
-            TwoRoot::from_xml_with_max_bytes("<Second/>", 32).unwrap(),
+            TwoRoot::from_xml_with_max_bytes(&second_ok, 128).unwrap(),
             TwoRoot
         );
         assert!(matches!(
             r#"<First xmlns="urn:evil"/>"#.parse::<TwoRoot>(),
             Err(ParseError::InvalidValue(_))
+        ));
+
+        // XmlWriter rejects XML 1.0 disallowed characters.
+        let bad_attr = crate::attribute::AttributeValue {
+            attribute_type: None,
+            value: Some("bad\x00char".to_owned()),
+        };
+        assert!(matches!(
+            bad_attr.to_xml(),
+            Err(XmlWriteError::InvalidChar('\x00'))
+        ));
+        let bad_attr2 = crate::attribute::AttributeValue {
+            attribute_type: Some("xs:string\u{FFFF}".to_owned()),
+            value: Some("ok".to_owned()),
+        };
+        assert!(matches!(
+            bad_attr2.to_xml(),
+            Err(XmlWriteError::InvalidChar('\u{FFFF}'))
         ));
     }
 
@@ -3472,63 +3603,68 @@ mod tests {
         }
 
         fn draw_xml_attr_string(tc: &TestCase) -> String {
-            // XML 1.0 §3.3.3 normalizes literal `\t`, `\n`, and `\r` in attribute values to `' '`.
-            const WEIGHTED: &[char] = &[' ', '<', '>', '&', '"', '\'', ':'];
-            let ch = one_of!(
-                gs::sampled_from(WEIGHTED),
-                gs::characters()
-                    .min_codepoint(0x20)
-                    .exclude_characters("\u{FFFE}\u{FFFF}"),
-            );
-            tc.draw(gs::vecs(ch).max_size(64)).into_iter().collect()
-        }
-
-        fn draw_xml_non_ws_text_string(tc: &TestCase) -> String {
-            // XML 1.0 §2.11 normalizes `\r\n` and standalone `\r` to `\n`.
-            // `AttributeValue` skips empty and XML-whitespace-only `$value` text (decoding as `None`).
-            const WEIGHTED: &[char] = &[' ', '\t', '\n', '<', '>', '&', '"', '\'', ']'];
-            const ANCHOR_WEIGHTED: &[char] = &['<', '>', '&', '"', '\'', ']', '[', ':'];
+            // XML 1.0 §3.3.3 whitespace characters (`\t`, `\n`, `\r`) are encoded as character references.
+            const WEIGHTED: &[char] = &[' ', '\t', '\n', '\r', '<', '>', '&', '"', '\'', ':'];
             let ch = one_of!(
                 gs::sampled_from(WEIGHTED),
                 gs::characters()
                     .min_codepoint(0x20)
                     .exclude_characters("\u{FFFE}\u{FFFF}")
-                    .include_characters("\t\n"),
+                    .include_characters("\t\n\r"),
             );
-            let anchor_gen = one_of!(
-                gs::sampled_from(ANCHOR_WEIGHTED),
+            tc.draw(gs::vecs(ch).max_size(64)).into_iter().collect()
+        }
+
+        fn draw_xml_text_string(tc: &TestCase) -> String {
+            // Literal `\r` is encoded as `&#xD;` so XML 1.0 §2.11 does not alter round-tripped text;
+            // empty and whitespace-only strings round-trip identically.
+            const WEIGHTED: &[char] = &[' ', '\t', '\n', '\r', '<', '>', '&', '"', '\'', ']'];
+            let ch = one_of!(
+                gs::sampled_from(WEIGHTED),
                 gs::characters()
-                    .min_codepoint(0x21)
-                    .exclude_characters("\u{FFFE}\u{FFFF}"),
+                    .min_codepoint(0x20)
+                    .exclude_characters("\u{FFFE}\u{FFFF}")
+                    .include_characters("\t\n\r"),
             );
-            let mut chars = tc.draw(gs::vecs(ch).max_size(64));
-            let anchor = tc.draw(anchor_gen);
-            let idx = tc.draw(gs::integers::<usize>().max_value(chars.len()));
-            chars.insert(idx, anchor);
-            chars.into_iter().collect()
+            tc.draw(gs::vecs(ch).max_size(64)).into_iter().collect()
         }
 
         fn draw_opt_xml_attr_string(tc: &TestCase) -> Option<String> {
             tc.draw(gs::booleans()).then(|| draw_xml_attr_string(tc))
         }
 
+        fn draw_xml_ncname(tc: &TestCase) -> String {
+            const START: &[char] = &['a', 'z', 'A', 'Z', '_'];
+            const CONT: &[char] = &['a', 'z', 'A', 'Z', '0', '9', '_', '-', '.'];
+            let head = tc.draw(gs::sampled_from(START));
+            let tail = tc.draw(gs::vecs(gs::sampled_from(CONT)).max_size(16));
+            let mut out = String::with_capacity(1 + tail.len());
+            out.push(head);
+            out.extend(tail);
+            out
+        }
+
         fn draw_saml_attribute(tc: &TestCase) -> SamlAttribute {
             let friendly_name = draw_opt_xml_attr_string(tc);
-            let name = draw_opt_xml_attr_string(tc);
+            let name = draw_xml_attr_string(tc);
             let name_format = draw_opt_xml_attr_string(tc);
             let count = tc.draw(gs::integers::<usize>().max_value(6));
             let mut values = Vec::with_capacity(count);
             for _ in 0..count {
                 let attribute_type = if tc.draw(gs::booleans()) {
-                    let prefix = tc.draw(gs::sampled_from(&["", "xsd:", "xs:"][..]));
-                    let rest = draw_xml_attr_string(tc);
-                    Some(format!("{prefix}{rest}"))
+                    let kind = tc.draw(gs::integers::<u8>().max_value(4));
+                    let local = draw_xml_ncname(tc);
+                    Some(match kind {
+                        0 => local,
+                        1 => format!("xs:{local}"),
+                        2 => format!("xsi:{local}"),
+                        3 => format!("saml2:{local}"),
+                        _ => format!("{{urn:example:custom}}{local}"),
+                    })
                 } else {
                     None
                 };
-                let value = tc
-                    .draw(gs::booleans())
-                    .then(|| draw_xml_non_ws_text_string(tc));
+                let value = tc.draw(gs::booleans()).then(|| draw_xml_text_string(tc));
                 values.push(AttributeValue {
                     attribute_type,
                     value,

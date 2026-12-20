@@ -15,7 +15,7 @@ use crate::keys::PrivateKey;
 use crate::rng::{EntropySource, SystemRng};
 use crate::x509::Certificate;
 #[cfg(feature = "cert-builder")]
-use crate::x509::{CertificateParams, SelfSignedKeyBounds, validate_self_signed_params};
+use crate::x509::{CertificateParams, validate_self_signed_params};
 
 struct SigningCredentialsInner {
     private_key: PrivateKey,
@@ -103,8 +103,7 @@ impl SigningCredentials {
         now: Timestamp,
         rng: &mut dyn EntropySource,
     ) -> Result<Self, CryptoError> {
-        let validated =
-            validate_self_signed_params(params, now, SelfSignedKeyBounds::from_spec(spec))?;
+        let validated = validate_self_signed_params(params, now)?;
         let private_key = PrivateKey::generate_with_rng(spec, rng)?;
         let certificate =
             Certificate::self_signed_validated_with_rng(&private_key, validated, rng)?;
@@ -246,12 +245,8 @@ mod tests {
         let now: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
         let pre_epoch: Timestamp = "1969-12-31T23:59:59Z".parse().unwrap();
         let cases = [
-            (CertificateParams::new("", "issuer.example.com", 30), now),
-            (CertificateParams::new("subject.example.com", "", 30), now),
-            (
-                CertificateParams::new("subject.example.com", "issuer.example.com", 30),
-                pre_epoch,
-            ),
+            (CertificateParams::new("", 30), now),
+            (CertificateParams::new("subject.example.com", 30), pre_epoch),
         ];
 
         for (params, ts) in cases {
@@ -270,9 +265,7 @@ mod tests {
 
     #[cfg(feature = "cert-builder")]
     #[test]
-    fn near_max_der_names_fail_before_drawing_entropy() {
-        use samael_core::ns::MAX_CERT_DER_BYTES;
-
+    fn common_names_over_64_chars_fail_before_drawing_entropy() {
         use crate::rng::EntropyError;
 
         struct CountingRng {
@@ -289,8 +282,8 @@ mod tests {
         }
 
         let now: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
-        let cn = "a".repeat(MAX_CERT_DER_BYTES - 1);
-        let params = CertificateParams::new(&cn, "b", 30);
+        let cn = "界".repeat(65);
+        let params = CertificateParams::new(&cn, 30);
 
         for spec in [
             KeySpec::EcP256,
@@ -307,7 +300,7 @@ mod tests {
             assert!(matches!(
                 err,
                 CryptoError::CertificateBuildFailed {
-                    reason: "certificate DER exceeds maximum size",
+                    reason: "common name must contain 1 to 64 Unicode scalar values",
                 }
             ));
             assert_eq!((rng.calls, rng.bytes), (0, 0), "{spec:?}");
@@ -320,7 +313,7 @@ mod tests {
         assert!(matches!(
             err,
             CryptoError::CertificateBuildFailed {
-                reason: "certificate DER exceeds maximum size",
+                reason: "common name must contain 1 to 64 Unicode scalar values",
             }
         ));
         assert_eq!((rng.calls, rng.bytes), (0, 0));

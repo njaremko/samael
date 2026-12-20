@@ -152,11 +152,18 @@ macro_rules! ecdsa_sign_prehash {
 }
 
 macro_rules! ecdsa_verify_prehash {
-    ($pk:expr, $vk_ty:ty, $sig_ty:ty, $digest:expr, $sig:expr) => {{
-        let Ok(parsed) = <$sig_ty>::from_slice($sig) else {
-            return Ok(false);
-        };
-        Ok(<$vk_ty>::from($pk).verify_prehash($digest, &parsed).is_ok())
+    ($pk:expr, $vk_ty:ty, $sig_ty:ty, $digest:expr, $sig:expr, $allow_der:expr) => {{
+        let vk = <$vk_ty>::from($pk);
+        if let Ok(parsed) = <$sig_ty>::from_slice($sig)
+            && vk.verify_prehash($digest, &parsed).is_ok()
+        {
+            return Ok(true);
+        }
+        // A DER sequence can have the same length as a fixed-width signature.
+        Ok($allow_der
+            && <$sig_ty>::from_der($sig).is_ok_and(|parsed| {
+                parsed.to_der().as_bytes() == $sig && vk.verify_prehash($digest, &parsed).is_ok()
+            }))
     }};
 }
 
@@ -273,6 +280,26 @@ pub(crate) fn verify_prehash(
     digest: &[u8],
     sig: &[u8],
 ) -> Result<bool, CryptoError> {
+    verify_prehash_inner(key, alg, digest, sig, false)
+}
+
+/// Only HTTP-Redirect accepts strict DER as well as IEEE P1363 ECDSA signatures.
+pub(crate) fn verify_redirect_prehash(
+    key: &PublicKey,
+    alg: SignatureAlgorithm,
+    digest: &[u8],
+    sig: &[u8],
+) -> Result<bool, CryptoError> {
+    verify_prehash_inner(key, alg, digest, sig, true)
+}
+
+fn verify_prehash_inner(
+    key: &PublicKey,
+    alg: SignatureAlgorithm,
+    digest: &[u8],
+    sig: &[u8],
+    allow_der: bool,
+) -> Result<bool, CryptoError> {
     assert_eq!(
         digest.len(),
         alg.digest().output_len(),
@@ -305,7 +332,8 @@ pub(crate) fn verify_prehash(
                 p256::ecdsa::VerifyingKey,
                 p256::ecdsa::Signature,
                 digest,
-                sig
+                sig,
+                allow_der
             )
         }
         (PublicKeyInner::P384(k), SignatureAlgorithm::EcdsaSha384) => {
@@ -314,7 +342,8 @@ pub(crate) fn verify_prehash(
                 p384::ecdsa::VerifyingKey,
                 p384::ecdsa::Signature,
                 digest,
-                sig
+                sig,
+                allow_der
             )
         }
         (PublicKeyInner::P521(k), SignatureAlgorithm::EcdsaSha512) => {
@@ -323,7 +352,8 @@ pub(crate) fn verify_prehash(
                 p521::ecdsa::VerifyingKey,
                 p521::ecdsa::Signature,
                 digest,
-                sig
+                sig,
+                allow_der
             )
         }
         _ => Err(CryptoError::KeyAlgorithmMismatch),

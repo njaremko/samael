@@ -9,8 +9,8 @@ use flate2::bufread::DeflateDecoder;
 use getrandom::SysRng;
 
 use samael::crypto::{
-    ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, MgfAlgorithm, XMLENC_ELEMENT_TYPE,
-    XMLENC_RSA_OAEP_MGF1P, percent_decode_form_strict, sign_url_with,
+    ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, XMLENC_ELEMENT_TYPE, XMLENC_RSA_OAEP_MGF1P,
+    percent_decode_form_strict, sign_url_with, sign_xml, verify_and_extract_signed,
 };
 use samael::prelude::*;
 use samael::schema::{
@@ -274,7 +274,7 @@ fn redirect_and_signed_redirect_bindings() -> Result<(), Box<dyn std::error::Err
         &policy_1024,
     )?;
     assert!(!signed_no_relay.contains("RelayState="));
-    let pem_verifier = UrlVerifier::new(PublicKey::from_rsa_pem(SMALL_RSA_PUB_PEM)?);
+    let pem_verifier = UrlVerifier::new(PublicKey::from_pem(SMALL_RSA_PUB_PEM)?);
     assert!(matches!(
         pem_verifier.verify_request_url(&signed_no_relay),
         Err(UrlVerifierError::KeyTooSmall {
@@ -293,7 +293,7 @@ fn redirect_and_signed_redirect_bindings() -> Result<(), Box<dyn std::error::Err
         SignatureAlgorithm::RsaSha256,
         &policy_1024,
     )?;
-    let verified_with_relay = UrlVerifier::new(PublicKey::from_rsa_der(SMALL_RSA_PUB_DER)?)
+    let verified_with_relay = UrlVerifier::new(PublicKey::from_spki_der(SMALL_RSA_PUB_DER)?)
         .with_policy(policy_1024.clone())
         .verify_request_url(&signed_with_relay)?;
     assert_eq!(
@@ -343,11 +343,15 @@ fn post_and_signed_post_bindings() -> Result<(), Box<dyn std::error::Error>> {
     let mut req: AuthnRequest = AUTHN_REQUEST_TEMPLATE.parse()?;
     req.signature = None;
 
-    let form_html = req.post("state&1<2>")?;
+    let binding = req.post("state&1<2>")?;
+    assert_eq!(binding.action, "http://idp.example.com/SSOService.php");
+    assert_eq!(binding.relay_state.as_deref(), Some("state&1<2>"));
+    let form_html = binding.to_html_form();
     assert!(form_html.contains(r#"action="http://idp.example.com/SSOService.php""#));
     assert!(form_html.contains("state&amp;1&lt;2&gt;"));
     let encoded_req =
         extract_hidden_input(&form_html, "SAMLRequest").expect("missing SAMLRequest input");
+    assert_eq!(encoded_req, binding.saml_request);
     let decoded_xml = String::from_utf8(
         general_purpose::STANDARD
             .decode(encoded_req)
@@ -356,10 +360,13 @@ fn post_and_signed_post_bindings() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(decoded_xml.parse::<AuthnRequest>()?.id, req.id);
 
     for (relay, (_, cert, creds)) in [("relay-post", load_idp_rsa()), ("", load_ec())] {
-        let signed_html = req.signed_post(relay, &creds)?;
+        let signed_binding = req.signed_post(relay, &creds)?;
+        let signed_html = signed_binding.to_html_form();
         if relay.is_empty() {
+            assert_eq!(signed_binding.relay_state, None);
             assert!(extract_hidden_input(&signed_html, "RelayState").is_none());
         } else {
+            assert_eq!(signed_binding.relay_state.as_deref(), Some(relay));
             assert_eq!(
                 extract_hidden_input(&signed_html, "RelayState"),
                 Some(relay)
@@ -367,6 +374,7 @@ fn post_and_signed_post_bindings() -> Result<(), Box<dyn std::error::Error>> {
         }
         let encoded =
             extract_hidden_input(&signed_html, "SAMLRequest").expect("missing SAMLRequest input");
+        assert_eq!(encoded, signed_binding.saml_request);
         let xml = String::from_utf8(
             general_purpose::STANDARD
                 .decode(encoded)
@@ -391,7 +399,7 @@ fn decrypt_response_encrypted_fixture() {
     let key = load_sp_rsa();
     let response: Response = RESPONSE_ENCRYPTED_XML.parse().unwrap();
     let ea = response.encrypted_assertion.unwrap();
-    let xml = ea.decrypt_to_xml(&key, false).unwrap();
+    let xml = ea.decrypt_to_xml(&key).unwrap();
     let assertion: Assertion = xml.parse().unwrap();
     assert_eq!(assertion.id, "_bb0e31bd93b04d8da9c675bd58c22757");
     assert_eq!(assertion.issuer.value.as_deref(), Some("saml-mock"));
@@ -407,7 +415,7 @@ fn decrypt_all_aes_gcm_and_cbc_modes() {
             alg,
             VALID_ASSERTION_PAYLOAD,
         );
-        let xml = ea.decrypt_to_xml(&key, false).unwrap();
+        let xml = ea.decrypt_to_xml(&key).unwrap();
         assert_eq!(xml.as_bytes(), VALID_ASSERTION_PAYLOAD, "failed for {alg}");
 
         if alg.is_aead() {
@@ -426,7 +434,7 @@ fn decrypt_all_aes_gcm_and_cbc_modes() {
             *raw.last_mut().unwrap() ^= 0x01;
             cv.value = general_purpose::STANDARD.encode(&raw);
             assert!(matches!(
-                tampered.decrypt_to_xml(&key, false),
+                tampered.decrypt_to_xml(&key),
                 Err(CryptoError::DecryptionFailed)
             ));
         }
@@ -457,7 +465,7 @@ fn decrypt_rsa_oaep_mgf1p_and_oaep_1_1_variants() {
             VALID_ASSERTION_PAYLOAD,
         );
         assert_eq!(
-            ea.decrypt_to_xml(&key, false).unwrap().as_bytes(),
+            ea.decrypt_to_xml(&key).unwrap().as_bytes(),
             VALID_ASSERTION_PAYLOAD
         );
     }
@@ -476,15 +484,13 @@ fn decrypt_rsa_oaep_mgf1p_and_oaep_1_1_variants() {
         .key_info
         .as_mut()
         .unwrap()
-        .encrypted_key[0]
+        .encrypted_keys[0]
         .encryption_method
         .as_mut()
         .unwrap()
-        .mgf = Some(Mgf {
-        algorithm: MgfAlgorithm::Mgf1Sha256.uri().to_owned(),
-    });
+        .mgf = Some(Mgf::new(MgfAlgorithm::Mgf1Sha256));
     assert!(matches!(
-        bad_mgf.decrypt_to_xml(&key, false),
+        bad_mgf.decrypt_to_xml(&key),
         Err(CryptoError::DecryptionFailed)
     ));
 }
@@ -504,15 +510,13 @@ fn decrypt_rsa_oaep_mgf1p_rejects_explicit_mgf1sha1() {
         .key_info
         .as_mut()
         .unwrap()
-        .encrypted_key[0]
+        .encrypted_keys[0]
         .encryption_method
         .as_mut()
         .unwrap()
-        .mgf = Some(Mgf {
-        algorithm: MgfAlgorithm::Mgf1Sha1.uri().to_owned(),
-    });
+        .mgf = Some(Mgf::new(MgfAlgorithm::Mgf1Sha1));
     assert!(matches!(
-        ea.decrypt_to_xml(&key, false),
+        ea.decrypt_to_xml(&key),
         Err(CryptoError::DecryptionFailed)
     ));
 }
@@ -529,17 +533,17 @@ fn decrypt_rejects_malformed_utf8_reversed_brackets_and_invalid_structure() {
             bad_payload,
         );
         assert!(matches!(
-            ea.decrypt_to_xml(&key, false),
+            ea.decrypt_to_xml(&key),
             Err(CryptoError::DecryptionFailed)
         ));
     }
 
     let missing_data = EncryptedAssertion {
         data: None,
-        encrypted_key: Vec::new(),
+        encrypted_keys: Vec::new(),
     };
     assert!(matches!(
-        missing_data.decrypt_to_xml(&key, false),
+        missing_data.decrypt_to_xml(&key),
         Err(CryptoError::DecryptionFailed)
     ));
 
@@ -551,10 +555,10 @@ fn decrypt_rejects_malformed_utf8_reversed_brackets_and_invalid_structure() {
             key_info: None,
             cipher_data: None,
         }),
-        encrypted_key: Vec::new(),
+        encrypted_keys: Vec::new(),
     };
     assert!(matches!(
-        non_element.decrypt_to_xml(&key, false),
+        non_element.decrypt_to_xml(&key),
         Err(CryptoError::DecryptionFailed)
     ));
 }
@@ -566,29 +570,20 @@ fn decrypt_checks_value_method_before_rsa_unwrap() {
         data: Some(EncryptedData {
             id: None,
             ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-            encryption_method: Some(EncryptionMethod {
-                algorithm: Some("urn:probe".to_owned()),
-                digest_method: None,
-                oaep_params: None,
-                mgf: None,
-            }),
+            encryption_method: Some(EncryptionMethod::new("urn:probe")),
             key_info: Some(EncryptedKeyInfo {
                 id: None,
-                encrypted_key: vec![EncryptedKey {
+                encrypted_keys: vec![EncryptedKey {
                     id: None,
                     recipient: None,
-                    encryption_method: Some(EncryptionMethod {
-                        algorithm: Some(XMLENC_RSA_OAEP_MGF1P.to_owned()),
-                        digest_method: None,
-                        oaep_params: None,
-                        mgf: None,
-                    }),
+                    encryption_method: Some(EncryptionMethod::new(XMLENC_RSA_OAEP_MGF1P)),
                     key_info: None,
                     cipher_data: Some(CipherData {
                         cipher_value: Some(CipherValue {
                             value: "AAAA".to_owned(),
                         }),
                     }),
+                    reference_list: None,
                 }],
                 retrieval_methods: Vec::new(),
             }),
@@ -598,11 +593,11 @@ fn decrypt_checks_value_method_before_rsa_unwrap() {
                 }),
             }),
         }),
-        encrypted_key: Vec::new(),
+        encrypted_keys: Vec::new(),
     };
     assert_eq!(ea.value_encryption_method(), Some("urn:probe"));
     assert!(matches!(
-        ea.decrypt_to_xml(&key, false),
+        ea.decrypt_to_xml(&key),
         Err(CryptoError::EncryptedAssertionValueMethodUnsupported { ref method })
             if method == "urn:probe"
     ));
@@ -625,7 +620,7 @@ fn decrypt_enforces_max_encrypted_keys_cap() {
         .key_info
         .as_mut()
         .unwrap()
-        .encrypted_key
+        .encrypted_keys
         .pop()
         .unwrap();
     let mut bogus_key = valid_key.clone();
@@ -645,18 +640,18 @@ fn decrypt_enforces_max_encrypted_keys_cap() {
         .key_info
         .as_mut()
         .unwrap()
-        .encrypted_key = vec![bogus_key.clone()];
-    ea.encrypted_key = vec![bogus_key.clone(); MAX_ENCRYPTED_KEYS - 2];
-    ea.encrypted_key.push(valid_key);
+        .encrypted_keys = vec![bogus_key.clone()];
+    ea.encrypted_keys = vec![bogus_key.clone(); MAX_ENCRYPTED_KEYS - 2];
+    ea.encrypted_keys.push(valid_key);
     assert_eq!(
-        ea.decrypt_to_xml(&key, false).unwrap().as_bytes(),
+        ea.decrypt_to_xml(&key).unwrap().as_bytes(),
         VALID_ASSERTION_PAYLOAD
     );
 
     // Adding one more exceeds MAX_ENCRYPTED_KEYS = 8 (rejected).
-    ea.encrypted_key.insert(0, bogus_key);
+    ea.encrypted_keys.insert(0, bogus_key);
     assert!(matches!(
-        ea.decrypt_to_xml(&key, false),
+        ea.decrypt_to_xml(&key),
         Err(CryptoError::DecryptionFailed)
     ));
 }
@@ -678,13 +673,13 @@ fn decrypt_handles_empty_whitespace_and_non_empty_oaep_params() {
             .key_info
             .as_mut()
             .unwrap()
-            .encrypted_key[0]
+            .encrypted_keys[0]
             .encryption_method
             .as_mut()
             .unwrap()
             .oaep_params = Some(blank.to_owned());
         assert_eq!(
-            ea.decrypt_to_xml(&key, false).unwrap().as_bytes(),
+            ea.decrypt_to_xml(&key).unwrap().as_bytes(),
             VALID_ASSERTION_PAYLOAD
         );
     }
@@ -695,7 +690,7 @@ fn decrypt_handles_empty_whitespace_and_non_empty_oaep_params() {
     );
     assert!(xml.contains("<xenc:OAEPparams/>"));
     let wrapped = format!(
-        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="id1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z">{xml}</saml2p:Response>"#
+        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="id1" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status>{xml}</saml2p:Response>"#
     );
     let reparsed = wrapped
         .parse::<Response>()
@@ -703,7 +698,7 @@ fn decrypt_handles_empty_whitespace_and_non_empty_oaep_params() {
         .encrypted_assertion
         .unwrap();
     assert_eq!(
-        reparsed.decrypt_to_xml(&key, false).unwrap().as_bytes(),
+        reparsed.decrypt_to_xml(&key).unwrap().as_bytes(),
         VALID_ASSERTION_PAYLOAD
     );
 
@@ -715,13 +710,13 @@ fn decrypt_handles_empty_whitespace_and_non_empty_oaep_params() {
             .key_info
             .as_mut()
             .unwrap()
-            .encrypted_key[0]
+            .encrypted_keys[0]
             .encryption_method
             .as_mut()
             .unwrap()
             .oaep_params = Some(non_empty.to_owned());
         assert!(matches!(
-            ea.decrypt_to_xml(&key, false),
+            ea.decrypt_to_xml(&key),
             Err(CryptoError::DecryptionFailed)
         ));
     }
@@ -737,13 +732,7 @@ fn decrypt_rejects_rsa_1_5_by_default() {
         VALID_ASSERTION_PAYLOAD,
     );
     assert!(matches!(
-        ea.decrypt_to_xml(&key, false),
-        Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { .. })
-    ));
-
-    #[cfg(not(feature = "rsa-1-5"))]
-    assert!(matches!(
-        ea.decrypt_to_xml(&key, true),
+        ea.decrypt_to_xml(&key),
         Err(CryptoError::EncryptedAssertionKeyMethodUnsupported { .. })
     ));
 }
@@ -767,7 +756,7 @@ fn decrypt_rsa_1_5_opt_in_and_multi_key_implicit_rejection() {
     );
     assert_eq!(
         single
-            .decrypt_to_xml(&recipient_key, true)
+            .decrypt_to_xml_allowing_rsa_1_5(&recipient_key)
             .unwrap()
             .as_bytes(),
         VALID_ASSERTION_PAYLOAD
@@ -782,13 +771,13 @@ fn decrypt_rsa_1_5_opt_in_and_multi_key_implicit_rejection() {
             .key_info
             .as_mut()
             .unwrap()
-            .encrypted_key[0]
+            .encrypted_keys[0]
             .encryption_method
             .as_mut()
             .unwrap()
             .oaep_params = Some(oaep.to_owned());
         assert!(matches!(
-            single.decrypt_to_xml(&recipient_key, true),
+            single.decrypt_to_xml_allowing_rsa_1_5(&recipient_key),
             Err(CryptoError::DecryptionFailed)
         ));
     }
@@ -817,15 +806,10 @@ fn decrypt_rsa_1_5_opt_in_and_multi_key_implicit_rejection() {
             data: Some(EncryptedData {
                 id: None,
                 ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-                encryption_method: Some(EncryptionMethod {
-                    algorithm: Some(content_alg.uri().to_owned()),
-                    digest_method: None,
-                    oaep_params: None,
-                    mgf: None,
-                }),
+                encryption_method: Some(EncryptionMethod::new(content_alg.uri())),
                 key_info: Some(EncryptedKeyInfo {
                     id: None,
-                    encrypted_key: vec![wrong_candidate],
+                    encrypted_keys: vec![wrong_candidate],
                     retrieval_methods: Vec::new(),
                 }),
                 cipher_data: Some(CipherData {
@@ -834,11 +818,13 @@ fn decrypt_rsa_1_5_opt_in_and_multi_key_implicit_rejection() {
                     }),
                 }),
             }),
-            encrypted_key: vec![valid_candidate],
+            encrypted_keys: vec![valid_candidate],
         };
 
         assert_eq!(
-            ea.decrypt_to_xml(&recipient_key, true).unwrap().as_bytes(),
+            ea.decrypt_to_xml_allowing_rsa_1_5(&recipient_key)
+                .unwrap()
+                .as_bytes(),
             VALID_ASSERTION_PAYLOAD,
             "paired key+value decryption must continue past implicit rejection for {content_alg}"
         );
@@ -870,15 +856,12 @@ fn decrypt_multiple_encrypted_keys_in_key_info() {
         data: Some(EncryptedData {
             id: None,
             ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-            encryption_method: Some(EncryptionMethod {
-                algorithm: Some(ContentEncryptionAlgorithm::Aes128Gcm.uri().to_owned()),
-                digest_method: None,
-                oaep_params: None,
-                mgf: None,
-            }),
+            encryption_method: Some(EncryptionMethod::new(
+                ContentEncryptionAlgorithm::Aes128Gcm.uri(),
+            )),
             key_info: Some(EncryptedKeyInfo {
                 id: None,
-                encrypted_key: vec![wrong_ek.clone(), valid_ek.clone()],
+                encrypted_keys: vec![wrong_ek.clone(), valid_ek.clone()],
                 retrieval_methods: Vec::new(),
             }),
             cipher_data: Some(CipherData {
@@ -887,16 +870,16 @@ fn decrypt_multiple_encrypted_keys_in_key_info() {
                 }),
             }),
         }),
-        encrypted_key: Vec::new(),
+        encrypted_keys: Vec::new(),
     };
     assert_eq!(
-        ea.decrypt_to_xml(&recipient_key, false).unwrap().as_bytes(),
+        ea.decrypt_to_xml(&recipient_key).unwrap().as_bytes(),
         VALID_ASSERTION_PAYLOAD
     );
 
     // Round-trip through XML and verify both nested EncryptedKeys survive.
     let wrapped = format!(
-        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="r-mk" Version="2.0" IssueInstant="2025-01-01T00:00:00Z">{}</saml2p:Response>"#,
+        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="r-mk" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status>{}</saml2p:Response>"#,
         ea.to_xml().unwrap()
     );
     let reparsed = wrapped
@@ -912,15 +895,12 @@ fn decrypt_multiple_encrypted_keys_in_key_info() {
             .key_info
             .as_ref()
             .unwrap()
-            .encrypted_key
+            .encrypted_keys
             .len(),
         2
     );
     assert_eq!(
-        reparsed
-            .decrypt_to_xml(&recipient_key, false)
-            .unwrap()
-            .as_bytes(),
+        reparsed.decrypt_to_xml(&recipient_key).unwrap().as_bytes(),
         VALID_ASSERTION_PAYLOAD
     );
 
@@ -933,14 +913,11 @@ fn decrypt_multiple_encrypted_keys_in_key_info() {
         .key_info
         .as_mut()
         .unwrap()
-        .encrypted_key;
+        .encrypted_keys;
     *nested = vec![wrong_ek.clone(); MAX_ENCRYPTED_KEYS - 1];
     nested.push(valid_ek);
     assert_eq!(
-        at_cap
-            .decrypt_to_xml(&recipient_key, false)
-            .unwrap()
-            .as_bytes(),
+        at_cap.decrypt_to_xml(&recipient_key).unwrap().as_bytes(),
         VALID_ASSERTION_PAYLOAD
     );
     at_cap
@@ -950,10 +927,10 @@ fn decrypt_multiple_encrypted_keys_in_key_info() {
         .key_info
         .as_mut()
         .unwrap()
-        .encrypted_key
+        .encrypted_keys
         .insert(0, wrong_ek);
     assert!(matches!(
-        at_cap.decrypt_to_xml(&recipient_key, false),
+        at_cap.decrypt_to_xml(&recipient_key),
         Err(CryptoError::DecryptionFailed)
     ));
 }
@@ -973,7 +950,7 @@ fn decrypt_constant_candidate_count_via_case3_response() {
     .to_xml()
     .unwrap();
     let assertion_tmpl = format!(
-        r#"<saml2:Assertion xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="_a-cc" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer>{sig_tmpl}<saml2:Subject><saml2:NameID>alice@example.com</saml2:NameID><saml2:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml2:SubjectConfirmationData NotOnOrAfter="2025-01-01T00:10:00Z" Recipient="https://sp.example.com/acs"/></saml2:SubjectConfirmation></saml2:Subject><saml2:Conditions NotBefore="2024-12-31T23:55:00Z" NotOnOrAfter="2025-01-01T00:10:00Z"><saml2:AudienceRestriction><saml2:Audience>https://sp.example.com</saml2:Audience></saml2:AudienceRestriction></saml2:Conditions><saml2:AuthnStatement AuthnInstant="2025-01-01T00:00:00Z"/></saml2:Assertion>"#
+        r#"<saml2:Assertion xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="_a-cc" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer>{sig_tmpl}<saml2:Subject><saml2:NameID>alice@example.com</saml2:NameID><saml2:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml2:SubjectConfirmationData NotOnOrAfter="2025-01-01T00:10:00Z" Recipient="https://sp.example.com/acs"/></saml2:SubjectConfirmation></saml2:Subject><saml2:Conditions NotBefore="2024-12-31T23:55:00Z" NotOnOrAfter="2025-01-01T00:10:00Z"><saml2:AudienceRestriction><saml2:Audience>https://sp.example.com</saml2:Audience></saml2:AudienceRestriction></saml2:Conditions><saml2:AuthnStatement AuthnInstant="2025-01-01T00:00:00Z"><saml2:AuthnContext><saml2:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml2:AuthnContextClassRef></saml2:AuthnContext></saml2:AuthnStatement></saml2:Assertion>"#
     );
     let signed_assertion =
         sign_xml(&assertion_tmpl, &idp_key, &SignaturePolicy::default()).unwrap();
@@ -989,7 +966,7 @@ fn decrypt_constant_candidate_count_via_case3_response() {
     let valid_2 = build_encrypted_key(&dec_pub, KeyWrapSpec::Oaep11Sha384Mgf384, &cek);
     let mut unsupported = valid_1.clone();
     unsupported.encryption_method.as_mut().unwrap().algorithm =
-        Some("urn:example:unsupported-kt".to_owned());
+        "urn:example:unsupported-kt".to_owned();
 
     let idp_md: EntityDescriptor = format!(
         r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://idp.example.com"><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor></md:IDPSSODescriptor></md:EntityDescriptor>"#,
@@ -1015,15 +992,12 @@ fn decrypt_constant_candidate_count_via_case3_response() {
             data: Some(EncryptedData {
                 id: None,
                 ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-                encryption_method: Some(EncryptionMethod {
-                    algorithm: Some(ContentEncryptionAlgorithm::Aes256Gcm.uri().to_owned()),
-                    digest_method: None,
-                    oaep_params: None,
-                    mgf: None,
-                }),
+                encryption_method: Some(EncryptionMethod::new(
+                    ContentEncryptionAlgorithm::Aes256Gcm.uri(),
+                )),
                 key_info: Some(EncryptedKeyInfo {
                     id: None,
-                    encrypted_key: nested,
+                    encrypted_keys: nested,
                     retrieval_methods: Vec::new(),
                 }),
                 cipher_data: Some(CipherData {
@@ -1032,10 +1006,10 @@ fn decrypt_constant_candidate_count_via_case3_response() {
                     }),
                 }),
             }),
-            encrypted_key: sibling,
+            encrypted_keys: sibling,
         };
         assert_eq!(
-            ea.decrypt_to_xml(&dec_key, false).unwrap().as_bytes(),
+            ea.decrypt_to_xml(&dec_key).unwrap().as_bytes(),
             signed_assertion.as_bytes(),
             "direct decrypt failed for {label}"
         );
@@ -1071,21 +1045,20 @@ fn decrypt_encrypted_assertion_with_multiple_retrieval_methods() {
         data: Some(EncryptedData {
             id: None,
             ty: Some(XMLENC_ELEMENT_TYPE.to_owned()),
-            encryption_method: Some(EncryptionMethod {
-                algorithm: Some(ContentEncryptionAlgorithm::Aes128Gcm.uri().to_owned()),
-                digest_method: None,
-                oaep_params: None,
-                mgf: None,
-            }),
+            encryption_method: Some(EncryptionMethod::new(
+                ContentEncryptionAlgorithm::Aes128Gcm.uri(),
+            )),
             key_info: Some(EncryptedKeyInfo {
                 id: None,
-                encrypted_key: Vec::new(),
+                encrypted_keys: Vec::new(),
                 retrieval_methods: vec![
                     RetrievalMethod {
                         uri: Some("#ek-1".to_owned()),
+                        retrieval_type: None,
                     },
                     RetrievalMethod {
                         uri: Some("#ek-2".to_owned()),
+                        retrieval_type: None,
                     },
                 ],
             }),
@@ -1095,11 +1068,11 @@ fn decrypt_encrypted_assertion_with_multiple_retrieval_methods() {
                 }),
             }),
         }),
-        encrypted_key: vec![valid_ek],
+        encrypted_keys: vec![valid_ek],
     };
 
     let wrapped = format!(
-        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="r-rm" Version="2.0" IssueInstant="2025-01-01T00:00:00Z">{}</saml2p:Response>"#,
+        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="r-rm" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status>{}</saml2p:Response>"#,
         ea.to_xml().unwrap()
     );
     let reparsed = wrapped
@@ -1120,10 +1093,7 @@ fn decrypt_encrypted_assertion_with_multiple_retrieval_methods() {
         .collect();
     assert_eq!(uris, vec![Some("#ek-1"), Some("#ek-2")]);
     assert_eq!(
-        reparsed
-            .decrypt_to_xml(&recipient_key, false)
-            .unwrap()
-            .as_bytes(),
+        reparsed.decrypt_to_xml(&recipient_key).unwrap().as_bytes(),
         VALID_ASSERTION_PAYLOAD
     );
 }

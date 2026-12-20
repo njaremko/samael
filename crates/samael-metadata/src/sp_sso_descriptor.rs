@@ -23,7 +23,7 @@ pub struct SpSsoDescriptor {
     pub error_url: Option<String>,
     /// Optional XML digital signature (`<ds:Signature>`) over this role descriptor.
     pub signature: Option<Box<Signature>>,
-    /// Role-descriptor `<md:Extensions>` (parsed as read-only; not emitted by [`ToXml`](samael_core::traits::ToXml)).
+    /// Optional role extensions, including `<mdui:UIInfo>`.
     pub extensions: Option<Box<RoleExtensions>>,
     /// Cryptographic keys used by this role (`<md:KeyDescriptor>`).
     pub key_descriptors: Vec<KeyDescriptor>,

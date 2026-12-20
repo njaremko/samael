@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use samael_core::ns::DEFAULT_MAX_XML_BYTES;
-use samael_core::traits::{non_empty_trimmed, supports_saml2_protocol};
+use samael_core::traits::{non_empty_trimmed, supports_saml2_protocol, trim_xml_ws};
 use samael_core::url::validate_http_endpoint_url;
 use samael_crypto::{Certificate, CryptoError};
 use samael_metadata::{
@@ -23,31 +23,33 @@ pub struct RequiredAttribute {
     pub name: String,
     /// The optional `NameFormat` URI from `<md:RequestedAttribute>`.
     pub format: Option<String>,
+    /// Human-readable `FriendlyName` from `<md:RequestedAttribute>`.
+    pub friendly_name: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct SpMetadataInner {
     entity_id: String,
     descriptor: EntityDescriptor,
     cert_cache: MetadataCertCache,
-    enforce_certificate_validity: bool,
 }
 
 /// Validated, `O(1)`-cloneable Service Provider metadata with a pre-decoded signing
 /// certificate cache.
 ///
-/// Construction enforces a non-empty trimmed `entityID` and eagerly parses any signing
-/// X.509 certificates found in SAML 2.0 `SPSSODescriptor`s. Zero signing certificates
+/// Construction requires a trimmed `entityID` of 1 to 1,024 characters and at least one
+/// SAML 2.0 `SPSSODescriptor`. Signing certificates are parsed eagerly. Zero signing certificates
 /// are permitted at construction time (for example, when issuing responses for unsigned
 /// requests or IdP-initiated SSO).
 ///
 /// By default (matching SAML2Int), only metadata `validUntil` timestamps are enforced
 /// and X.509 `notBefore`/`notAfter` windows on signing certificates are ignored. Call
-/// [`Self::with_enforce_certificate_validity`] to also filter signing certificates by
+/// [`Self::with_certificate_validity_enforced`] to also filter signing certificates by
 /// their X.509 validity window.
 #[derive(Clone, Debug)]
 pub struct SpMetadata {
     inner: Arc<SpMetadataInner>,
+    enforce_certificate_validity: bool,
 }
 
 impl TryFrom<EntityDescriptor> for SpMetadata {
@@ -124,6 +126,7 @@ fn extract_required_attributes(service: &AttributeConsumingService) -> Vec<Requi
         .map(|ra| RequiredAttribute {
             name: ra.name.clone(),
             format: ra.name_format.clone(),
+            friendly_name: ra.friendly_name.clone(),
         })
         .collect()
 }
@@ -157,9 +160,9 @@ impl SpMetadata {
     /// [`Error::TooManyCertificates`] if exceeded); identical certificates within the same
     /// descriptor are deduplicated.
     pub fn from_descriptor(descriptor: EntityDescriptor) -> Result<Self, Error> {
-        let entity_id = non_empty_trimmed(descriptor.entity_id.as_deref())
-            .ok_or(Error::MissingEntityId)?
-            .to_owned();
+        let entity_id =
+            non_empty_trimmed(Some(&descriptor.entity_id)).ok_or(Error::MissingEntityId)?;
+        super::check_entity_id_length(entity_id)?;
         let cert_cache =
             MetadataCertCache::from_sp_metadata(&descriptor).map_err(|err| match err {
                 CryptoError::InvalidCertificate { .. } => Error::InvalidCertificateEncoding(err),
@@ -168,13 +171,16 @@ impl SpMetadata {
                 }
                 other => Error::Crypto(other),
             })?;
+        if !cert_cache.has_descriptors() {
+            return Err(Error::NoSpSsoDescriptors);
+        }
         Ok(Self {
             inner: Arc::new(SpMetadataInner {
-                entity_id,
+                entity_id: entity_id.to_owned(),
                 descriptor,
                 cert_cache,
-                enforce_certificate_validity: false,
             }),
+            enforce_certificate_validity: false,
         })
     }
 
@@ -182,11 +188,11 @@ impl SpMetadata {
     /// `notAfter` validity timestamps in addition to metadata `validUntil`.
     ///
     /// Defaults to `false` per SAML2Int, which ignores X.509 `notBefore`/`notAfter` dates
-    /// and enforces only metadata `validUntil`. Mutates in place when this handle is
-    /// uniquely owned, or clones the inner state otherwise.
+    /// and enforces only metadata `validUntil`. The flag is local to this handle;
+    /// clones share the descriptor and certificate cache regardless of this setting.
     #[must_use]
-    pub fn with_enforce_certificate_validity(mut self, enforce: bool) -> Self {
-        Arc::make_mut(&mut self.inner).enforce_certificate_validity = enforce;
+    pub fn with_certificate_validity_enforced(mut self, enforce: bool) -> Self {
+        self.enforce_certificate_validity = enforce;
         self
     }
 
@@ -196,7 +202,7 @@ impl SpMetadata {
     /// Defaults to `false` per SAML2Int (only metadata `validUntil` is enforced).
     #[must_use]
     pub fn enforces_certificate_validity(&self) -> bool {
-        self.inner.enforce_certificate_validity
+        self.enforce_certificate_validity
     }
 
     /// Returns the trimmed, non-empty `entityID` of this Service Provider.
@@ -223,6 +229,34 @@ impl SpMetadata {
             .cert_cache
             .validate_not_expired_at(now)
             .map_err(|valid_until| Error::MetadataExpired { valid_until })
+    }
+
+    /// Whether any active SAML 2.0 SP descriptor requests signed assertions.
+    pub fn wants_assertions_signed(&self) -> Result<bool, Error> {
+        self.wants_assertions_signed_at(Timestamp::now())
+    }
+
+    /// Whether any active SAML 2.0 SP descriptor sets `WantAssertionsSigned` at `now`.
+    pub fn wants_assertions_signed_at(&self, now: Timestamp) -> Result<bool, Error> {
+        let mut wanted = false;
+        for_each_active_saml2_sp_descriptor_at(self.entity_descriptor(), now, |sd| {
+            wanted |= sd.want_assertions_signed == Some(true);
+        })?;
+        Ok(wanted)
+    }
+
+    /// Whether any active SAML 2.0 SP descriptor declares that requests are signed.
+    pub fn authn_requests_signed(&self) -> Result<bool, Error> {
+        self.authn_requests_signed_at(Timestamp::now())
+    }
+
+    /// Whether any active SAML 2.0 SP descriptor sets `AuthnRequestsSigned` at `now`.
+    pub fn authn_requests_signed_at(&self, now: Timestamp) -> Result<bool, Error> {
+        let mut signed = false;
+        for_each_active_saml2_sp_descriptor_at(self.entity_descriptor(), now, |sd| {
+            signed |= sd.authn_requests_signed == Some(true);
+        })?;
+        Ok(signed)
     }
 
     /// Selects the default `HTTP-POST` `AssertionConsumerService` across unexpired SAML 2.0
@@ -281,7 +315,7 @@ impl SpMetadata {
     /// - Returns [`Error::InvalidAcsUrl`] if `index` is combined with `url` or `binding`.
     /// - If `index` is `Some`, looks up the endpoint with that `index`.
     /// - Else if `url` is `Some`, requires an exact `(url, binding)` match in metadata
-    ///   (defaulting `binding` to `HTTP-POST` when omitted).
+    ///   after trimming XML whitespace (defaulting `binding` to `HTTP-POST` when omitted).
     /// - Else if `binding` is `Some`, returns the default endpoint for `binding` using
     ///   SAML 2.0 Metadata §2.2.3 `isDefault` precedence (`true`, then omitted, then
     ///   `false`), or [`Error::InvalidAcsUrl`] when none matches.
@@ -295,7 +329,7 @@ impl SpMetadata {
     ///   `SPSSODescriptor`s have expired.
     pub fn acs_for_request_params(
         &self,
-        index: Option<usize>,
+        index: Option<u16>,
         url: Option<&str>,
         binding: Option<&str>,
     ) -> Result<&IndexedEndpoint, Error> {
@@ -307,11 +341,13 @@ impl SpMetadata {
     /// rules.
     pub fn acs_for_request_params_at(
         &self,
-        index: Option<usize>,
+        index: Option<u16>,
         url: Option<&str>,
         binding: Option<&str>,
         now: Timestamp,
     ) -> Result<&IndexedEndpoint, Error> {
+        let url = url.map(trim_xml_ws);
+        let binding = binding.map(trim_xml_ws);
         let mut matched: Option<&IndexedEndpoint> = None;
         let mut selector = DefaultSelector::new();
         let mut saw_any_acs = false;
@@ -330,17 +366,17 @@ impl SpMetadata {
                 (None, Some(url), binding) => {
                     if matched.is_none() {
                         let expected_binding = binding.unwrap_or(HTTP_POST_BINDING);
-                        matched = sd
-                            .assertion_consumer_services
-                            .iter()
-                            .find(|acs| acs.location == url && acs.binding == expected_binding);
+                        matched = sd.assertion_consumer_services.iter().find(|acs| {
+                            trim_xml_ws(&acs.location) == url
+                                && trim_xml_ws(&acs.binding) == expected_binding
+                        });
                     }
                 }
                 (None, None, binding) => {
                     let expected_binding = binding.unwrap_or(HTTP_POST_BINDING);
                     for acs in &sd.assertion_consumer_services {
                         saw_any_acs = true;
-                        if acs.binding == expected_binding {
+                        if trim_xml_ws(&acs.binding) == expected_binding {
                             selector.push(acs, acs.is_default);
                         }
                     }
@@ -364,30 +400,69 @@ impl SpMetadata {
                 }
             }
         };
-        validate_http_endpoint_url(&acs.location).map_err(|_| Error::InvalidAcsUrl)?;
+        validate_http_endpoint_url(trim_xml_ws(&acs.location)).map_err(|_| Error::InvalidAcsUrl)?;
         Ok(acs)
     }
 
-    /// Returns required attributes from the default `AttributeConsumingService` across
-    /// unexpired SAML 2.0 `SPSSODescriptor`s at the current system timestamp using SAML 2.0
-    /// Metadata §2.2.3 `isDefault` precedence (`true`, then omitted, then `false`).
+    /// Selects the indexed `AttributeConsumingService`, or the default if `index` is absent.
+    pub fn attribute_consuming_service(
+        &self,
+        index: Option<u16>,
+    ) -> Result<Option<&AttributeConsumingService>, Error> {
+        self.attribute_consuming_service_at(index, Timestamp::now())
+    }
+
+    /// Selects the first active service matching `index` at `now`. An unknown index
+    /// returns `None`; only an omitted index uses Metadata §2.2.3 default precedence
+    /// (`true`, then omitted, then `false`).
+    pub fn attribute_consuming_service_at(
+        &self,
+        index: Option<u16>,
+        now: Timestamp,
+    ) -> Result<Option<&AttributeConsumingService>, Error> {
+        let mut selector = DefaultSelector::new();
+        for_each_active_saml2_sp_descriptor_at(self.entity_descriptor(), now, |sd| {
+            for service in &sd.attribute_consuming_services {
+                match index {
+                    Some(idx) if service.index == idx => selector.push(service, None),
+                    Some(_) => continue,
+                    None => selector.push(service, service.is_default),
+                }
+            }
+        })?;
+        Ok(selector.finish())
+    }
+
+    /// Returns required attributes from the default active `AttributeConsumingService`.
     pub fn required_attributes(&self) -> Result<Vec<RequiredAttribute>, Error> {
         self.required_attributes_at(Timestamp::now())
     }
 
-    /// Returns required attributes from the default `AttributeConsumingService` across
-    /// unexpired SAML 2.0 `SPSSODescriptor`s at `now` using SAML 2.0 Metadata §2.2.3
-    /// `isDefault` precedence (`true`, then omitted, then `false`).
+    /// Returns required attributes from the default active `AttributeConsumingService` at `now`.
     pub fn required_attributes_at(&self, now: Timestamp) -> Result<Vec<RequiredAttribute>, Error> {
-        let mut selector = DefaultSelector::new();
-        for_each_active_saml2_sp_descriptor_at(&self.inner.descriptor, now, |sd| {
-            for service in &sd.attribute_consuming_services {
-                selector.push(service, service.is_default);
-            }
-        })?;
+        Ok(self
+            .attribute_consuming_service_at(None, now)?
+            .map(extract_required_attributes)
+            .unwrap_or_default())
+    }
 
-        Ok(selector
-            .finish()
+    /// Returns required attributes for the requested service, defaulting only if omitted.
+    pub fn required_attributes_for_request(
+        &self,
+        request: &AuthnRequest,
+    ) -> Result<Vec<RequiredAttribute>, Error> {
+        self.required_attributes_for_request_at(request, Timestamp::now())
+    }
+
+    /// Returns required attributes for the requested service at `now`, or an empty list
+    /// if no service matches. An omitted index selects the default service.
+    pub fn required_attributes_for_request_at(
+        &self,
+        request: &AuthnRequest,
+        now: Timestamp,
+    ) -> Result<Vec<RequiredAttribute>, Error> {
+        Ok(self
+            .attribute_consuming_service_at(request.attribute_consuming_service_index, now)?
             .map(extract_required_attributes)
             .unwrap_or_default())
     }
@@ -405,9 +480,8 @@ impl SpMetadata {
     /// X.509 `notBefore`/`notAfter` validity window at `now` are excluded.
     ///
     /// Returns [`Error::MetadataExpired`] when the enclosing `EntityDescriptor` is expired
-    /// at `now` or all SAML 2.0 `SPSSODescriptor`s are expired at `now`,
-    /// [`Error::NoSpSsoDescriptors`] when the metadata contains no SAML 2.0
-    /// `SPSSODescriptor`, or [`Error::NoCertificate`] when no active signing-capable
+    /// at `now` or all SAML 2.0 `SPSSODescriptor`s are expired at `now`, or
+    /// [`Error::NoCertificate`] when no active signing-capable
     /// certificate remains.
     pub fn signing_certs_at(&self, now: Timestamp) -> Result<Vec<Certificate>, Error> {
         Ok(self.active_signing_certs_at(now)?.into_vec())
@@ -425,11 +499,8 @@ impl SpMetadata {
         let active = self
             .inner
             .cert_cache
-            .active_at(now, self.inner.enforce_certificate_validity)
+            .active_at(now, self.enforce_certificate_validity)
             .map_err(|valid_until| Error::MetadataExpired { valid_until })?;
-        if !self.inner.cert_cache.has_descriptors() {
-            return Err(Error::NoSpSsoDescriptors);
-        }
         if active.is_empty() {
             return Err(Error::NoCertificate);
         }

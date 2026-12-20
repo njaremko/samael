@@ -1,7 +1,9 @@
 use std::io::Write;
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
-use samael_core::traits::{XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr};
+use samael_core::traits::{
+    XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr, push_xml_attr,
+};
 use serde::Deserialize;
 
 /// SAML 2.0 metadata `EndpointType` describing a protocol endpoint.
@@ -24,10 +26,9 @@ impl Endpoint {
         writer: &mut XmlWriter<W>,
         element_name: &str,
     ) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(element_name);
-        root.push_attribute(("Binding", self.binding.as_str()));
-        root.push_attribute(("Location", self.location.as_str()));
+        push_xml_attr(&mut root, "Binding", &self.binding);
+        push_xml_attr(&mut root, "Location", &self.location);
         push_opt_attr(
             &mut root,
             "ResponseLocation",
@@ -53,7 +54,7 @@ pub struct IndexedEndpoint {
     pub response_location: Option<String>,
     /// Unique non-negative index identifying this endpoint (`index`).
     #[serde(rename = "@index")]
-    pub index: usize,
+    pub index: u16,
     /// Optional flag indicating whether this endpoint is the default (`isDefault`).
     #[serde(rename = "@isDefault")]
     pub is_default: Option<bool>,
@@ -65,12 +66,10 @@ impl IndexedEndpoint {
         writer: &mut XmlWriter<W>,
         element_name: &str,
     ) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(element_name);
-        let index = self.index.to_string();
-        root.push_attribute(("Binding", self.binding.as_str()));
-        root.push_attribute(("Location", self.location.as_str()));
-        root.push_attribute(("index", index.as_str()));
+        push_xml_attr(&mut root, "Binding", &self.binding);
+        push_xml_attr(&mut root, "Location", &self.location);
+        push_xml_attr(&mut root, "index", &self.index.to_string());
         push_opt_attr(
             &mut root,
             "ResponseLocation",

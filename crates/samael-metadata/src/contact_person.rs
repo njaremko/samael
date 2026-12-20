@@ -3,7 +3,9 @@ use std::io::Write;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::impl_xml_struct_deserialize;
 use samael_core::ns::REMD_NAMESPACE;
-use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, trim_xml_ws, write_text_elements};
+use samael_core::traits::{
+    ToXml, XmlWriteError, XmlWriter, push_xml_attr, trim_xml_ws, write_text_elements,
+};
 
 const NAME: &str = "md:ContactPerson";
 
@@ -54,27 +56,29 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for ContactPerson {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         let mut root = BytesStart::new(NAME);
+        let contact_type = self
+            .contact_type
+            .as_deref()
+            .filter(|s| !trim_xml_ws(s).is_empty());
         let remd = self
             .remd_contact_type
             .as_deref()
             .filter(|s| !trim_xml_ws(s).is_empty());
-        match (self.contact_type.as_deref(), remd) {
-            (_, Some(remd)) => {
+        match (contact_type, remd) {
+            (Some(ct), None) if is_standard_contact_type(ct) => {
+                push_xml_attr(&mut root, "contactType", ct);
+            }
+            (_, Some(extension)) | (Some(extension), None) => {
                 root.push_attribute(("xmlns:remd", REMD_NAMESPACE));
                 root.push_attribute(("contactType", "other"));
-                root.push_attribute(("remd:contactType", remd));
+                push_xml_attr(&mut root, "remd:contactType", extension);
             }
-            (Some(ct), None) if !trim_xml_ws(ct).is_empty() && !is_standard_contact_type(ct) => {
-                root.push_attribute(("xmlns:remd", REMD_NAMESPACE));
-                root.push_attribute(("contactType", "other"));
-                root.push_attribute(("remd:contactType", ct));
+            (None, None) => {
+                return Err(XmlWriteError::UnsupportedContent(
+                    "md:ContactPerson requires a non-empty contactType or remd:contactType",
+                ));
             }
-            (Some(ct), None) => {
-                root.push_attribute(("contactType", ct));
-            }
-            (None, None) => {}
         }
         writer.write_event(Event::Start(root))?;
 
@@ -94,8 +98,20 @@ mod tests {
     use samael_core::traits::{ParseError, deserialize_xml};
 
     use super::*;
+    use crate::{EntityDescriptor, assert_unsupported};
 
     const SECURITY_URI: &str = "http://refeds.org/metadata/contactType/security";
+
+    fn parse_fragment(fragment: &str) -> ContactPerson {
+        let xml = format!(
+            r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:test">{fragment}</md:EntityDescriptor>"#
+        );
+        EntityDescriptor::from_xml(&xml)
+            .unwrap()
+            .contact_people
+            .pop()
+            .unwrap()
+    }
 
     #[test]
     fn preserves_remd_contact_type_with_standard_contact_type() {
@@ -116,9 +132,7 @@ mod tests {
             assert!(serialized.contains(r#"contactType="other""#));
             assert!(serialized.contains(&format!(r#"remd:contactType="{SECURITY_URI}""#)));
 
-            let reparsed: ContactPerson =
-                deserialize_xml(&serialized).expect("round-trip ContactPerson");
-            assert_eq!(reparsed, parsed);
+            assert_eq!(parse_fragment(&serialized), parsed);
         }
     }
 
@@ -221,13 +235,7 @@ mod tests {
         assert_eq!(parsed.contact_type.as_deref(), Some(""));
         assert_eq!(parsed.remd_contact_type, None);
 
-        let serialized = parsed.to_xml().expect("serialize empty contactType");
-        assert!(!serialized.contains("remd"));
-        assert!(serialized.contains(r#"contactType="""#));
-        assert_eq!(
-            deserialize_xml::<ContactPerson>(&serialized).unwrap(),
-            parsed
-        );
+        assert_unsupported(&parsed);
 
         // Empty `remd_contact_type` omits `xmlns:remd` and `remd:contactType` when serialized.
         let empty_remd = ContactPerson {
@@ -323,6 +331,7 @@ mod tests {
         let parsed: ContactPerson =
             deserialize_xml("<ContactPerson/>").expect("empty ContactPerson");
         assert_eq!(parsed, ContactPerson::default());
+        assert_unsupported(&parsed);
         assert!(parsed.email_addresses.is_empty());
         assert!(parsed.telephone_numbers.is_empty());
     }
@@ -357,20 +366,11 @@ mod tests {
                 remd_contact_type: Some(ws.to_owned()),
                 ..ContactPerson::default()
             };
-            let lone_xml = lone_remd.to_xml().expect("serialize lone whitespace remd");
-            assert!(!lone_xml.contains("contactType"), "xml: {lone_xml}");
-            assert!(!lone_xml.contains("remd"), "xml: {lone_xml}");
+            assert_unsupported(&lone_remd);
+            assert_unsupported(&ContactPerson {
+                contact_type: Some(ws.to_owned()),
+                ..ContactPerson::default()
+            });
         }
-
-        let ws_ct = ContactPerson {
-            contact_type: Some("   ".to_owned()),
-            ..ContactPerson::default()
-        };
-        let ws_ct_xml = ws_ct.to_xml().expect("serialize whitespace contactType");
-        assert!(
-            ws_ct_xml.contains(r#"contactType="   ""#),
-            "xml: {ws_ct_xml}"
-        );
-        assert!(!ws_ct_xml.contains("remd"), "xml: {ws_ct_xml}");
     }
 }

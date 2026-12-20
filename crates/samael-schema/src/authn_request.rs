@@ -6,8 +6,8 @@ use samael_core::impl_xml_parse;
 use samael_core::ns::SAML_PROTOCOL_NS;
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr, push_timestamp_attr,
-    write_opt,
+    ToXml, ToXmlDocument, XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr,
+    push_timestamp_attr, push_xml_attr, write_opt,
 };
 use serde::Deserialize;
 
@@ -63,7 +63,7 @@ pub struct AuthnRequest {
     pub is_passive: Option<bool>,
     /// Metadata index selecting the requester's assertion consumer service (`AssertionConsumerServiceIndex`).
     #[serde(rename = "@AssertionConsumerServiceIndex")]
-    pub assertion_consumer_service_index: Option<usize>,
+    pub assertion_consumer_service_index: Option<u16>,
     /// Explicit endpoint URL where the assertion should be returned (`AssertionConsumerServiceURL`).
     #[serde(rename = "@AssertionConsumerServiceURL")]
     pub assertion_consumer_service_url: Option<String>,
@@ -72,7 +72,7 @@ pub struct AuthnRequest {
     pub protocol_binding: Option<String>,
     /// Metadata index selecting the requester's attribute consuming service (`AttributeConsumingServiceIndex`).
     #[serde(rename = "@AttributeConsumingServiceIndex")]
-    pub attribute_consuming_service_index: Option<usize>,
+    pub attribute_consuming_service_index: Option<u16>,
     /// Human-readable name of the requesting service provider (`ProviderName`).
     #[serde(rename = "@ProviderName")]
     pub provider_name: Option<String>,
@@ -120,12 +120,6 @@ impl AuthnRequest {
             .map(|n| n.value.as_str())
     }
 
-    /// Returns the request's `IssueInstant` timestamp.
-    #[must_use]
-    pub fn issued_at(&self) -> Timestamp {
-        self.issue_instant
-    }
-
     /// Returns the `<saml2:Issuer>` text value, if present.
     #[must_use]
     pub fn issuer_value(&self) -> Option<&str> {
@@ -150,10 +144,18 @@ impl AuthnRequest {
         writer: &mut XmlWriter<W>,
         signature: Option<&Signature>,
     ) -> Result<(), XmlWriteError> {
+        if self.assertion_consumer_service_index.is_some()
+            && (self.assertion_consumer_service_url.is_some() || self.protocol_binding.is_some())
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AuthnRequest AssertionConsumerServiceIndex is mutually exclusive with AssertionConsumerServiceURL and ProtocolBinding",
+            ));
+        }
+
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
-        root.push_attribute(("ID", self.id.as_str()));
-        root.push_attribute(("Version", self.version.as_str()));
+        push_xml_attr(&mut root, "ID", &self.id);
+        push_xml_attr(&mut root, "Version", &self.version);
         push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
 
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
@@ -183,7 +185,7 @@ impl AuthnRequest {
             ));
         }
         push_opt_attr(&mut root, "ProviderName", self.provider_name.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
 
         write_opt(writer, self.issuer.as_ref())?;
         write_opt(writer, signature)?;
@@ -192,10 +194,7 @@ impl AuthnRequest {
         write_opt(writer, self.conditions.as_ref())?;
         write_opt(writer, self.requested_authn_context.as_ref())?;
 
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 
     /// Serializes this `AuthnRequest` to XML using `signature` in place of `self.signature`
@@ -218,6 +217,8 @@ impl AuthnRequest {
             }
         }
 
+        impl ToXmlDocument for WithSignature<'_> {}
+
         let wrapped = WithSignature(self, signature);
         if include_decl {
             wrapped.to_xml_document()
@@ -237,6 +238,8 @@ impl ToXml for AuthnRequest {
     }
 }
 
+impl ToXmlDocument for AuthnRequest {}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -249,7 +252,7 @@ mod unit_tests {
     fn test_default_is_deterministic_and_v2() {
         let req = AuthnRequest::default();
         assert_eq!(req.version, "2.0");
-        assert_eq!(req.issued_at(), Timestamp::UNIX_EPOCH);
+        assert_eq!(req.issue_instant, Timestamp::UNIX_EPOCH);
         assert_eq!(req.subject_name_id(), None);
         assert_eq!(req.issuer_value(), None);
 
@@ -295,7 +298,7 @@ mod unit_tests {
             }),
             conditions: Some(Conditions {
                 audience_restrictions: vec![AudienceRestriction {
-                    audience: vec!["https://idp.example.com".to_owned()],
+                    audiences: vec!["https://idp.example.com".to_owned()],
                 }],
                 one_time_use: Some(OneTimeUse {}),
                 ..Default::default()
@@ -401,9 +404,79 @@ mod unit_tests {
         assert_eq!(req.xml_size_hint(), 4096);
 
         assert!(matches!(
-            r#"<saml2p:AuthnRequest ID="_1" Version="2.0" IssueInstant="2025-01-01T00:00:00+00:00"/>"#
+            r#"<saml2p:AuthnRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="_1" Version="2.0" IssueInstant="2025-01-01T00:00:00+00:00"/>"#
                 .parse::<AuthnRequest>(),
             Err(ParseError::Xml(_))
+        ));
+    }
+
+    #[test]
+    fn test_authn_request_u16_indexes_mutual_exclusion_and_to_xml_document() {
+        let indexed = AuthnRequest {
+            id: "_idx".to_owned(),
+            assertion_consumer_service_index: Some(u16::MAX),
+            attribute_consuming_service_index: Some(42),
+            ..Default::default()
+        };
+        let doc = indexed
+            .to_xml_document()
+            .expect("indexed AuthnRequest should serialize as XML document");
+        assert!(doc.starts_with(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
+        assert_strict_namespaces(&doc);
+        assert_eq!(AuthnRequest::from_xml(&doc).unwrap(), indexed);
+
+        // Values exceeding xs:unsignedShort (u16::MAX) fail deserialization.
+        assert!(matches!(
+            AuthnRequest::from_xml(
+                r#"<saml2p:AuthnRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="_o" Version="2.0" IssueInstant="2025-01-01T00:00:00Z" AssertionConsumerServiceIndex="65536"/>"#
+            ),
+            Err(ParseError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            AuthnRequest::from_xml(
+                r#"<saml2p:AuthnRequest xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" ID="_o" Version="2.0" IssueInstant="2025-01-01T00:00:00Z" AttributeConsumingServiceIndex="65536"/>"#
+            ),
+            Err(ParseError::InvalidValue(_))
+        ));
+
+        // AssertionConsumerServiceIndex is mutually exclusive with URL and ProtocolBinding.
+        for invalid in [
+            AuthnRequest {
+                id: "_m1".to_owned(),
+                assertion_consumer_service_index: Some(0),
+                assertion_consumer_service_url: Some("https://sp.example.com/acs".to_owned()),
+                ..Default::default()
+            },
+            AuthnRequest {
+                id: "_m2".to_owned(),
+                assertion_consumer_service_index: Some(1),
+                protocol_binding: Some("urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST".to_owned()),
+                ..Default::default()
+            },
+            AuthnRequest {
+                id: "_m3".to_owned(),
+                assertion_consumer_service_index: Some(2),
+                assertion_consumer_service_url: Some("https://sp.example.com/acs".to_owned()),
+                protocol_binding: Some("urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                invalid.to_xml(),
+                Err(XmlWriteError::UnsupportedContent(
+                    "AuthnRequest AssertionConsumerServiceIndex is mutually exclusive with AssertionConsumerServiceURL and ProtocolBinding"
+                ))
+            ));
+        }
+
+        // Disallowed XML 1.0 characters are rejected by XmlWriter::write_event.
+        let bad_char = AuthnRequest {
+            id: "bad\0id".to_owned(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_char.to_xml(),
+            Err(XmlWriteError::InvalidChar('\0'))
         ));
     }
 }

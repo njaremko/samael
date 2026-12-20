@@ -84,12 +84,12 @@ pub enum CryptoError {
         max: usize,
     },
 
-    /// The cumulative number of `<ds:Reference>` elements exceeds the configured maximum.
-    #[error("XML signature reference count {actual} exceeds configured maximum {max}")]
+    /// A signature contains more than one `<ds:Reference>` element.
+    #[error("XML signature reference count {actual} exceeds maximum {max}")]
     TooManyReferences {
         /// Actual number of `<ds:Reference>` elements found.
         actual: usize,
-        /// Configured maximum reference count.
+        /// Maximum reference count per signature.
         max: usize,
     },
 
@@ -286,6 +286,13 @@ pub enum UrlVerifierError {
     /// The HTTP-Redirect URL or query violates binding syntax or length limits.
     #[error("Invalid HTTP-Redirect URL or query: {0}")]
     InvalidRedirectUrl(String),
+
+    /// Outbound HTTP-Redirect `RelayState` exceeds the SAML Bindings §3.4.3 limit.
+    #[error("RelayState is {actual} bytes; maximum is 80 bytes")]
+    RelayStateTooLong {
+        /// Number of decoded octets.
+        actual: usize,
+    },
 
     /// An underlying cryptographic operation failed.
     #[error("Cryptographic error: {0}")]

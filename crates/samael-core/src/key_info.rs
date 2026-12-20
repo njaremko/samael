@@ -38,12 +38,9 @@ impl ToXml for KeyInfo {
         let mut root = BytesStart::new(NAME);
         root.push_attribute((SCHEMA, XML_DSIG_NS));
         push_opt_attr(&mut root, "Id", self.id.as_deref());
-        writer.inner_mut().write_event(Event::Start(root))?;
+        writer.write_event(Event::Start(root))?;
         write_all(writer, &self.x509_data)?;
-        writer
-            .inner_mut()
-            .write_event(Event::End(BytesEnd::new(NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(NAME)))
     }
 
     fn xml_size_hint(&self) -> usize {
@@ -73,11 +70,9 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for X509Data {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        let writer = writer.inner_mut();
         writer.write_event(Event::Start(BytesStart::new(X509_DATA_NAME)))?;
         write_text_elements(writer, "ds:X509Certificate", &self.certificates)?;
-        writer.write_event(Event::End(BytesEnd::new(X509_DATA_NAME)))?;
-        Ok(())
+        writer.write_event(Event::End(BytesEnd::new(X509_DATA_NAME)))
     }
 }
 
@@ -128,7 +123,9 @@ mod test {
         let reparsed: KeyInfo = deserialize_xml(&serialized).unwrap();
         assert_eq!(reparsed, parsed);
 
-        let empty: KeyInfo = deserialize_xml("<ds:KeyInfo/>").unwrap();
+        let empty: KeyInfo =
+            deserialize_xml(r#"<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#)
+                .unwrap();
         assert!(empty.x509_data.is_empty());
     }
 

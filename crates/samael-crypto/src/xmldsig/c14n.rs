@@ -10,7 +10,7 @@ use samael_core::traits::reserve_str_capped;
 use crate::error::CryptoError;
 use crate::signing::{DigestBytes, Hasher};
 
-use super::dom::{Node, NodeId, XmlDoc};
+use super::dom::{Children, Node, NodeId, XmlDoc};
 
 /// Maximum number of whitespace-separated tokens accepted in `PrefixList` (counted before dedup).
 const MAX_PREFIX_LIST: usize = 256;
@@ -394,17 +394,11 @@ struct Scratch<'d> {
     attrs: Vec<(&'d str, &'d str, &'d str, &'d str)>,
 }
 
-enum Frame<'d> {
-    Visit {
-        node: Node<'d>,
-        is_apex: bool,
-        depth: usize,
-    },
-    Exit {
-        qname: &'d str,
-        in_scope_cp: usize,
-        rendered_cp: usize,
-    },
+struct Frame<'d> {
+    children: Option<Children<'d>>,
+    qname: &'d str,
+    in_scope_cp: usize,
+    rendered_cp: usize,
 }
 
 /// Reusable allocations shared across multiple [`canonicalize`] calls over the same document.
@@ -534,196 +528,169 @@ fn canonicalize_subtree<'d, S: C14nSink>(
         stack,
     } = ws;
     stack.clear();
-    stack.push(Frame::Visit {
-        node: apex,
-        is_apex: true,
-        depth: apex_depth,
-    });
-
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::Exit {
-                qname,
-                in_scope_cp,
-                rendered_cp,
-            } => {
+    let mut first = Some(apex);
+    loop {
+        let node = if let Some(node) = first.take() {
+            node
+        } else if let Some(frame) = stack.last_mut() {
+            let Some(child) = frame.children.as_mut().and_then(Iterator::next) else {
                 sink.write("</")?;
-                sink.write(qname)?;
+                sink.write(frame.qname)?;
                 sink.write(">")?;
-                in_scope.rollback(in_scope_cp);
-                rendered.rollback(rendered_cp);
+                in_scope.rollback(frame.in_scope_cp);
+                rendered.rollback(frame.rendered_cp);
+                stack.pop();
+                continue;
+            };
+            child
+        } else {
+            break;
+        };
+        let is_apex = stack.is_empty();
+        let depth = apex_depth + stack.len();
+        if node.is_element() {
+            if depth > opts.max_depth {
+                return Err(CryptoError::XmlDepthExceeded {
+                    max: opts.max_depth,
+                });
             }
-            Frame::Visit {
-                node,
-                is_apex,
-                depth,
-            } => {
-                if node.is_element() {
-                    if depth > opts.max_depth {
-                        return Err(CryptoError::XmlDepthExceeded {
-                            max: opts.max_depth,
-                        });
-                    }
-                    if opts.excluded == Some(node.id()) {
-                        continue;
-                    }
+            if opts.excluded == Some(node.id()) {
+                continue;
+            }
 
-                    let in_scope_cp = in_scope.checkpoint();
-                    let rendered_cp = rendered.checkpoint();
-                    scratch.local_prefixes.clear();
-                    scratch.ns_to_emit.clear();
-                    scratch.attrs.clear();
+            let in_scope_cp = in_scope.checkpoint();
+            let rendered_cp = rendered.checkpoint();
+            scratch.local_prefixes.clear();
+            scratch.ns_to_emit.clear();
+            scratch.attrs.clear();
 
-                    let qname = node.qname();
-                    let elem_prefix = node.prefix();
-                    for (prefix, uri) in node.own_namespaces() {
-                        if in_scope.set_str(prefix, Some(uri)) {
-                            scratch.local_prefixes.push(prefix);
-                        }
-                    }
+            let qname = node.qname();
+            let elem_prefix = node.prefix();
+            for (prefix, uri) in node.own_namespaces() {
+                if in_scope.set_str(prefix, Some(uri)) {
+                    scratch.local_prefixes.push(prefix);
+                }
+            }
 
-                    for attr in node.attributes() {
-                        scratch.attrs.push((
-                            attr.namespace().unwrap_or(""),
-                            attr.name(),
-                            attr.prefix(),
-                            attr.value(),
-                        ));
-                    }
+            for attr in node.attributes() {
+                scratch.attrs.push((
+                    attr.namespace().unwrap_or(""),
+                    attr.name(),
+                    attr.prefix(),
+                    attr.value(),
+                ));
+            }
 
-                    match opts.mode {
-                        C14nMode::Exclusive => {
+            match opts.mode {
+                C14nMode::Exclusive => {
+                    consider_prefix(elem_prefix, in_scope, rendered, &mut scratch.ns_to_emit);
+                    for &(_, _, attr_prefix, _) in &scratch.attrs {
+                        if !attr_prefix.is_empty() && attr_prefix != "xml" {
                             consider_prefix(
-                                elem_prefix,
+                                attr_prefix,
                                 in_scope,
                                 rendered,
                                 &mut scratch.ns_to_emit,
                             );
-                            for &(_, _, attr_prefix, _) in &scratch.attrs {
-                                if !attr_prefix.is_empty() && attr_prefix != "xml" {
-                                    consider_prefix(
-                                        attr_prefix,
-                                        in_scope,
-                                        rendered,
-                                        &mut scratch.ns_to_emit,
-                                    );
-                                }
-                            }
-                            if is_apex {
-                                for &p in opts.inclusive_prefixes.as_slice() {
-                                    if let Some((key, uri)) = in_scope.get_entry(p)
-                                        && rendered.set_str(key, Some(uri))
-                                    {
-                                        scratch.ns_to_emit.push((key, uri));
-                                    }
-                                }
-                            } else {
-                                let inclusive = opts.inclusive_prefixes.as_slice();
-                                for &p in &scratch.local_prefixes {
-                                    if inclusive.binary_search(&p).is_ok() {
-                                        consider_prefix(
-                                            p,
-                                            in_scope,
-                                            rendered,
-                                            &mut scratch.ns_to_emit,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        C14nMode::Inclusive => {
-                            if is_apex {
-                                in_scope.for_each_current(|p, uri| {
-                                    if rendered.set_str(p, Some(uri)) {
-                                        scratch.ns_to_emit.push((p, uri));
-                                    }
-                                });
-                            } else {
-                                for &p in &scratch.local_prefixes {
-                                    consider_prefix(p, in_scope, rendered, &mut scratch.ns_to_emit);
-                                }
-                            }
                         }
                     }
-
-                    sink.write("<")?;
-                    sink.write(qname)?;
-
-                    scratch.ns_to_emit.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                    for &(prefix, uri) in &scratch.ns_to_emit {
-                        if prefix.is_empty() {
-                            sink.write(" xmlns=\"")?;
-                        } else {
-                            sink.write(" xmlns:")?;
-                            sink.write(prefix)?;
-                            sink.write("=\"")?;
-                        }
-                        write_escaped_attr(sink, uri)?;
-                        sink.write("\"")?;
-                    }
-
-                    if is_apex
-                        && opts.mode == C14nMode::Inclusive
-                        && !inherited_xml_attrs.is_empty()
-                    {
-                        for &(ns_uri, local, _, _) in &scratch.attrs {
-                            if ns_uri == XML_NAMESPACE {
-                                inherited_xml_attrs.remove(local);
+                    if is_apex {
+                        for &p in opts.inclusive_prefixes.as_slice() {
+                            if let Some((key, uri)) = in_scope.get_entry(p)
+                                && rendered.set_str(key, Some(uri))
+                            {
+                                scratch.ns_to_emit.push((key, uri));
                             }
                         }
-                        scratch.attrs.reserve(inherited_xml_attrs.len());
-                        for (local, val) in inherited_xml_attrs.drain() {
-                            scratch.attrs.push((XML_NAMESPACE, local, "xml", val));
-                        }
-                    }
-                    scratch
-                        .attrs
-                        .sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
-                    for &(_, local, prefix, val) in &scratch.attrs {
-                        sink.write(" ")?;
-                        if !prefix.is_empty() {
-                            sink.write(prefix)?;
-                            sink.write(":")?;
-                        }
-                        sink.write(local)?;
-                        sink.write("=\"")?;
-                        write_escaped_attr(sink, val)?;
-                        sink.write("\"")?;
-                    }
-                    sink.write(">")?;
-
-                    stack.push(Frame::Exit {
-                        qname,
-                        in_scope_cp,
-                        rendered_cp,
-                    });
-
-                    if let Some((inject_id, text)) = opts.inject_text
-                        && inject_id == node.id()
-                    {
-                        write_escaped_text(sink, text)?;
                     } else {
-                        let next_depth = depth.saturating_add(1);
-                        let base = stack.len();
-                        for c in node.children() {
-                            stack.push(Frame::Visit {
-                                node: c,
-                                is_apex: false,
-                                depth: next_depth,
-                            });
+                        let inclusive = opts.inclusive_prefixes.as_slice();
+                        for &p in &scratch.local_prefixes {
+                            if inclusive.binary_search(&p).is_ok() {
+                                consider_prefix(p, in_scope, rendered, &mut scratch.ns_to_emit);
+                            }
                         }
-                        stack[base..].reverse();
                     }
-                } else if node.is_text() {
-                    write_escaped_text(sink, node.text().unwrap_or(""))?;
-                } else if node.is_comment() {
-                    if opts.with_comments {
-                        write_comment(sink, node.text().unwrap_or(""))?;
+                }
+                C14nMode::Inclusive => {
+                    if is_apex {
+                        in_scope.for_each_current(|p, uri| {
+                            if rendered.set_str(p, Some(uri)) {
+                                scratch.ns_to_emit.push((p, uri));
+                            }
+                        });
+                    } else {
+                        for &p in &scratch.local_prefixes {
+                            consider_prefix(p, in_scope, rendered, &mut scratch.ns_to_emit);
+                        }
                     }
-                } else if let Some(pi) = node.pi() {
-                    write_pi(sink, pi.target, pi.value)?;
                 }
             }
+
+            sink.write("<")?;
+            sink.write(qname)?;
+
+            scratch.ns_to_emit.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for &(prefix, uri) in &scratch.ns_to_emit {
+                if prefix.is_empty() {
+                    sink.write(" xmlns=\"")?;
+                } else {
+                    sink.write(" xmlns:")?;
+                    sink.write(prefix)?;
+                    sink.write("=\"")?;
+                }
+                write_escaped_attr(sink, uri)?;
+                sink.write("\"")?;
+            }
+
+            if is_apex && opts.mode == C14nMode::Inclusive && !inherited_xml_attrs.is_empty() {
+                for &(ns_uri, local, _, _) in &scratch.attrs {
+                    if ns_uri == XML_NAMESPACE {
+                        inherited_xml_attrs.remove(local);
+                    }
+                }
+                scratch.attrs.reserve(inherited_xml_attrs.len());
+                for (local, val) in inherited_xml_attrs.drain() {
+                    scratch.attrs.push((XML_NAMESPACE, local, "xml", val));
+                }
+            }
+            scratch
+                .attrs
+                .sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+            for &(_, local, prefix, val) in &scratch.attrs {
+                sink.write(" ")?;
+                if !prefix.is_empty() {
+                    sink.write(prefix)?;
+                    sink.write(":")?;
+                }
+                sink.write(local)?;
+                sink.write("=\"")?;
+                write_escaped_attr(sink, val)?;
+                sink.write("\"")?;
+            }
+            sink.write(">")?;
+
+            let children = if let Some((inject_id, text)) = opts.inject_text
+                && inject_id == node.id()
+            {
+                write_escaped_text(sink, text)?;
+                None
+            } else {
+                Some(node.children())
+            };
+            stack.push(Frame {
+                children,
+                qname,
+                in_scope_cp,
+                rendered_cp,
+            });
+        } else if node.is_text() {
+            write_escaped_text(sink, node.text().unwrap_or(""))?;
+        } else if node.is_comment() {
+            if opts.with_comments {
+                write_comment(sink, node.text().unwrap_or(""))?;
+            }
+        } else if let Some(pi) = node.pi() {
+            write_pi(sink, pi.target, pi.value)?;
         }
     }
 
@@ -940,6 +907,35 @@ mod tests {
         hegel::stateful::machine(ScopedNsMapMachine::default())
             .steps(80)
             .run(tc);
+    }
+
+    #[test]
+    fn wide_siblings_do_not_grow_the_traversal_stack() {
+        use super::{
+            BoundedVecSink, C14nBudget, C14nMode, C14nOptions, C14nWorkspace, PrefixList,
+            canonicalize,
+        };
+        use crate::xmldsig::dom::parse_xml;
+
+        let xml = format!("<r>{}</r>", "<a/><b/>".repeat(2048));
+        let doc = parse_xml(&xml, xml.len(), 4098, 2).unwrap();
+        let mut ws = C14nWorkspace::new();
+        let initial_capacity = ws.stack.capacity();
+        let opts = C14nOptions {
+            mode: C14nMode::Exclusive,
+            with_comments: false,
+            inclusive_prefixes: &PrefixList::empty(),
+            excluded: None,
+            include_doc_root_misc: false,
+            max_depth: 2,
+            inject_text: None,
+        };
+        let expected = format!("<r>{}</r>", "<a></a><b></b>".repeat(2048));
+        let mut budget = C14nBudget::new(expected.len());
+        let mut sink = BoundedVecSink::new(expected.len(), &mut budget);
+        canonicalize(&doc, doc.root_element(), &opts, &mut sink, &mut ws).unwrap();
+        assert_eq!(ws.stack.capacity(), initial_capacity);
+        assert_eq!(sink.into_vec(), expected.as_bytes());
     }
 
     #[test]
