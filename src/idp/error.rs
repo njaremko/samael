@@ -44,10 +44,11 @@ pub enum Error {
     /// The SP metadata `entityID` is missing, empty, or whitespace-only.
     #[error("SP metadata is missing an entityID")]
     MissingEntityId,
-    /// An SP or IdP entity ID exceeds the SAML 2.0 length limit.
+    /// An SP or IdP entity ID (`xs:anyURI`, counted after XML whitespace trimming) or an
+    /// entity-format `NameID` (`xs:string`, counted verbatim) exceeds the SAML 2.0 length limit.
     #[error("entity ID is {actual} characters; maximum is {max}")]
     EntityIdTooLong {
-        /// Character count of the trimmed entity ID.
+        /// Evaluated character count of the entity ID or entity-format `NameID`.
         actual: usize,
         /// Maximum permitted character count.
         max: usize,
@@ -110,6 +111,10 @@ pub enum Error {
     /// The builder can only emit an unqualified, plaintext `NameID`.
     #[error("response cannot fulfill a NameIDPolicy requiring EncryptedID or SPNameQualifier")]
     NameIdPolicyMismatch,
+    /// The returned subject `NameID` does not strongly match the requested `AuthnRequest`
+    /// `Subject` (Core §§3.3.4, 3.4.1.4).
+    #[error("response Subject NameID does not match the requested AuthnRequest Subject")]
+    SubjectMismatch,
     /// The returned class does not satisfy an exact authentication context request.
     #[error("response AuthnContextClassRef does not satisfy the exact RequestedAuthnContext")]
     AuthnContextMismatch,

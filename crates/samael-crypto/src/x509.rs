@@ -320,8 +320,9 @@ impl Certificate {
 
     /// Returns the signed DER `INTEGER` content octets of the certificate's serial number.
     ///
-    /// This includes any leading `0x00` sign-padding byte when the most significant bit of a
-    /// positive serial number is set, and may be up to 21 bytes on decode (RFC 5280 §4.1.2.2).
+    /// RFC 5280 §4.1.2.2 limits positive certificate serial numbers to at most 20 octets;
+    /// `x509-cert` tolerates up to 21 bytes on decode to accommodate a leading `0x00` DER
+    /// sign-padding byte when the most significant bit is set.
     #[must_use]
     pub fn serial_number_bytes(&self) -> Vec<u8> {
         self.parse_inner()
@@ -660,7 +661,8 @@ fn build_self_signed(
     };
     let extensions = build_self_signed_extensions()?;
 
-    // RFC 5280 §4.1.2.2: strictly positive integer in at most 20 octets, no leading zero octet.
+    // RFC 5280 §4.1.2.2 requires a strictly positive integer in at most 20 octets; clearing the
+    // MSB here also avoids a 21st DER sign-padding byte.
     let mut serial_bytes = [0u8; 20];
     rng.fill_bytes(&mut serial_bytes)?;
     serial_bytes[0] = (serial_bytes[0] & 0x7f) | 0x01;

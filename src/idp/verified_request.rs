@@ -961,7 +961,7 @@ impl RequestData {
         now: Timestamp,
     ) -> Result<ValidatedAuthnRequest, Error> {
         let req = &self.request;
-        if trim_xml_ws(&req.version) != "2.0" {
+        if req.version != "2.0" {
             return Err(Error::InvalidProtocolVersion(self.request.version));
         }
         if !is_valid_ncname(&req.id) {
@@ -1247,7 +1247,7 @@ mod test {
     }
 
     #[test]
-    fn test_validate_symmetric_clock_skew_and_version_trimming() {
+    fn test_validate_symmetric_clock_skew_and_strict_version() {
         let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
         let timing =
             TimingPolicy::new(SignedDuration::from_secs(60), SignedDuration::from_secs(30))
@@ -1255,14 +1255,13 @@ mod test {
         let dest = "https://idp.example.com/sso";
         let sp = sample_sp_metadata();
 
-        // Surrounding whitespace around version "2.0" is trimmed before comparison.
+        // SAML Version is xs:string and must match "2.0" verbatim (Core §§1.3.1, 4.1.2).
         let mut req_ws_ver = sample_verified_request(now);
         req_ws_ver.version = " 2.0 \n".to_owned();
-        assert!(
-            verified(req_ws_ver)
-                .validate_at(&sp, dest, timing, now)
-                .is_ok()
-        );
+        assert!(matches!(
+            verified(req_ws_ver).validate_at(&sp, dest, timing, now),
+            Err(Error::InvalidProtocolVersion(v)) if v == " 2.0 \n"
+        ));
 
         let mut req_bad_ver = sample_verified_request(now);
         req_bad_ver.version = "1.1".to_owned();

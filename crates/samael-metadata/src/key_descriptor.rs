@@ -52,6 +52,13 @@ impl KeyDescriptor {
 
 impl ToXml for KeyDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if let Some(key_use) = self.key_use.as_deref()
+            && !matches!(key_use, "signing" | "encryption")
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                r#"md:KeyDescriptor use must be "signing" or "encryption""#,
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         push_opt_attr(&mut root, "use", self.key_use.as_deref());
         writer.write_event(Event::Start(root))?;
@@ -68,8 +75,8 @@ impl ToXml for KeyDescriptor {
 
 #[cfg(test)]
 mod tests {
-    use crate::{EncryptionMethod, EntityDescriptor, sp_entity};
-    use samael_core::traits::{ToXml, assert_strict_namespaces, deserialize_xml};
+    use crate::{EncryptionMethod, EntityDescriptor, assert_unsupported_before_write, sp_entity};
+    use samael_core::traits::{ToXml, XmlWriteError, assert_strict_namespaces, deserialize_xml};
 
     use super::KeyDescriptor;
 
@@ -148,5 +155,33 @@ mod tests {
 
         let serialized = round_trip(parsed);
         assert_eq!(serialized.matches("<ds:X509Data>").count(), 2);
+    }
+
+    #[test]
+    fn key_use_validated_before_writing() {
+        let base = parse(
+            "<KeyDescriptor><KeyInfo><X509Data><X509Certificate>Q0VSVA==</X509Certificate></X509Data></KeyInfo></KeyDescriptor>",
+        );
+        for valid in [None, Some("signing"), Some("encryption")] {
+            let key = KeyDescriptor {
+                key_use: valid.map(str::to_owned),
+                ..base.clone()
+            };
+            round_trip(key);
+        }
+
+        for invalid in ["", "both", " signing ", "Signing"] {
+            let key = KeyDescriptor {
+                key_use: Some(invalid.to_owned()),
+                ..base.clone()
+            };
+            assert_unsupported_before_write(&key);
+            assert!(matches!(
+                key.to_xml(),
+                Err(XmlWriteError::UnsupportedContent(
+                    r#"md:KeyDescriptor use must be "signing" or "encryption""#
+                ))
+            ));
+        }
     }
 }

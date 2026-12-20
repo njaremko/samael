@@ -319,6 +319,7 @@ struct StartInfo<'de> {
     attrs_end: usize,
     arena_start: usize,
     is_nil: bool,
+    is_qname_type: bool,
 }
 
 enum RawEvent<'de> {
@@ -546,6 +547,38 @@ fn check_no_cdata_end(bytes: &[u8]) -> Result<(), ParseError> {
     } else {
         Ok(())
     }
+}
+
+// Preserve malformed or unbound names for validation on write, as for xsi:type.
+fn resolve_qname_into(ns_scope: &NsScope<'_>, raw: &str, out: &mut String) {
+    let trimmed = trim_xml_ws(raw);
+    let (prefix, local) = match trimmed.split_once(':') {
+        Some((prefix, local)) if is_valid_ncname(prefix) && is_valid_ncname(local) => {
+            (prefix, local)
+        }
+        None if is_valid_ncname(trimmed) => ("", trimmed),
+        _ => {
+            out.push_str(raw);
+            return;
+        }
+    };
+    let Some(binding) = ns_scope.get(prefix) else {
+        out.push_str(trimmed);
+        return;
+    };
+    match binding.kind {
+        NsKind::Xs => out.push_str("xs:"),
+        NsKind::Xsi => out.push_str("xsi:"),
+        NsKind::SamlAssertion => out.push_str("saml2:"),
+        NsKind::Xml => out.push_str("xml:"),
+        NsKind::Empty => {}
+        _ => {
+            out.push('{');
+            out.push_str(ns_scope.uri_of(binding.id));
+            out.push('}');
+        }
+    }
+    out.push_str(local);
 }
 
 fn xsi_nil_error() -> ParseError {
@@ -785,6 +818,7 @@ impl<'de> XmlDeserializer<'de> {
         let local = borrow_input_str(self.input, elem_local);
 
         let mut is_nil = false;
+        let mut is_qname_type = false;
         let check_expanded_dups = !extra_prefixed.is_empty();
         if check_expanded_dups {
             self.attr_scratch.clear();
@@ -837,63 +871,8 @@ impl<'de> XmlDeserializer<'de> {
                         ));
                     }
                     let start = self.attr_arena.len();
-                    if let Some((qprefix, qlocal)) = trimmed.split_once(':') {
-                        if is_valid_ncname(qprefix) && is_valid_ncname(qlocal) {
-                            match self.ns_scope.get(qprefix) {
-                                Some(qb) if qb.kind == NsKind::Xs => {
-                                    self.attr_arena.push_str("xs:");
-                                    self.attr_arena.push_str(qlocal);
-                                }
-                                Some(qb) if qb.kind == NsKind::Xsi => {
-                                    self.attr_arena.push_str("xsi:");
-                                    self.attr_arena.push_str(qlocal);
-                                }
-                                Some(qb) if qb.kind == NsKind::SamlAssertion => {
-                                    self.attr_arena.push_str("saml2:");
-                                    self.attr_arena.push_str(qlocal);
-                                }
-                                Some(qb) if qb.kind == NsKind::Xml => {
-                                    self.attr_arena.push_str("xml:");
-                                    self.attr_arena.push_str(qlocal);
-                                }
-                                Some(qb) => {
-                                    let uri = self.ns_scope.uri_of(qb.id);
-                                    self.attr_arena.push('{');
-                                    self.attr_arena.push_str(uri);
-                                    self.attr_arena.push('}');
-                                    self.attr_arena.push_str(qlocal);
-                                }
-                                None => self.attr_arena.push_str(trimmed),
-                            }
-                        } else {
-                            self.attr_arena.push_str(&raw);
-                        }
-                    } else if is_valid_ncname(trimmed) {
-                        match self.ns_scope.get("") {
-                            Some(qb) if qb.kind == NsKind::Xs => {
-                                self.attr_arena.push_str("xs:");
-                                self.attr_arena.push_str(trimmed);
-                            }
-                            Some(qb) if qb.kind == NsKind::Xsi => {
-                                self.attr_arena.push_str("xsi:");
-                                self.attr_arena.push_str(trimmed);
-                            }
-                            Some(qb) if qb.kind == NsKind::SamlAssertion => {
-                                self.attr_arena.push_str("saml2:");
-                                self.attr_arena.push_str(trimmed);
-                            }
-                            Some(qb) if qb.kind != NsKind::Empty => {
-                                let uri = self.ns_scope.uri_of(qb.id);
-                                self.attr_arena.push('{');
-                                self.attr_arena.push_str(uri);
-                                self.attr_arena.push('}');
-                                self.attr_arena.push_str(trimmed);
-                            }
-                            _ => self.attr_arena.push_str(trimmed),
-                        }
-                    } else {
-                        self.attr_arena.push_str(&raw);
-                    }
+                    resolve_qname_into(&self.ns_scope, &raw, &mut self.attr_arena);
+                    is_qname_type = &self.attr_arena[start..] == "xs:QName";
                     self.attrs_pool.push(ParsedAttr {
                         key: AttrKey::Static("@xsi:type"),
                         value: start..self.attr_arena.len(),
@@ -912,6 +891,7 @@ impl<'de> XmlDeserializer<'de> {
                 attrs_end,
                 arena_start,
                 is_nil,
+                is_qname_type,
             },
             elem_ns_id,
         ))
@@ -1034,13 +1014,41 @@ impl<'de> XmlDeserializer<'de> {
     }
 
     fn next_token(&mut self) -> Result<Token<'de>, ParseError> {
+        self.next_token_maybe_qname(false)
+    }
+
+    fn next_token_maybe_qname(&mut self, resolve_qname: bool) -> Result<Token<'de>, ParseError> {
         if let Some(raw) = self.pending_raw.take() {
             return Ok(self.emit_pending_raw(raw));
         }
         let mut in_text = false;
         let mut using_buf = false;
         loop {
-            let raw = match self.read_content_event()? {
+            let event = self.read_content_event()?;
+            // Resolve the complete text before lookahead changes the element's namespace scope.
+            if in_text
+                && resolve_qname
+                && matches!(
+                    event,
+                    RawEvent::Start(_) | RawEvent::Empty(_) | RawEvent::End | RawEvent::Eof
+                )
+            {
+                let text = if using_buf {
+                    self.text_buf.as_str()
+                } else {
+                    self.text_cow.as_ref()
+                };
+                if trim_xml_ws(text).starts_with('{') {
+                    return Err(ParseError::InvalidValue(
+                        "invalid XML QName in AttributeValue".to_owned(),
+                    ));
+                }
+                let mut resolved = String::new();
+                resolve_qname_into(&self.ns_scope, text, &mut resolved);
+                self.text_cow = Cow::Owned(resolved);
+                using_buf = false;
+            }
+            let raw = match event {
                 RawEvent::Text(text) => {
                     let content = text
                         .xml_content(XmlVersion::Implicit1_0)
@@ -1449,6 +1457,7 @@ impl<'de> de::Deserializer<'de> for ElementDeserializer<'_, 'de> {
             attrs_end: self.start.attrs_end,
             arena_start,
             is_nil: self.start.is_nil,
+            resolve_qname_text: name == "AttributeValue" && self.start.is_qname_type,
             pending_value: None,
             finished: false,
         };
@@ -1589,6 +1598,7 @@ struct ElementMapAccess<'a, 'de> {
     attrs_end: usize,
     arena_start: usize,
     is_nil: bool,
+    resolve_qname_text: bool,
     pending_value: Option<PendingValue<'de>>,
     finished: bool,
 }
@@ -1620,7 +1630,10 @@ impl<'de> de::MapAccess<'de> for ElementMapAccess<'_, 'de> {
             self.pending_value = None;
         }
         loop {
-            match self.de.next_token()? {
+            match self
+                .de
+                .next_token_maybe_qname(self.resolve_qname_text && !self.is_nil)?
+            {
                 Token::Text { whitespace_only } => {
                     if self.is_nil {
                         return Err(DeErr(xsi_nil_error()));

@@ -121,18 +121,19 @@ let signed_xml: String = req.to_signed_xml(&private_key_der)?;
 // After (0.1.0)
 use samael::prelude::*;
 
+// HTTP-Redirect binding:
 let redirect_sso = sp.idp_sso_url(Binding::HttpRedirect).ok_or("missing Redirect SSO URL")?;
 let redirect_req = sp.make_authn_request(redirect_sso)?;
 let url: String = redirect_req.redirect("relay")?;
 let signed_url: String = redirect_req.signed_redirect("relay", &key)?;
+let _sp_url: String = sp.redirect_authn_request(&redirect_req, "relay")?;
 
+// Or HTTP-POST binding (resolve `Binding::HttpPost` separately; retain `post_req.id` for ACS verification):
 let post_sso = sp.idp_sso_url(Binding::HttpPost).ok_or("missing POST SSO URL")?;
 let post_req = sp.make_authn_request(post_sso)?;
 let post: PostBinding = post_req.post("relay")?;
 let html: String = post.to_html_form();
 let signed_post: PostBinding = post_req.signed_post("relay", &creds)?;
-// Or use `ServiceProvider` helpers directly to reuse `signing_credentials`, `signature_policy`, and `authn_requests_signed`:
-let _sp_url: String = sp.redirect_authn_request(&redirect_req, "relay")?;
 let _sp_post: PostBinding = sp.post_authn_request(&post_req, "relay")?;
 let signed_xml: String = post_req.to_signed_xml(&creds)?;
 ```
@@ -152,8 +153,9 @@ let assertion = encrypted.decrypt(&key)?;
 // After (0.1.0)
 use samael::prelude::*;
 
+// Pass the ID of the outbound request you actually sent (e.g. `&redirect_req.id` or `&post_req.id`).
 let verified: VerifiedAssertion =
-    sp.parse_post_response(&encoded_b64, ExpectedRequest::One(&req.id))?;
+    sp.parse_post_response(&encoded_b64, ExpectedRequest::One(&redirect_req.id))?;
 let idp_init = sp.parse_xml_response(&xml, ExpectedRequest::IdpInitiated)?;
 
 // Persist `assertion_id()` until `replay_until()` to block replays.
@@ -246,7 +248,7 @@ let key_idx = verified.matched_key_index();
 
 ## 8. XML serialization, bounded parsing, and errors
 
-- **Streaming `ToXml`, `ToXmlDocument`, and `XmlWriter`:** Legacy `ToXml<'a>` (`TryFrom<Event>` / `to_string()`) is replaced by streaming `ToXml` (`write_xml`, `to_vec`, `to_xml`, `to_writer`) and `ToXmlDocument` (`write_xml_document`, `to_xml_document`, `to_writer_document`), returning `Result<_, XmlWriteError>`, validating XML 1.0 characters, and never emitting duplicate `<?xml ...?>` declarations. Writers take `&mut XmlWriter<W>` instead of `quick_xml::Writer<W>`, leaving zero `0.x` third-party types in the public API.
+- **Streaming `ToXml`, `ToXmlDocument`, and `XmlWriter`:** Legacy `ToXml<'a>` (`TryFrom<Event>` / `to_string()`) is replaced by streaming `ToXml` (`write_xml`, `to_vec`, `to_xml`, `to_writer`) and `ToXmlDocument` (`write_xml_document`, `to_xml_document`, `to_writer_document`), returning `Result<_, XmlWriteError>`, validating XML 1.0 characters, and never emitting duplicate `<?xml ...?>` declarations. Writers take `&mut XmlWriter<W>` instead of `quick_xml::Writer<W>`, leaving zero `0.x` third-party types in the documented public serialization API.
 - **Bounded parsing and `metadata::de` removal:** `samael::metadata::de` is removed. `FromStr` (`.parse()`) is unbounded and unified on `ParseError`. For untrusted XML, call `from_xml` (bounded at `DEFAULT_MAX_XML_BYTES`, 4 MiB) or `from_xml_with_max_bytes` on `EntityDescriptor`, `EntitiesDescriptor`, `EntityDescriptorType`, `Response`, `Assertion`, `AuthnRequest`, `LogoutRequest`, or `LogoutResponse` — or use `SpMetadata::from_xml`, `UnverifiedAuthnRequest::from_xml`, or `ServiceProvider`.
 - **Node, fragment, namespace, and signature-policy limits:** XML deserialization caps element count at `DEFAULT_MAX_XML_NODES` (`131_072`, returning `ParseError::MaxNodesExceeded { max }`), role descriptors at `MAX_ROLE_DESCRIPTORS_PER_ENTITY` (`64` per role kind), contact people at `MAX_CONTACT_PEOPLE_PER_ENTITY` (`64`), `SubjectConfirmation` elements at `MAX_SUBJECT_CONFIRMATIONS` (`32`), `AuthnStatement` elements at `MAX_AUTHN_STATEMENTS` (`64`), and `EncryptedKey` lists at `MAX_ENCRYPTED_KEYS` (`8`) per list during deserialization (`8` combined during decryption). Children without a namespace under bound-namespace parents, `remd`-namespaced elements, and cross-namespace known elements are treated as foreign during deserialization. ACS/SLO endpoints reject `#fragment` with `UrlError::FragmentNotAllowed` (redirect destinations still allow fragments). `SignaturePolicy::default()` enforces SHA-256+, `min_rsa_bits = 2048`, and Exclusive C14N 1.0 by default; `EcdsaSha224`, `DsaSha256`, and `Sha256RsaMGF1` are dropped, and `SignatureAlgorithm` adds `ALL` and `encoded_uri()`.
 - **Boxed metadata fields, iterative `Drop`, and schema/metadata updates:** `EntityDescriptorType::EntitiesDescriptor(Box<EntitiesDescriptor>)`, `EntityDescriptorType::EntityDescriptor(Box<EntityDescriptor>)`, `EntitiesDescriptor.signature`, `EntityDescriptor.{signature, organization, affiliation_descriptor}`, and all six role descriptors' `signature`, `extensions`, and `organization` fields are now boxed (`Option<Box<...>>`). `EntitiesDescriptor` and `StatusCode` implement iterative `Drop` (use `let mut d = EntitiesDescriptor::default();` with field assignment instead of `..Default::default()`). `EntitiesDescriptor::iter()` yields `(&EntityDescriptor, Option<Timestamp>)` depth-first (propagating ancestor `validUntil`); `EntityDescriptor.entity_id`, `Attribute.name`, `Response.status`, `StatusCode.value`, `SubjectConfirmation.method`, and `Logout{Request,Response}` required attributes are non-optional; `IdpSsoDescriptor.signature` changed from `Option<String>` to `Option<Box<Signature>>`; role descriptor `cache_duration` changed from `Option<usize>` to `Option<String>`; `Option<Vec<T>>` fields across metadata/schema are normalized to `Vec<T>`; `EncryptedAssertion.encrypted_keys` and `EncryptedKeyInfo.encrypted_keys` are `Vec<EncryptedKey>`; `EncryptedKeyInfo.ds` is removed; `RetrievalMethod` implements `Default`; `AttributeValue.value` distinguishes explicit `xsi:nil="true"` (`None`) from empty text (`Some("")`) and preserves custom `xsi:type` namespaces in Clark notation (`{uri}LocalName`); `NameIdFormat` uses `uri()`/`from_uri()` and renamed variants (`Unspecified`, `Transient`, `EmailAddress`, `Persistent`, `Entity`); `StatusDetail` exposes `has_elements: bool` instead of `content`; `LogoutRequest` requires a principal `NameID`; `AuthnContext` requires at least one of `AuthnContextClassRef`, `AuthnContextDecl`, or `AuthnContextDeclRef` and exposes `has_inline_decl: bool` (rejecting lossy serialization when `true`); and `SpConfig` exposes `post_authn_request{,_with_rng}` and `redirect_authn_request{,_with_rng}` alongside `ServiceProvider`.

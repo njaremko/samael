@@ -3382,7 +3382,7 @@ fn test_response_builder_xml_ws_only_and_cert_cap_const() {
     let idp = test_idp_from_fixtures();
     let now: Timestamp = "2027-01-15T12:00:00Z".parse().unwrap();
     let nbsp_attrs = [ResponseAttribute::new("\u{00A0}", "v")
-        .with_format("\u{00A0}")
+        .with_format("urn:example:\u{00A0}")
         .with_friendly_name("\u{00A0}")];
     let nbsp_params = AuthnResponseParams::new(
         "\u{00A0}",
@@ -3392,7 +3392,13 @@ fn test_response_builder_xml_ws_only_and_cert_cap_const() {
     )
     .session_index("\u{00A0}")
     .attributes(&nbsp_attrs);
-    assert!(idp.build_response_template_at(&nbsp_params, now).is_ok());
+    let nbsp_resp = idp.build_response_template_at(&nbsp_params, now).unwrap();
+    assert_eq!(
+        nbsp_resp.assertion.unwrap().attribute_statements[0].attributes[0]
+            .name_format
+            .as_deref(),
+        Some("urn:example:\u{00A0}")
+    );
 
     let nbsp_irt = AuthnResponseParams::new(
         "https://idp.example.com",
@@ -4283,4 +4289,203 @@ fn response_fulfills_name_id_policy_and_exact_class_refs() {
     let params = AuthnResponseParams::for_request(ISSUER, &validated, "alice@example.com")
         .name_id_format(email);
     idp.build_response_template_at(&params, now).unwrap();
+}
+
+#[test]
+fn test_for_request_enforces_subject_strong_matching() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let idp = test_idp_from_fixtures();
+    let sp = sp_metadata_with_certs(&[]);
+    let base_request = sample_redirect_authn_request_xml(now);
+    let validate = |body: &str| {
+        let xml = base_request.replace(
+            "</saml2p:AuthnRequest>",
+            &format!("{body}</saml2p:AuthnRequest>"),
+        );
+        UnverifiedAuthnRequest::from_xml(&xml)
+            .unwrap()
+            .validate_unsigned_at(&sp, DESTINATION, now)
+            .unwrap()
+    };
+    let email = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
+    let persistent = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
+
+    // Matching value + explicit format (including XML whitespace around requested Format) passes.
+    let validated = validate(&format!(
+        r#"<saml2:Subject><saml2:NameID Format=" {email} ">alice@example.com</saml2:NameID></saml2:Subject>"#
+    ));
+    let ok_params = AuthnResponseParams::for_request(ISSUER, &validated, "alice@example.com")
+        .name_id_format(email);
+    idp.build_response_template_at(&ok_params, now).unwrap();
+
+    // Wrong format (default unspecified or another URI) fails with SubjectMismatch.
+    let wrong_default_fmt =
+        AuthnResponseParams::for_request(ISSUER, &validated, "alice@example.com");
+    assert!(matches!(
+        idp.build_response_template_at(&wrong_default_fmt, now),
+        Err(Error::SubjectMismatch)
+    ));
+    let wrong_other_fmt = AuthnResponseParams::for_request(ISSUER, &validated, "alice@example.com")
+        .name_id_format(persistent);
+    assert!(matches!(
+        idp.build_response_template_at(&wrong_other_fmt, now),
+        Err(Error::SubjectMismatch)
+    ));
+
+    // Wrong value (including whitespace differences on xs:string) fails with SubjectMismatch.
+    for wrong_val in ["bob@example.com", " alice@example.com "] {
+        let params =
+            AuthnResponseParams::for_request(ISSUER, &validated, wrong_val).name_id_format(email);
+        assert!(matches!(
+            idp.build_response_template_at(&params, now),
+            Err(Error::SubjectMismatch)
+        ));
+    }
+
+    // Omitted NameID Format defaults to unspecified.
+    let omitted_fmt =
+        validate(r#"<saml2:Subject><saml2:NameID>alice</saml2:NameID></saml2:Subject>"#);
+    let omitted_ok = AuthnResponseParams::for_request(ISSUER, &omitted_fmt, "alice");
+    idp.build_response_template_at(&omitted_ok, now).unwrap();
+    let omitted_wrong_fmt =
+        AuthnResponseParams::for_request(ISSUER, &omitted_fmt, "alice").name_id_format(email);
+    assert!(matches!(
+        idp.build_response_template_at(&omitted_wrong_fmt, now),
+        Err(Error::SubjectMismatch)
+    ));
+
+    // Requested NameQualifier, SPNameQualifier, or SPProvidedID fails with SubjectMismatch.
+    for qual_attr in [
+        r#"NameQualifier="https://idp.example.com""#,
+        r#"SPNameQualifier="https://sp.example.com""#,
+        r#"SPProvidedID="sp-123""#,
+    ] {
+        let qualified = validate(&format!(
+            r#"<saml2:Subject><saml2:NameID Format="{email}" {qual_attr}>alice@example.com</saml2:NameID></saml2:Subject>"#
+        ));
+        let params = AuthnResponseParams::for_request(ISSUER, &qualified, "alice@example.com")
+            .name_id_format(email);
+        assert!(matches!(
+            idp.build_response_template_at(&params, now),
+            Err(Error::SubjectMismatch)
+        ));
+    }
+
+    // <Subject> without plaintext <NameID> (e.g. <EncryptedID> or empty) fails closed.
+    for no_name_id in [
+        r#"<saml2:Subject><saml2:EncryptedID><xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"/></saml2:EncryptedID></saml2:Subject>"#.to_owned(),
+        format!(
+            r#"<saml2:Subject><saml2:EncryptedID/></saml2:Subject><saml2p:NameIDPolicy Format="{persistent}"/>"#
+        ),
+        r#"<saml2:Subject/>"#.to_owned(),
+    ] {
+        let validated = validate(&no_name_id);
+        let params = AuthnResponseParams::for_request(ISSUER, &validated, "opaque-id")
+            .name_id_format(persistent);
+        assert!(matches!(
+            idp.build_response_template_at(&params, now),
+            Err(Error::SubjectMismatch)
+        ));
+    }
+
+    // NameIDPolicy requesting the SAME format (or unspecified) still enforces strong matching.
+    for same_or_unspec_policy in [email, DEFAULT_NAME_ID_FORMAT] {
+        let validated = validate(&format!(
+            r#"<saml2:Subject><saml2:NameID Format="{email}">alice@example.com</saml2:NameID></saml2:Subject>
+            <saml2p:NameIDPolicy Format="{same_or_unspec_policy}"/>"#
+        ));
+        let wrong_val = AuthnResponseParams::for_request(ISSUER, &validated, "bob@example.com")
+            .name_id_format(email);
+        assert!(matches!(
+            idp.build_response_template_at(&wrong_val, now),
+            Err(Error::SubjectMismatch)
+        ));
+    }
+
+    // NameIDPolicy requesting a DIFFERENT non-unspecified format permits the new format & value
+    // (Core §3.4.1.4 + E75), while still enforcing NameIdFormatMismatch if response format differs.
+    let different_policy = validate(&format!(
+        r#"<saml2:Subject><saml2:NameID Format="{email}">alice@example.com</saml2:NameID></saml2:Subject>
+        <saml2p:NameIDPolicy Format="{persistent}"/>"#
+    ));
+    let mismatch_policy =
+        AuthnResponseParams::for_request(ISSUER, &different_policy, "alice@example.com")
+            .name_id_format(email);
+    assert!(matches!(
+        idp.build_response_template_at(&mismatch_policy, now),
+        Err(Error::NameIdFormatMismatch)
+    ));
+    let changed_ok = AuthnResponseParams::for_request(ISSUER, &different_policy, "opaque-12345")
+        .name_id_format(persistent);
+    let built = idp.build_response_template_at(&changed_ok, now).unwrap();
+    let emitted_nid = built.assertion.unwrap().subject.unwrap().name_id.unwrap();
+    assert_eq!(emitted_nid.value, "opaque-12345");
+    assert_eq!(emitted_nid.format.as_deref(), Some(persistent));
+}
+
+#[test]
+fn test_response_attribute_format_validation_and_basic_xml_name() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let idp = test_idp_from_fixtures();
+    let basic = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
+    let uri_fmt = "urn:oasis:names:tc:SAML:2.0:attrname-format:uri";
+    let build_with = |attrs: &[ResponseAttribute<'_>]| {
+        let params = AuthnResponseParams::new(
+            ISSUER,
+            "https://sp.example.com",
+            "https://sp.example.com/acs",
+            "alice",
+        )
+        .attributes(attrs);
+        idp.build_response_template_at(&params, now)
+    };
+
+    // Relative URIs are rejected.
+    for bad_fmt in ["basic", "  basic  ", "/relative/format"] {
+        let attrs = [ResponseAttribute::new("email", "a@b.com").with_format(bad_fmt)];
+        assert!(matches!(
+            build_with(&attrs),
+            Err(Error::InvalidConfiguration(ref msg)) if msg.contains("absolute URI")
+        ));
+    }
+
+    // Padded absolute URI is trimmed on emit.
+    let padded_uri = format!("  {uri_fmt}\n ");
+    let padded_attrs = [ResponseAttribute::new("first name", "Alice").with_format(&padded_uri)];
+    let built = build_with(&padded_attrs).unwrap();
+    let emitted = &built.assertion.unwrap().attribute_statements[0].attributes[0];
+    assert_eq!(emitted.name, "first name");
+    assert_eq!(emitted.name_format.as_deref(), Some(uri_fmt));
+
+    // Valid xs:Name values (including "a:b") succeed with attrname-format:basic (even padded).
+    let padded_basic = format!(" {basic} ");
+    for valid_name in ["email", "a:b", "_uid"] {
+        let attrs = [ResponseAttribute::new(valid_name, "v").with_format(&padded_basic)];
+        let built = build_with(&attrs).unwrap();
+        let emitted = &built.assertion.unwrap().attribute_statements[0].attributes[0];
+        assert_eq!(emitted.name, valid_name);
+        assert_eq!(emitted.name_format.as_deref(), Some(basic));
+    }
+
+    // Invalid xs:Name values fail with attrname-format:basic (including padded format URI).
+    for invalid_name in ["first name", "1role", "-bad"] {
+        for fmt in [
+            basic,
+            "  urn:oasis:names:tc:SAML:2.0:attrname-format:basic\t",
+        ] {
+            let attrs = [ResponseAttribute::new(invalid_name, "v").with_format(fmt)];
+            assert!(matches!(
+                build_with(&attrs),
+                Err(Error::InvalidConfiguration(ref msg)) if msg.contains("XML Name")
+            ));
+        }
+    }
+
+    // Non-XML-Name attribute names remain allowed with omitted format or uri format.
+    for non_xml_name in ["first name", "1role"] {
+        let omitted = [ResponseAttribute::new(non_xml_name, "v")];
+        build_with(&omitted).unwrap();
+        let with_uri = [ResponseAttribute::new(non_xml_name, "v").with_format(uri_fmt)];
+        build_with(&with_uri).unwrap();
+    }
 }

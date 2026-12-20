@@ -6099,3 +6099,73 @@ fn test_sp_config_post_and_redirect_authn_request() {
         Err(Error::InvalidPostRelayState)
     ));
 }
+
+#[test]
+fn test_padded_protocol_version_rejected() {
+    let sp = base_sp();
+    let now = ts("2025-03-04T21:05:00Z");
+    let active = sp.active_idp_certs_at(now).unwrap();
+    let outer = Some((0, idp_cert()));
+
+    let valid_assertion = sample_assertion_xml(
+        "a-ver",
+        "2025-03-04T21:05:00Z",
+        None,
+        &default_conditions_xml(),
+        default_authn_statement_xml(),
+    );
+
+    // Padded Response Version=" 2.0 " -> rejected (Core §§1.3.1, 4.1.2).
+    let padded_resp_xml = sample_response_xml(
+        "r-ver",
+        "2025-03-04T21:05:00Z",
+        Some(SP_ACS_URL),
+        None,
+        &valid_assertion,
+    )
+    .replacen(r#"Version="2.0""#, r#"Version=" 2.0 ""#, 1);
+    let padded_resp: Response = padded_resp_xml.parse().unwrap();
+    assert_eq!(padded_resp.version, " 2.0 ");
+    assert!(matches!(
+        sp.validate_parsed_response_at(
+            padded_resp,
+            outer.clone(),
+            false,
+            &active,
+            ExpectedRequest::IdpInitiated,
+            now
+        ),
+        Err(Error::InvalidProtocolVersion { ref version }) if version == " 2.0 "
+    ));
+
+    // Padded Assertion Version=" 2.0 " -> rejected (Core §§1.3.1, 4.1.3).
+    let padded_assertion_xml =
+        valid_assertion.replacen(r#"Version="2.0""#, r#"Version=" 2.0 ""#, 1);
+    let padded_assertion: Assertion = padded_assertion_xml.parse().unwrap();
+    assert_eq!(padded_assertion.version, " 2.0 ");
+    assert!(matches!(
+        sp.validate_assertion_at(&padded_assertion, ExpectedRequest::IdpInitiated, now),
+        Err(Error::InvalidProtocolVersion { ref version }) if version == " 2.0 "
+    ));
+
+    let resp_with_padded_assertion: Response = sample_response_xml(
+        "r-ver-inner",
+        "2025-03-04T21:05:00Z",
+        Some(SP_ACS_URL),
+        None,
+        &padded_assertion_xml,
+    )
+    .parse()
+    .unwrap();
+    assert!(matches!(
+        sp.validate_parsed_response_at(
+            resp_with_padded_assertion,
+            outer,
+            false,
+            &active,
+            ExpectedRequest::IdpInitiated,
+            now
+        ),
+        Err(Error::InvalidProtocolVersion { ref version }) if version == " 2.0 "
+    ));
+}

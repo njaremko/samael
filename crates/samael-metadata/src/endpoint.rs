@@ -25,7 +25,13 @@ impl Endpoint {
         &self,
         writer: &mut XmlWriter<W>,
         element_name: &str,
+        allow_response_location: bool,
     ) -> Result<(), XmlWriteError> {
+        if !allow_response_location && self.response_location.is_some() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint",
+            ));
+        }
         let mut root = BytesStart::new(element_name);
         push_xml_attr(&mut root, "Binding", &self.binding);
         push_xml_attr(&mut root, "Location", &self.location);
@@ -65,7 +71,13 @@ impl IndexedEndpoint {
         &self,
         writer: &mut XmlWriter<W>,
         element_name: &str,
+        allow_response_location: bool,
     ) -> Result<(), XmlWriteError> {
+        if !allow_response_location && self.response_location.is_some() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint",
+            ));
+        }
         let mut root = BytesStart::new(element_name);
         push_xml_attr(&mut root, "Binding", &self.binding);
         push_xml_attr(&mut root, "Location", &self.location);

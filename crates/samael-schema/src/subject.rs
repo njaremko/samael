@@ -6,8 +6,8 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::ns::SAML_ASSERTION_NS;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
-    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_timestamp_attr, push_xml_attr,
-    set_unique_field, write_all, write_opt, write_xml_text,
+    ToXml, XmlWriteError, XmlWriter, is_valid_ncname, push_opt_attr, push_opt_timestamp_attr,
+    push_xml_attr, set_unique_field, write_all, write_opt, write_xml_text,
 };
 use samael_core::{define_field_enum, impl_xml_struct_deserialize};
 use serde::{Deserialize, Deserializer, de};
@@ -213,9 +213,18 @@ impl<'de> Deserialize<'de> for SubjectConfirmationData {
 
 impl ToXml for SubjectConfirmationData {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self
+            .in_response_to
+            .as_deref()
+            .is_some_and(|irt| !is_valid_ncname(irt))
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "SubjectConfirmationData InResponseTo must be a valid XML NCName",
+            ));
+        }
         let mut root = BytesStart::new(SUBJECT_CONFIRMATION_DATA_NAME);
-        push_opt_timestamp_attr(&mut root, "NotBefore", self.not_before);
-        push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after);
+        push_opt_timestamp_attr(&mut root, "NotBefore", self.not_before)?;
+        push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after)?;
         push_opt_attr(&mut root, "Recipient", self.recipient.as_deref());
         push_opt_attr(&mut root, "InResponseTo", self.in_response_to.as_deref());
         push_opt_attr(&mut root, "Address", self.address.as_deref());

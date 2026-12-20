@@ -6,11 +6,12 @@ pub use samael_core::encryption::{EncryptionMethod, Mgf};
 use samael_core::key_info::KeyInfo;
 use samael_core::ns::{
     DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, SAML_ASSERTION_NS, XML_ENC_NS,
+    XMLENC_ELEMENT_TYPE,
 };
 use samael_core::traits::{
     IgnoredElement, ParseError, ToXml, XmlWriteError, XmlWriter,
     deserialize_xml_strict_root_with_limits, push_opt_attr, push_xml_attr, set_unique_field,
-    write_all, write_opt, write_text_element,
+    trim_xml_ws, write_all, write_opt, write_text_element,
 };
 use samael_core::{define_field_enum, impl_xml_struct_deserialize};
 use serde::{Deserialize, Deserializer, de};
@@ -175,6 +176,16 @@ impl ToXml for EncryptedAssertion {
                 "EncryptedAssertion requires EncryptedData",
             ));
         };
+        if data
+            .ty
+            .as_deref()
+            .is_some_and(|ty| trim_xml_ws(ty) != XMLENC_ELEMENT_TYPE)
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "EncryptedAssertion EncryptedData Type must be \
+                 http://www.w3.org/2001/04/xmlenc#Element",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
 

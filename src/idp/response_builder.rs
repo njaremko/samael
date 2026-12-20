@@ -5,7 +5,7 @@ use samael_core::ns::{
     NAMEID_FORMAT_TRANSIENT, SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER,
 };
 use samael_core::timing::truncate_millis;
-use samael_core::traits::{is_valid_ncname, trim_xml_ws};
+use samael_core::traits::{is_valid_ncname, is_valid_xml_name, trim_xml_ws};
 use samael_core::url::{has_uri_scheme, validate_http_endpoint_url};
 use samael_crypto::{
     EntropySource, SigningCredentials, gen_saml_assertion_id_with_rng,
@@ -33,6 +33,8 @@ pub const DEFAULT_AUTHN_CONTEXT_CLASS_REF: &str =
 
 /// Default assertion and subject-confirmation validity lifetime (5 minutes).
 pub const DEFAULT_RESPONSE_VALIDITY: SignedDuration = SignedDuration::from_secs(300);
+
+const ATTRNAME_FORMAT_BASIC: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AttributeValues<'a> {
@@ -193,6 +195,7 @@ pub struct AuthnResponseParams<'a> {
     /// Elements to sign. See [`Self::signing()`] for metadata defaults.
     pub signing: ResponseSigning,
     requested_name_id_policy: Option<&'a NameIdPolicy>,
+    requested_subject: Option<&'a Subject>,
     exact_authn_context_refs: Option<&'a AuthnContextRefs>,
 }
 
@@ -222,6 +225,7 @@ impl<'a> AuthnResponseParams<'a> {
             authn_instant: None,
             signing: ResponseSigning::Response,
             requested_name_id_policy: None,
+            requested_subject: None,
             exact_authn_context_refs: None,
         }
     }
@@ -233,6 +237,12 @@ impl<'a> AuthnResponseParams<'a> {
     ///
     /// The builder enforces a requested non-`unspecified` NameID format. It cannot issue
     /// an `EncryptedID` or honor an `SPNameQualifier`.
+    ///
+    /// If the request specifies a `Subject`, the returned `NameID` must strongly match the
+    /// requested `NameID` (Core §§3.3.4, 3.4.1.4) unless `NameIDPolicy` requests a different
+    /// specific format; requests whose `Subject` lacks a plaintext `NameID` or specifies
+    /// `NameQualifier`, `SPNameQualifier`, or `SPProvidedID` are rejected with
+    /// [`Error::SubjectMismatch`].
     ///
     /// An exact comparison (including omitted `Comparison`) requires a matching class
     /// reference. The builder cannot satisfy exact declaration references (Core §3.3.2.2.1).
@@ -255,6 +265,7 @@ impl<'a> AuthnResponseParams<'a> {
         .in_response_to(validated.request_id())
         .signing(ResponseSigning::for_sp(validated.wants_assertions_signed));
         params.requested_name_id_policy = validated.name_id_policy();
+        params.requested_subject = validated.request().subject.as_ref();
         if let Some(context) = validated.requested_authn_context()
             && matches!(
                 context.comparison,
@@ -373,14 +384,39 @@ impl<'a> AuthnResponseParams<'a> {
     fn validate_name_id(&self) -> Result<(), Error> {
         let format = self.name_id_format;
         assert!(format == trim_xml_ws(format) && has_uri_scheme(format));
-        if let Some(policy) = self.requested_name_id_policy {
+        let policy_format = if let Some(policy) = self.requested_name_id_policy {
             let requested = policy.format.as_deref().map(trim_xml_ws);
             // We emit only plaintext NameID and cannot authorize affiliations (Core §3.4.1.1, E15).
             if requested == Some(NAMEID_FORMAT_ENCRYPTED) || policy.sp_name_qualifier.is_some() {
                 return Err(Error::NameIdPolicyMismatch);
             }
-            if requested.is_some_and(|f| f != DEFAULT_NAME_ID_FORMAT && f != format) {
+            let specific = requested.filter(|&f| f != DEFAULT_NAME_ID_FORMAT);
+            if specific.is_some_and(|f| f != format) {
                 return Err(Error::NameIdFormatMismatch);
+            }
+            specific
+        } else {
+            None
+        };
+        if let Some(subject) = self.requested_subject {
+            let Some(req_nid) = subject.name_id.as_ref() else {
+                return Err(Error::SubjectMismatch);
+            };
+            let req_format = req_nid
+                .format
+                .as_deref()
+                .map(trim_xml_ws)
+                .unwrap_or(DEFAULT_NAME_ID_FORMAT);
+            // Core §3.4.1.4 + Errata E75: a NameIDPolicy requesting a different specific format
+            // permits a format/value change (verified above); otherwise enforce strong matching
+            // (Core §3.3.4) against our unqualified NameID output.
+            if !policy_format.is_some_and(|pf| pf != req_format) {
+                let unqualified = req_nid.name_qualifier.is_none()
+                    && req_nid.sp_name_qualifier.is_none()
+                    && req_nid.sp_provided_id.is_none();
+                if self.subject_name_id != req_nid.value || format != req_format || !unqualified {
+                    return Err(Error::SubjectMismatch);
+                }
             }
         }
         if format == NAMEID_FORMAT_ENCRYPTED {
@@ -439,7 +475,7 @@ fn build_attributes(attributes: &[ResponseAttribute<'_>]) -> Vec<Attribute> {
         .map(|attr| Attribute {
             friendly_name: attr.friendly_name.map(str::to_owned),
             name: attr.name.to_owned(),
-            name_format: attr.format.map(str::to_owned),
+            name_format: attr.format.map(|f| trim_xml_ws(f).to_owned()),
             values: attr
                 .values()
                 .iter()
@@ -560,16 +596,37 @@ pub(crate) fn build_response_template(
         ));
     }
     for attr in params.attributes {
-        for (field, value) in [
-            ("name", Some(attr.name())),
-            ("format", attr.format()),
-            ("friendly_name", attr.friendly_name()),
-        ] {
-            if value.is_some_and(|s| trim_xml_ws(s).is_empty()) {
+        if trim_xml_ws(attr.name()).is_empty() {
+            return Err(Error::InvalidConfiguration(
+                "response attribute name must not be empty".to_owned(),
+            ));
+        }
+        if let Some(raw_format) = attr.format() {
+            let format = trim_xml_ws(raw_format);
+            if format.is_empty() {
+                return Err(Error::InvalidConfiguration(
+                    "response attribute format must not be empty".to_owned(),
+                ));
+            }
+            if !has_uri_scheme(format) {
                 return Err(Error::InvalidConfiguration(format!(
-                    "response attribute {field} must not be empty"
+                    "response attribute format must be an absolute URI: {format}"
                 )));
             }
+            if format == ATTRNAME_FORMAT_BASIC && !is_valid_xml_name(attr.name()) {
+                return Err(Error::InvalidConfiguration(format!(
+                    "basic-format response attribute name must be a valid XML Name: {}",
+                    attr.name()
+                )));
+            }
+        }
+        if attr
+            .friendly_name()
+            .is_some_and(|s| trim_xml_ws(s).is_empty())
+        {
+            return Err(Error::InvalidConfiguration(
+                "response attribute friendly_name must not be empty".to_owned(),
+            ));
         }
     }
     if params.authn_instant.is_some_and(|instant| instant > now) {

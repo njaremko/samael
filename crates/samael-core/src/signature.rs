@@ -419,7 +419,8 @@ pub struct Reference {
     /// Child `<ds:DigestMethod>` identifying the digest algorithm.
     #[serde(rename = "DigestMethod")]
     pub digest_method: DigestMethod,
-    /// Optional child `<ds:DigestValue>` holding the computed base64 digest.
+    /// Child `<ds:DigestValue>` is required when serializing. Unsigned templates use
+    /// `Some(DigestValue { base64_content: None })` to emit an empty element.
     #[serde(rename = "DigestValue")]
     pub digest_value: Option<DigestValue>,
 
@@ -436,6 +437,12 @@ pub struct Reference {
 
 impl ToXml for Reference {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let digest_value = self
+            .digest_value
+            .as_ref()
+            .ok_or(XmlWriteError::UnsupportedContent(
+                "ds:Reference requires DigestValue",
+            ))?;
         let mut root = BytesStart::new(REFERENCE_NAME);
         push_opt_attr(&mut root, "Id", self.id.as_deref());
         push_opt_attr(&mut root, "URI", self.uri.as_deref());
@@ -444,7 +451,7 @@ impl ToXml for Reference {
 
         write_opt(writer, self.transforms.as_ref())?;
         self.digest_method.write_xml(writer)?;
-        write_opt(writer, self.digest_value.as_ref())?;
+        digest_value.write_xml(writer)?;
 
         writer.write_event(Event::End(BytesEnd::new(REFERENCE_NAME)))
     }
@@ -454,6 +461,29 @@ impl ToXml for Reference {
 mod test {
     use super::*;
     use crate::traits::{ParseError, assert_strict_namespaces, deserialize_xml};
+
+    #[test]
+    fn reference_requires_digest_value_but_accepts_unsigned_template() {
+        let mut signature = Signature::template(
+            "req-1",
+            b"cert",
+            SignatureAlgorithm::RsaSha256,
+            DigestAlgorithm::Sha256,
+        );
+        let reference = &mut signature.signed_info.references[0];
+        let xml = reference.to_xml().unwrap();
+        assert!(xml.contains("<ds:DigestValue></ds:DigestValue>"));
+
+        reference.digest_value = None;
+        let mut writer = XmlWriter::new(Vec::new());
+        assert!(matches!(
+            reference.write_xml(&mut writer),
+            Err(XmlWriteError::UnsupportedContent(
+                "ds:Reference requires DigestValue"
+            ))
+        ));
+        assert!(writer.into_inner().is_empty());
+    }
 
     #[test]
     pub fn test_signature_deserialization() -> Result<(), Box<dyn std::error::Error>> {

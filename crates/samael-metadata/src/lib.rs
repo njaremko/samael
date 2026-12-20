@@ -41,7 +41,7 @@ use samael_core::attribute::Attribute;
 use samael_core::ns::{MAX_ENTITY_ID_CHARS, NAMEID_FORMAT_ENTITY};
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    non_empty_trimmed, push_opt_attr, push_opt_bool_attr, push_opt_timestamp_attr,
+    is_valid_ncname, non_empty_trimmed, push_opt_attr, push_opt_bool_attr, push_opt_timestamp_attr,
     supports_saml2_protocol, trim_xml_ws, write_all, write_opt, write_text_elements,
 };
 use serde::Deserialize;
@@ -198,6 +198,17 @@ fn check_entity_id(id: &str) -> Result<(), XmlWriteError> {
     Ok(())
 }
 
+pub(crate) fn check_opt_id(id: Option<&str>) -> Result<(), XmlWriteError> {
+    if let Some(id) = id
+        && !is_valid_ncname(id)
+    {
+        return Err(XmlWriteError::UnsupportedContent(
+            "metadata ID must be a valid XML NCName",
+        ));
+    }
+    Ok(())
+}
+
 fn check_unique_indices(indices: impl ExactSizeIterator<Item = u16>) -> Result<(), XmlWriteError> {
     let duplicate = XmlWriteError::UnsupportedContent("duplicate index for the same service type");
     if indices.len() > usize::from(u16::MAX) + 1 {
@@ -235,8 +246,9 @@ pub(crate) fn push_role_descriptor_attrs(
             "role descriptors require a non-empty protocolSupportEnumeration",
         ));
     }
+    check_opt_id(id)?;
     push_opt_attr(root, "ID", id);
-    push_opt_timestamp_attr(root, "validUntil", valid_until);
+    push_opt_timestamp_attr(root, "validUntil", valid_until)?;
     push_opt_attr(root, "cacheDuration", cache_duration);
     push_opt_attr(
         root,
@@ -270,13 +282,13 @@ pub(crate) fn write_sso_descriptor_children<W: Write>(
     name_id_formats: &[String],
 ) -> Result<(), XmlWriteError> {
     for service in artifact_resolution_services {
-        service.write_xml_as(writer, "md:ArtifactResolutionService")?;
+        service.write_xml_as(writer, "md:ArtifactResolutionService", false)?;
     }
     for service in single_logout_services {
-        service.write_xml_as(writer, "md:SingleLogoutService")?;
+        service.write_xml_as(writer, "md:SingleLogoutService", true)?;
     }
     for service in manage_name_id_services {
-        service.write_xml_as(writer, "md:ManageNameIDService")?;
+        service.write_xml_as(writer, "md:ManageNameIDService", true)?;
     }
     write_text_elements(writer, "md:NameIDFormat", name_id_formats)
 }
@@ -600,13 +612,13 @@ write_role_descriptor_xml!(
             &this.name_id_formats,
         )?;
         for service in &this.single_sign_on_services {
-            service.write_xml_as(writer, "md:SingleSignOnService")?;
+            service.write_xml_as(writer, "md:SingleSignOnService", false)?;
         }
         for service in &this.name_id_mapping_services {
-            service.write_xml_as(writer, "md:NameIDMappingService")?;
+            service.write_xml_as(writer, "md:NameIDMappingService", false)?;
         }
         for service in &this.assertion_id_request_services {
-            service.write_xml_as(writer, "md:AssertionIDRequestService")?;
+            service.write_xml_as(writer, "md:AssertionIDRequestService", true)?;
         }
         write_text_elements(
             writer,
@@ -666,10 +678,10 @@ write_role_descriptor_xml!(
     required: authn_query_services => "md:AuthnQueryService",
     children: |this, writer| {
         for service in &this.authn_query_services {
-            service.write_xml_as(writer, "md:AuthnQueryService")?;
+            service.write_xml_as(writer, "md:AuthnQueryService", true)?;
         }
         for service in &this.assertion_id_request_services {
-            service.write_xml_as(writer, "md:AssertionIDRequestService")?;
+            service.write_xml_as(writer, "md:AssertionIDRequestService", true)?;
         }
         write_text_elements(writer, "md:NameIDFormat", &this.name_id_formats)?;
     },
@@ -730,10 +742,10 @@ write_role_descriptor_xml!(
     required: attribute_services => "md:AttributeService",
     children: |this, writer| {
         for service in &this.attribute_services {
-            service.write_xml_as(writer, "md:AttributeService")?;
+            service.write_xml_as(writer, "md:AttributeService", true)?;
         }
         for service in &this.assertion_id_request_services {
-            service.write_xml_as(writer, "md:AssertionIDRequestService")?;
+            service.write_xml_as(writer, "md:AssertionIDRequestService", true)?;
         }
         write_text_elements(writer, "md:NameIDFormat", &this.name_id_formats)?;
         write_text_elements(
@@ -794,10 +806,10 @@ write_role_descriptor_xml!(
     required: authz_services => "md:AuthzService",
     children: |this, writer| {
         for service in &this.authz_services {
-            service.write_xml_as(writer, "md:AuthzService")?;
+            service.write_xml_as(writer, "md:AuthzService", true)?;
         }
         for service in &this.assertion_id_request_services {
-            service.write_xml_as(writer, "md:AssertionIDRequestService")?;
+            service.write_xml_as(writer, "md:AssertionIDRequestService", true)?;
         }
         write_text_elements(writer, "md:NameIDFormat", &this.name_id_formats)?;
     },
@@ -1186,5 +1198,124 @@ mod tests {
                 "abstract md:RoleDescriptor cannot be serialized without a concrete xsi:type"
             ))
         ));
+    }
+
+    #[test]
+    fn response_location_rejected_on_forbidden_endpoints_and_allowed_elsewhere() {
+        let endpoint_with_resp = Endpoint {
+            binding: HTTP_POST_BINDING.to_owned(),
+            location: "https://example.org/endpoint".to_owned(),
+            response_location: Some("https://example.org/response".to_owned()),
+        };
+        let indexed_with_resp = IndexedEndpoint {
+            binding: HTTP_POST_BINDING.to_owned(),
+            location: "https://example.org/indexed".to_owned(),
+            response_location: Some("https://example.org/indexed/response".to_owned()),
+            ..IndexedEndpoint::default()
+        };
+
+        // Direct endpoint writes fail before emitting Event::Start.
+        let mut buf = Vec::new();
+        let mut writer = XmlWriter::new(&mut buf);
+        assert!(matches!(
+            endpoint_with_resp.write_xml_as(&mut writer, "md:SingleSignOnService", false),
+            Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint"
+            ))
+        ));
+        assert!(buf.is_empty());
+
+        let mut indexed_buf = Vec::new();
+        let mut indexed_writer = XmlWriter::new(&mut indexed_buf);
+        assert!(matches!(
+            indexed_with_resp.write_xml_as(
+                &mut indexed_writer,
+                "md:ArtifactResolutionService",
+                false
+            ),
+            Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint"
+            ))
+        ));
+        assert!(indexed_buf.is_empty());
+
+        let base_idp = IdpSsoDescriptor {
+            protocol_support_enumeration: Some(samael_core::ns::SAML_PROTOCOL_NS.to_owned()),
+            single_sign_on_services: vec![Endpoint {
+                binding: HTTP_POST_BINDING.to_owned(),
+                location: "https://idp.example.org/sso".to_owned(),
+                response_location: None,
+            }],
+            ..IdpSsoDescriptor::default()
+        };
+
+        // Forbidden on ArtifactResolutionService, SingleSignOnService, NameIDMappingService.
+        let bad_ars_idp = IdpSsoDescriptor {
+            artifact_resolution_services: vec![indexed_with_resp.clone()],
+            ..base_idp.clone()
+        };
+        assert!(matches!(
+            bad_ars_idp.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint"
+            ))
+        ));
+
+        let bad_sso = IdpSsoDescriptor {
+            single_sign_on_services: vec![endpoint_with_resp.clone()],
+            ..base_idp.clone()
+        };
+        assert!(matches!(
+            bad_sso.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint"
+            ))
+        ));
+
+        let bad_nim = IdpSsoDescriptor {
+            name_id_mapping_services: vec![endpoint_with_resp.clone()],
+            ..base_idp.clone()
+        };
+        assert!(matches!(
+            bad_nim.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint"
+            ))
+        ));
+
+        // Also forbidden on SPSSODescriptor ArtifactResolutionService.
+        let mut sp = sp_entity("urn:sp").sp_sso_descriptors.remove(0);
+        let mut bad_ars_sp = sp.clone();
+        bad_ars_sp
+            .artifact_resolution_services
+            .push(indexed_with_resp.clone());
+        assert!(matches!(
+            bad_ars_sp.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ResponseLocation is forbidden on this metadata endpoint"
+            ))
+        ));
+
+        // Allowed on SingleLogoutService, ManageNameIDService, AssertionIDRequestService, and ACS.
+        let allowed_idp = IdpSsoDescriptor {
+            single_logout_services: vec![endpoint_with_resp.clone()],
+            manage_name_id_services: vec![endpoint_with_resp.clone()],
+            assertion_id_request_services: vec![endpoint_with_resp.clone()],
+            ..base_idp
+        };
+        let idp_xml = allowed_idp.to_xml().unwrap();
+        assert_eq!(
+            idp_xml
+                .matches(r#"ResponseLocation="https://example.org/response""#)
+                .count(),
+            3
+        );
+
+        sp.single_logout_services.push(endpoint_with_resp.clone());
+        sp.manage_name_id_services.push(endpoint_with_resp);
+        sp.assertion_consumer_services = vec![indexed_with_resp];
+        let sp_xml = sp.to_xml().unwrap();
+        assert!(sp_xml.contains(r#"ResponseLocation="https://example.org/response""#));
+        assert!(sp_xml.contains(r#"ResponseLocation="https://example.org/indexed/response""#));
     }
 }

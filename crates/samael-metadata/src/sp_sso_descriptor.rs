@@ -90,7 +90,7 @@ write_role_descriptor_xml!(
             &this.name_id_formats,
         )?;
         for service in &this.assertion_consumer_services {
-            service.write_xml_as(writer, "md:AssertionConsumerService")?;
+            service.write_xml_as(writer, "md:AssertionConsumerService", true)?;
         }
         write_all(writer, &this.attribute_consuming_services)?;
     },

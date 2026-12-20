@@ -9,7 +9,7 @@ use samael_core::traits::{
     write_all, write_opt, write_text_elements,
 };
 
-use crate::{KeyDescriptor, check_entity_id};
+use crate::{KeyDescriptor, check_entity_id, check_opt_id};
 
 const NAME: &str = "md:AffiliationDescriptor";
 
@@ -60,6 +60,7 @@ impl ToXml for AffiliationDescriptor {
                     "md:AffiliationDescriptor requires affiliationOwnerID",
                 ))?;
         check_entity_id(owner)?;
+        check_opt_id(self.id.as_deref())?;
         if self.affiliate_members.is_empty() {
             return Err(XmlWriteError::UnsupportedContent(
                 "md:AffiliationDescriptor requires at least one AffiliateMember",
@@ -71,7 +72,7 @@ impl ToXml for AffiliationDescriptor {
         let mut root = BytesStart::new(NAME);
         push_xml_attr(&mut root, "affiliationOwnerID", owner);
         push_opt_attr(&mut root, "ID", self.id.as_deref());
-        push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until);
+        push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until)?;
         push_opt_attr(&mut root, "cacheDuration", self.cache_duration.as_deref());
         writer.write_event(Event::Start(root))?;
 

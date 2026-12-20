@@ -20,7 +20,7 @@ use serde::{Deserialize, Deserializer};
 use crate::{
     AffiliationDescriptor, AttributeAuthorityDescriptor, AuthnAuthorityDescriptor, ContactPerson,
     Endpoint, IdpSsoDescriptor, Organization, PdpDescriptor, RoleDescriptor, SpSsoDescriptor,
-    check_entity_id,
+    check_entity_id, check_opt_id,
 };
 
 /// Maximum permitted nesting depth of `<EntitiesDescriptor>` elements.
@@ -112,8 +112,9 @@ const ENTITIES_DESCRIPTOR_NAME: &str = "md:EntitiesDescriptor";
 
 /// SAML 2.0 `<md:EntitiesDescriptor>` aggregate containing entity or nested entities descriptors.
 ///
-/// For a standalone document root, SAML Metadata §§2.3.1–2.3.2 recommend setting
-/// `validUntil` or `cacheDuration`. Both are optional when serializing.
+/// SAML Metadata §§2.3.1–2.3.2 require at least one of `validUntil` or `cacheDuration` on the
+/// root element of a metadata document. This serializer deliberately leaves both optional to
+/// support nested descriptors and partial fixtures.
 ///
 /// # Note
 ///
@@ -158,13 +159,14 @@ impl EntitiesDescriptor {
                 "md:EntitiesDescriptor requires at least one descriptor",
             ));
         }
+        check_opt_id(self.id.as_deref())?;
         let mut root = BytesStart::new(ENTITIES_DESCRIPTOR_NAME);
         root.push_attribute(("xmlns:md", SAML_METADATA_NS));
         root.push_attribute(("xmlns:ds", XML_DSIG_NS));
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
         push_opt_attr(&mut root, "ID", self.id.as_deref());
         push_opt_attr(&mut root, "Name", self.name.as_deref());
-        push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until);
+        push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until)?;
         push_opt_attr(&mut root, "cacheDuration", self.cache_duration.as_deref());
         writer.write_event(Event::Start(root))?;
         write_opt(writer, self.signature.as_deref())
@@ -339,8 +341,9 @@ const ENTITY_DESCRIPTOR_NAME: &str = "md:EntityDescriptor";
 
 /// SAML 2.0 `<md:EntityDescriptor>` element specifying metadata for a single SAML entity.
 ///
-/// For a standalone document root, SAML Metadata §§2.3.1–2.3.2 recommend setting
-/// `validUntil` or `cacheDuration`. Both are optional when serializing.
+/// SAML Metadata §§2.3.1–2.3.2 require at least one of `validUntil` or `cacheDuration` on the
+/// root element of a metadata document. This serializer deliberately leaves both optional to
+/// support nested descriptors and partial fixtures.
 ///
 /// During deserialization, each role-descriptor collection is capped at
 /// [`MAX_ROLE_DESCRIPTORS_PER_ENTITY`] (64) entries per kind, and `contact_people` is capped
@@ -527,6 +530,7 @@ impl ToXmlDocument for EntityDescriptor {}
 impl ToXml for EntityDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         check_entity_id(&self.entity_id)?;
+        check_opt_id(self.id.as_deref())?;
         let has_roles = !self.idp_sso_descriptors.is_empty()
             || !self.sp_sso_descriptors.is_empty()
             || !self.authn_authority_descriptors.is_empty()
@@ -543,7 +547,7 @@ impl ToXml for EntityDescriptor {
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
         push_xml_attr(&mut root, "entityID", &self.entity_id);
         push_opt_attr(&mut root, "ID", self.id.as_deref());
-        push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until);
+        push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until)?;
         push_opt_attr(&mut root, "cacheDuration", self.cache_duration.as_deref());
 
         writer.write_event(Event::Start(root))?;
@@ -707,6 +711,91 @@ mod test {
         assert!(entity.to_xml().is_ok());
         entity.affiliation_descriptor = None;
         assert_unsupported(&entity);
+    }
+
+    #[test]
+    fn year_zero_valid_until_rejected_before_writing() {
+        let year_zero = ts("0000-12-31T23:59:59Z");
+        let year_one = ts("0001-01-01T00:00:00Z");
+
+        let mut entities = EntitiesDescriptor::default();
+        entities
+            .descriptors
+            .push(EntityDescriptorType::EntityDescriptor(Box::new(sp_entity(
+                "urn:sp",
+            ))));
+        entities.valid_until = Some(year_zero);
+        assert_unsupported_before_write(&entities);
+        entities.valid_until = Some(year_one);
+        entities.to_xml().unwrap();
+
+        let mut entity = sp_entity("urn:sp");
+        entity.valid_until = Some(year_zero);
+        assert_unsupported_before_write(&entity);
+        entity.valid_until = Some(year_one);
+        entity.to_xml().unwrap();
+
+        let mut role = sp_entity("urn:sp").sp_sso_descriptors.remove(0);
+        role.valid_until = Some(year_zero);
+        assert_unsupported_before_write(&role);
+        role.valid_until = Some(year_one);
+        role.to_xml().unwrap();
+
+        let mut affiliation = AffiliationDescriptor {
+            affiliation_owner_id: Some("urn:owner".to_owned()),
+            affiliate_members: vec!["urn:member".to_owned()],
+            valid_until: Some(year_zero),
+            ..AffiliationDescriptor::default()
+        };
+        assert_unsupported_before_write(&affiliation);
+        affiliation.valid_until = Some(year_one);
+        affiliation.to_xml().unwrap();
+    }
+
+    #[test]
+    fn invalid_ncname_id_rejected_before_writing() {
+        let invalid_ids = ["123", "", "a:b", " _id"];
+
+        let mut entities = EntitiesDescriptor::default();
+        entities
+            .descriptors
+            .push(EntityDescriptorType::EntityDescriptor(Box::new(sp_entity(
+                "urn:sp",
+            ))));
+        for bad in invalid_ids {
+            entities.id = Some(bad.to_owned());
+            assert_unsupported_before_write(&entities);
+        }
+        entities.id = Some("_entities-1".to_owned());
+        entities.to_xml().unwrap();
+
+        let mut entity = sp_entity("urn:sp");
+        for bad in invalid_ids {
+            entity.id = Some(bad.to_owned());
+            assert_unsupported_before_write(&entity);
+        }
+        entity.id = Some("_entity-1".to_owned());
+        entity.to_xml().unwrap();
+
+        let mut role = sp_entity("urn:sp").sp_sso_descriptors.remove(0);
+        for bad in invalid_ids {
+            role.id = Some(bad.to_owned());
+            assert_unsupported_before_write(&role);
+        }
+        role.id = Some("_role-1".to_owned());
+        role.to_xml().unwrap();
+
+        let mut affiliation = AffiliationDescriptor {
+            affiliation_owner_id: Some("urn:owner".to_owned()),
+            affiliate_members: vec!["urn:member".to_owned()],
+            ..AffiliationDescriptor::default()
+        };
+        for bad in invalid_ids {
+            affiliation.id = Some(bad.to_owned());
+            assert_unsupported_before_write(&affiliation);
+        }
+        affiliation.id = Some("_aff-1".to_owned());
+        affiliation.to_xml().unwrap();
     }
 
     #[test]

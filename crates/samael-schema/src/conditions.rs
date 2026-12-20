@@ -164,8 +164,8 @@ impl ToXml for Conditions {
         }
         let mut root = BytesStart::new(NAME);
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
-        push_opt_timestamp_attr(&mut root, "NotBefore", self.not_before);
-        push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after);
+        push_opt_timestamp_attr(&mut root, "NotBefore", self.not_before)?;
+        push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after)?;
         writer.write_event(Event::Start(root))?;
         write_all(writer, &self.audience_restrictions)?;
         write_opt(writer, self.one_time_use.as_ref())?;

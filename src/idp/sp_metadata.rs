@@ -487,9 +487,16 @@ impl SpMetadata {
         Ok(self.active_signing_certs_at(now)?.into_vec())
     }
 
-    /// Returns the signing certificate at stable global `index` across all SAML 2.0
-    /// `SPSSODescriptor`s (matching the index returned by
-    /// `VerifiedAuthnRequest::signing_cert_index`), or `None` if `index` is out of bounds.
+    /// Looks up a cached SP signing certificate by its index within this [`SpMetadata`]
+    /// snapshot (across its SAML 2.0 `SPSSODescriptor`s, matching
+    /// [`VerifiedAuthnRequest::signing_cert_index`](super::VerifiedAuthnRequest::signing_cert_index)),
+    /// or `None` if `index` is out of bounds.
+    ///
+    /// Indices are stable only within this [`SpMetadata`] snapshot and may shift across metadata
+    /// refreshes. Prefer
+    /// [`VerifiedAuthnRequest::signing_cert`](super::VerifiedAuthnRequest::signing_cert) or
+    /// [`ValidatedAuthnRequest::signing_cert`](super::ValidatedAuthnRequest::signing_cert) to
+    /// identify the verifying certificate across metadata refreshes.
     #[must_use]
     pub fn signing_cert(&self, index: usize) -> Option<&Certificate> {
         self.inner.cert_cache.get(index)

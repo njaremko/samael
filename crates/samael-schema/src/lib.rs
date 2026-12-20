@@ -48,14 +48,15 @@ use std::io::Write;
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::attribute::Attribute;
-use samael_core::ns::{SAML_ASSERTION_NS, SAML_PROTOCOL_NS, XML_XS_NS};
+use samael_core::ns::{SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS, XML_XS_NS};
 use samael_core::signature::Signature;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
     IgnoredElement, enter_depth, is_valid_ncname, push_opt_attr, push_opt_timestamp_attr,
-    push_timestamp_attr, push_xml_attr, set_unique_field, write_all, write_opt, write_text_element,
-    write_text_elements, write_xml_text,
+    push_timestamp_attr, push_xml_attr, set_unique_field, trim_xml_ws, write_all, write_opt,
+    write_text_element, write_text_elements, write_xml_text,
 };
+use samael_core::url::has_uri_scheme;
 use samael_core::{define_field_enum, impl_xml_parse, impl_xml_struct_deserialize};
 use serde::{Deserialize, Deserializer, de};
 
@@ -408,11 +409,11 @@ impl ToXml for LogoutRequest {
         root.push_attribute(PROTOCOL_SCHEMA);
         push_xml_attr(&mut root, "ID", &self.id);
         push_xml_attr(&mut root, "Version", &self.version);
-        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
+        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant)?;
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
         push_opt_attr(&mut root, "Consent", self.consent.as_deref());
         push_opt_attr(&mut root, "Reason", self.reason.as_deref());
-        push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after);
+        push_opt_timestamp_attr(&mut root, "NotOnOrAfter", self.not_on_or_after)?;
 
         writer.write_event(Event::Start(root))?;
 
@@ -525,6 +526,11 @@ impl ToXml for Assertion {
                 "Assertion ID must be a valid XML NCName",
             ));
         }
+        let Some(subject) = &self.subject else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Assertion requires a Subject",
+            ));
+        };
         let mut root = BytesStart::new(ASSERTION_NAME);
 
         for &attr in ASSERTION_SCHEMA {
@@ -533,12 +539,12 @@ impl ToXml for Assertion {
 
         push_xml_attr(&mut root, "ID", &self.id);
         push_xml_attr(&mut root, "Version", &self.version);
-        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
+        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant)?;
 
         writer.write_event(Event::Start(root))?;
         self.issuer.write_xml(writer)?;
         write_opt(writer, self.signature.as_ref())?;
-        write_opt(writer, self.subject.as_ref())?;
+        subject.write_xml(writer)?;
         write_opt(writer, self.conditions.as_ref())?;
         write_all(writer, &self.authn_statements)?;
         write_all(writer, &self.attribute_statements)?;
@@ -634,13 +640,13 @@ impl ToXml for AuthnStatement {
         };
 
         let mut root = BytesStart::new(AUTHN_STATEMENT_NAME);
-        push_timestamp_attr(&mut root, "AuthnInstant", authn_instant);
+        push_timestamp_attr(&mut root, "AuthnInstant", authn_instant)?;
         push_opt_attr(&mut root, "SessionIndex", self.session_index.as_deref());
         push_opt_timestamp_attr(
             &mut root,
             "SessionNotOnOrAfter",
             self.session_not_on_or_after,
-        );
+        )?;
 
         writer.write_event(Event::Start(root))?;
         write_opt(writer, self.subject_locality.as_ref())?;
@@ -808,6 +814,17 @@ impl ToXml for AuthnContext {
             ));
         }
 
+        if self
+            .authn_context_class_ref
+            .iter()
+            .chain(&self.authn_context_decl_ref)
+            .any(|uri| !has_uri_scheme(trim_xml_ws(uri)))
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext references must be absolute URIs",
+            ));
+        }
+
         writer.write_event(Event::Start(BytesStart::new(AUTHN_CONTEXT_NAME)))?;
         if let Some(class_ref) = &self.authn_context_class_ref {
             write_text_element(writer, AUTHN_CONTEXT_CLASS_REF_NAME, class_ref)?;
@@ -839,9 +856,20 @@ pub struct Status {
 }
 
 const STATUS_NAME: &str = "saml2p:Status";
+const TOP_LEVEL_STATUS_CODES: &[&str] = &[
+    SAML_STATUS_SUCCESS,
+    "urn:oasis:names:tc:SAML:2.0:status:Requester",
+    "urn:oasis:names:tc:SAML:2.0:status:Responder",
+    "urn:oasis:names:tc:SAML:2.0:status:VersionMismatch",
+];
 
 impl ToXml for Status {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if !TOP_LEVEL_STATUS_CODES.contains(&trim_xml_ws(&self.status_code.value)) {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Top-level StatusCode must be Success, Requester, Responder, or VersionMismatch",
+            ));
+        }
         writer.write_event(Event::Start(BytesStart::new(STATUS_NAME)))?;
         self.status_code.write_xml(writer)?;
         write_opt(writer, self.status_message.as_ref())?;
@@ -1107,12 +1135,21 @@ impl ToXml for LogoutResponse {
                 "LogoutResponse ID must be a valid XML NCName",
             ));
         }
+        if self
+            .in_response_to
+            .as_deref()
+            .is_some_and(|irt| !is_valid_ncname(irt))
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "LogoutResponse InResponseTo must be a valid XML NCName",
+            ));
+        }
         let mut root = BytesStart::new(LOGOUT_RESPONSE_NAME);
         root.push_attribute(PROTOCOL_SCHEMA);
         push_xml_attr(&mut root, "ID", &self.id);
         push_opt_attr(&mut root, "InResponseTo", self.in_response_to.as_deref());
         push_xml_attr(&mut root, "Version", &self.version);
-        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
+        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant)?;
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
         push_opt_attr(&mut root, "Consent", self.consent.as_deref());
 
@@ -1133,6 +1170,7 @@ impl ToXmlDocument for LogoutResponse {}
 #[cfg(test)]
 mod test {
     use samael_core::attribute::AttributeValue;
+    use samael_core::ns::{NAMEID_FORMAT_TRANSIENT, XMLENC_ELEMENT_TYPE};
     use samael_core::traits::{assert_strict_namespaces, deserialize_xml};
 
     use super::*;
@@ -2236,7 +2274,7 @@ mod test {
 
         let resp = Response {
             id: "_resp_id".to_owned(),
-            in_response_to: Some("irt\t\n\r".to_owned()),
+            in_response_to: Some("_irt".to_owned()),
             version: "2\t.\n0\r".to_owned(),
             issue_instant: Timestamp::UNIX_EPOCH,
             destination: Some("dest\t\n\r".to_owned()),
@@ -2245,8 +2283,11 @@ mod test {
             signature: None,
             status: Status {
                 status_code: StatusCode {
-                    value: "code\t\n\r".to_owned(),
-                    nested: None,
+                    value: SAML_STATUS_SUCCESS.to_owned(),
+                    nested: Some(Box::new(StatusCode {
+                        value: "urn:code\t\n\r".to_owned(),
+                        nested: None,
+                    })),
                 },
                 status_message: Some(status_msg),
                 status_detail: None,
@@ -2303,6 +2344,127 @@ mod test {
         );
     }
 
+    #[track_caller]
+    fn assert_rejected_before_write(value: &impl ToXml) {
+        let mut buf = Vec::new();
+        let result = value.write_xml(&mut XmlWriter::new(&mut buf));
+        assert!(
+            matches!(result, Err(XmlWriteError::UnsupportedContent(_))),
+            "{result:?}"
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_write_rejects_year_zero_timestamps() {
+        let year_zero = "0000-12-31T23:59:59.999999999Z".parse().unwrap();
+        assert_rejected_before_write(&AuthnRequest {
+            id: "_req".to_owned(),
+            issue_instant: year_zero,
+            ..AuthnRequest::default()
+        });
+        assert_rejected_before_write(&Conditions {
+            not_before: Some(year_zero),
+            ..Conditions::default()
+        });
+    }
+
+    #[test]
+    fn test_write_rejects_invalid_in_response_to() {
+        let mut response = Response::from_xml(&format!(
+            r#"<Response xmlns="{SAML_PROTOCOL_NS}" ID="_r" Version="2.0" IssueInstant="2025-01-01T00:00:00Z">
+                <Status><StatusCode Value="{SAML_STATUS_SUCCESS}"/></Status>
+            </Response>"#
+        )).unwrap();
+        for invalid in ["", "123", "a:b", " _req "] {
+            response.in_response_to = Some(invalid.to_owned());
+            assert_rejected_before_write(&response);
+            assert_rejected_before_write(&LogoutResponse {
+                id: "_logout".to_owned(),
+                in_response_to: Some(invalid.to_owned()),
+                status: response.status.clone(),
+                ..LogoutResponse::default()
+            });
+            assert_rejected_before_write(&SubjectConfirmationData {
+                in_response_to: Some(invalid.to_owned()),
+                ..SubjectConfirmationData::default()
+            });
+        }
+    }
+
+    #[test]
+    fn test_write_rejects_non_element_type_only_for_encrypted_assertions() {
+        let data = EncryptedData {
+            ty: Some("http://www.w3.org/2001/04/xmlenc#Content".to_owned()),
+            cipher_data: Some(CipherData {
+                cipher_value: Some(CipherValue {
+                    value: "YQ==".to_owned(),
+                }),
+            }),
+            ..EncryptedData::default()
+        };
+        assert!(data.to_xml().is_ok());
+        let mut assertion = EncryptedAssertion {
+            data: Some(data),
+            encrypted_keys: Vec::new(),
+        };
+        assert_rejected_before_write(&assertion);
+        for ty in [None, Some(format!("\t{XMLENC_ELEMENT_TYPE} "))] {
+            assertion.data.as_mut().unwrap().ty = ty;
+            assert!(assertion.to_xml().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_write_rejects_unknown_status_code_only_at_top_level() {
+        let code = StatusCode {
+            value: "urn:example:detail".to_owned(),
+            nested: None,
+        };
+        assert!(code.to_xml().is_ok());
+        let mut status = Status {
+            status_code: code,
+            status_message: None,
+            status_detail: None,
+        };
+        assert_rejected_before_write(&status);
+        status.status_code.nested = Some(Box::new(status.status_code.clone()));
+        for code in ["Success", "Requester", "Responder", "VersionMismatch"] {
+            status.status_code.value = format!(" urn:oasis:names:tc:SAML:2.0:status:{code}\n");
+            assert!(status.to_xml().unwrap().contains("urn:example:detail"));
+        }
+    }
+
+    #[test]
+    fn test_write_rejects_allow_create_with_transient_format() {
+        let mut policy = NameIdPolicy {
+            format: Some(format!("\t{NAMEID_FORMAT_TRANSIENT}\r")),
+            ..NameIdPolicy::default()
+        };
+        assert!(policy.to_xml().is_ok());
+        for allow_create in [true, false] {
+            policy.allow_create = Some(allow_create);
+            assert_rejected_before_write(&policy);
+        }
+    }
+
+    #[test]
+    fn test_write_rejects_blank_or_relative_authn_context_refs() {
+        let mut context = AuthnContext {
+            authn_context_class_ref: Some(" \turn:example:class\n".to_owned()),
+            ..AuthnContext::default()
+        };
+        assert!(context.to_xml().is_ok());
+        for uri in ["", " \t\n", "relative/path"] {
+            assert_rejected_before_write(&AuthnContext {
+                authn_context_class_ref: Some(uri.to_owned()),
+                ..AuthnContext::default()
+            });
+            context.authn_context_decl_ref = Some(uri.to_owned());
+            assert_rejected_before_write(&context);
+        }
+    }
+
     #[test]
     fn test_assertion_id_ncname_and_empty_attribute_statement_write_guards() {
         let non_ncname_xml = format!(
@@ -2329,6 +2491,12 @@ mod test {
         }
 
         assertion.id = "_123".to_owned();
+        assert!(assertion.subject.is_none());
+        assert_rejected_before_write(&assertion);
+        assertion.subject = Some(Subject {
+            name_id: Some(NameId::new("alice")),
+            ..Subject::default()
+        });
         let xml = assertion
             .to_xml()
             .expect("valid NCName Assertion should serialize");
@@ -2378,6 +2546,7 @@ mod test {
         use hegel::TestCase;
         use hegel::generators as gs;
         use jiff::Timestamp;
+        use samael_core::ns::NAMEID_FORMAT_TRANSIENT;
         use samael_core::traits::{is_valid_ncname, trim_xml_ws};
 
         use crate::{
@@ -2385,7 +2554,7 @@ mod test {
             Conditions, DEFAULT_MAX_XML_BYTES, Issuer, LogoutRequest, LogoutResponse, NameId,
             NameIdPolicy, OneTimeUse, ParseError, ProxyRestriction, RequestedAuthnContext,
             Response, Status, StatusCode, StatusDetail, StatusMessage, Subject,
-            SubjectConfirmation, SubjectConfirmationData, ToXml,
+            SubjectConfirmation, SubjectConfirmationData, TOP_LEVEL_STATUS_CODES, ToXml,
         };
 
         // 0001-01-01T00:00:00Z in nanoseconds (smallest 4-digit RFC 3339 year).
@@ -2522,9 +2691,7 @@ mod test {
         }
 
         fn draw_non_xml_ws_text_string(tc: &TestCase, max_len: usize) -> String {
-            // Mixed-content `$text` (`SubjectConfirmationData`) skips XML-whitespace-only text
-            // tokens, and `RequestedAuthnContext` rejects entries that are empty after
-            // `trim_xml_ws`.
+            // Mixed-content `$text` (`SubjectConfirmationData`) skips XML-whitespace-only tokens.
             let mut s = draw_xml_text_string(tc, max_len.saturating_sub(1));
             if trim_xml_ws(&s).is_empty() {
                 let anchor = if tc.draw_silent(gs::booleans()) {
@@ -2617,7 +2784,7 @@ mod test {
                 not_before: draw_opt(tc, draw_timestamp),
                 not_on_or_after: draw_opt(tc, draw_timestamp),
                 recipient: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
-                in_response_to: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                in_response_to: draw_opt(tc, draw_id_string),
                 address: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
                 content: draw_opt(tc, |tc| draw_non_xml_ws_text_string(tc, 24)),
             }
@@ -2657,14 +2824,16 @@ mod test {
 
         fn draw_requested_authn_context(tc: &TestCase) -> RequestedAuthnContext {
             let is_class = tc.draw_silent(gs::booleans());
-            let uris = draw_vec(tc, 1, 3, |tc| draw_non_xml_ws_text_string(tc, 20));
+            let uris = draw_vec(tc, 1, 3, |tc| {
+                format!("urn:test:{}", draw_xml_text_string(tc, 20))
+            });
             let comparison = draw_opt(tc, |tc| tc.draw_silent(gs::sampled_from(AUTH_COMPARISONS)));
             let refs = if is_class {
                 AuthnContextRefs::ClassRefs(uris)
             } else {
                 AuthnContextRefs::DeclRefs(uris)
             };
-            let mut ctx = RequestedAuthnContext::new(refs).expect("non-empty non-blank refs");
+            let mut ctx = RequestedAuthnContext::new(refs).expect("non-empty absolute URI refs");
             ctx.comparison = comparison;
             ctx
         }
@@ -2693,10 +2862,20 @@ mod test {
                 issuer: draw_opt(tc, draw_issuer),
                 signature: None,
                 subject: draw_opt(tc, draw_subject),
-                name_id_policy: draw_opt(tc, |tc| NameIdPolicy {
-                    format: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
-                    sp_name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
-                    allow_create: draw_opt(tc, |tc| tc.draw_silent(gs::booleans())),
+                name_id_policy: draw_opt(tc, |tc| {
+                    let (format, allow_create) = if tc.draw_silent(gs::booleans()) {
+                        (Some(NAMEID_FORMAT_TRANSIENT.to_owned()), None)
+                    } else {
+                        (
+                            draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                            draw_opt(tc, |tc| tc.draw_silent(gs::booleans())),
+                        )
+                    };
+                    NameIdPolicy {
+                        format,
+                        sp_name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                        allow_create,
+                    }
                 }),
                 conditions: draw_opt(tc, draw_conditions),
                 requested_authn_context: draw_opt(tc, draw_requested_authn_context),
@@ -2737,7 +2916,9 @@ mod test {
             });
             Status {
                 status_code: StatusCode {
-                    value: draw_xml_attr_string(tc, 20),
+                    value: tc
+                        .draw_silent(gs::sampled_from(TOP_LEVEL_STATUS_CODES))
+                        .to_owned(),
                     nested,
                 },
                 status_message: draw_opt(tc, |tc| StatusMessage {

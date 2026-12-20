@@ -16,8 +16,10 @@ pub enum CryptoError {
     #[error("Missing XML digital signature")]
     MissingSignature,
 
-    /// No trusted verification certificates or public keys were supplied.
-    #[error("No trusted verification certificates were supplied")]
+    /// No verification certificates or public keys are available (for example, an empty
+    /// certificate/key list was supplied or a self-signed XML signature carries no embedded
+    /// `<ds:X509Certificate>`).
+    #[error("No verification certificates or public keys available")]
     EmptyCertificates,
 
     /// The signature algorithm is not permitted by policy or is not compiled in.
@@ -34,10 +36,11 @@ pub enum CryptoError {
         algorithm: String,
     },
 
-    /// An XMLDSig reference transform is not permitted by policy.
+    /// An XMLDSig reference transform is missing or not permitted by policy.
     #[error("XML transform is not allowed: {transform}")]
     TransformNotAllowed {
-        /// Disallowed transform URI.
+        /// Disallowed transform URI, or a diagnostic string such as
+        /// `"missing required enveloped-signature transform"` when a required transform is absent.
         transform: String,
     },
 
@@ -103,10 +106,10 @@ pub enum CryptoError {
         max: usize,
     },
 
-    /// A `<ds:Reference>` `URI` attribute is malformed or disallowed.
+    /// A `<ds:Reference>` `URI` attribute is missing, malformed, or disallowed.
     #[error("Invalid or disallowed XML signature reference URI: {uri}")]
     InvalidReferenceUri {
-        /// Rejected reference URI value.
+        /// Rejected reference URI value, or `"<missing>"` when `<ds:Reference>` omits `URI`.
         uri: String,
     },
 
@@ -117,7 +120,7 @@ pub enum CryptoError {
         id: String,
     },
 
-    /// Multiple XML elements share the same `ID` or `xml:id` attribute value.
+    /// Duplicate `ID` or `xml:id` attribute value across elements or on the same element.
     #[error("Duplicate XML ID attribute value: {id}")]
     DuplicateIdAttribute {
         /// Duplicated `ID` or `xml:id` attribute value.

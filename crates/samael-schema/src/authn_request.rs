@@ -161,7 +161,7 @@ impl AuthnRequest {
         root.push_attribute(SCHEMA);
         push_xml_attr(&mut root, "ID", &self.id);
         push_xml_attr(&mut root, "Version", &self.version);
-        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
+        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant)?;
 
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
         push_opt_attr(&mut root, "Consent", self.consent.as_deref());

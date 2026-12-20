@@ -75,12 +75,21 @@ impl ToXml for Response {
                 "Response ID must be a valid XML NCName",
             ));
         }
+        if self
+            .in_response_to
+            .as_deref()
+            .is_some_and(|irt| !is_valid_ncname(irt))
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Response InResponseTo must be a valid XML NCName",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
         push_xml_attr(&mut root, "ID", &self.id);
         push_opt_attr(&mut root, "InResponseTo", self.in_response_to.as_deref());
         push_xml_attr(&mut root, "Version", &self.version);
-        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant);
+        push_timestamp_attr(&mut root, "IssueInstant", self.issue_instant)?;
         push_opt_attr(&mut root, "Destination", self.destination.as_deref());
         push_opt_attr(&mut root, "Consent", self.consent.as_deref());
 

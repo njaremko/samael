@@ -33,7 +33,7 @@ pub const SUBJECT_CONFIRMATION_METHOD_BEARER: &str = "urn:oasis:names:tc:SAML:2.
 pub const SAML_STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 /// SAML 2.0 entity `NameID` format URI.
 pub const NAMEID_FORMAT_ENTITY: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:entity";
-/// SAML 2.0 encrypted `NameID` format URI (Core §8.3.5 / §3.4.1.1).
+/// SAML 2.0 encrypted `NameID` format URI (Core §3.4.1.1).
 pub const NAMEID_FORMAT_ENCRYPTED: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:encrypted";
 /// SAML 2.0 persistent `NameID` format URI (Core §8.3.7).
 pub const NAMEID_FORMAT_PERSISTENT: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";

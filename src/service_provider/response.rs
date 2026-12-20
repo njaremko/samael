@@ -553,7 +553,7 @@ impl ServiceProvider {
     ) -> Result<VerifiedAssertion, Error> {
         let response_was_signed = outer_cert.is_some();
 
-        if trim_xml_ws(&response.version) != "2.0" {
+        if response.version != "2.0" {
             return Err(Error::InvalidProtocolVersion {
                 version: response.version,
             });
@@ -782,7 +782,7 @@ impl ServiceProvider {
         let timing = self.timing_policy();
         let max_clock_skew = timing.max_clock_skew();
 
-        if trim_xml_ws(&assertion.version) != "2.0" {
+        if assertion.version != "2.0" {
             return Err(Error::InvalidProtocolVersion {
                 version: assertion.version.clone(),
             });
@@ -854,9 +854,6 @@ impl ServiceProvider {
         let (matched_confirmation_index, matched_not_on_or_after, max_bearer_not_on_or_after) =
             self.validate_assertion_subject_confirmation(assertion, expected, now)?;
 
-        if assertion.authn_statements.is_empty() {
-            return Err(Error::AssertionMissingAuthnStatement);
-        }
         let mut first_authn_instant: Option<Timestamp> = None;
         for statement in &assertion.authn_statements {
             let authn_instant = statement
@@ -980,7 +977,9 @@ impl ServiceProvider {
 
         let (matched_idx, matched_noa) = matched
             .ok_or_else(|| first_error.unwrap_or(Error::AssertionSubjectConfirmationMissing))?;
-        let max_noa = max_bearer_not_on_or_after.map_or(matched_noa, |m| m.max(matched_noa));
+        let max_noa = max_bearer_not_on_or_after
+            .expect("matched bearer confirmation recorded its NotOnOrAfter");
+        debug_assert!(max_noa >= matched_noa);
         Ok((matched_idx, matched_noa, max_noa))
     }
 }

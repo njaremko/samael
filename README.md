@@ -110,12 +110,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sso_url = sp.idp_sso_url(Binding::HttpRedirect).ok_or("missing SSO URL")?;
     let req = sp.make_authn_request(sso_url)?;
     let _redirect_url = sp.redirect_authn_request(&req, "relay-state")?;
-    // Or for HTTP-POST binding (resolve `Binding::HttpPost` separately):
-    // let post_url = sp.idp_sso_url(Binding::HttpPost).ok_or("missing POST SSO URL")?;
-    // let post_req = sp.make_authn_request(post_url)?;
-    // let _post_html = sp.post_authn_request(&post_req, "relay-state")?.to_html_form();
+    // Or, instead of HTTP-Redirect, send the request via HTTP-POST:
+    // let sso_url = sp.idp_sso_url(Binding::HttpPost).ok_or("missing POST SSO URL")?;
+    // let req = sp.make_authn_request(sso_url)?;
+    // let _post_html = sp.post_authn_request(&req, "relay-state")?.to_html_form();
 
-    // In your POST /saml/acs handler, verify the base64 `SAMLResponse` form parameter:
+    // In your POST /saml/acs handler, verify the base64 `SAMLResponse` form parameter
+    // against the `req.id` from whichever binding above initiated the login:
     let encoded_saml_response = "...";
     let verified: VerifiedAssertion =
         sp.parse_post_response(encoded_saml_response, ExpectedRequest::One(&req.id))?;

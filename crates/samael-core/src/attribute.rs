@@ -1,5 +1,6 @@
 //! SAML 2.0 `Attribute` and `AttributeValue` AST types.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
@@ -39,7 +40,11 @@ pub struct AttributeValue {
     /// preserved in Clark notation (`{namespace-uri}LocalName`) so serialization can re-emit
     /// their namespace declaration losslessly.
     pub attribute_type: Option<String>,
-    /// Text content of the attribute value (`Some("")` for empty), or `None` for explicit `xsi:nil="true"`.
+    /// Text content (`Some("")` for empty), or `None` for explicit `xsi:nil="true"`.
+    ///
+    /// For `xsi:type="xs:QName"`, deserialization resolves text like [`Self::attribute_type`]:
+    /// `xs:`, `xsi:`, `saml2:`, or `xml:` for known namespaces and `{namespace-uri}LocalName`
+    /// for custom ones. Serialization re-emits the namespace binding losslessly.
     pub value: Option<String>,
 }
 
@@ -123,76 +128,108 @@ impl<'de> Deserialize<'de> for AttributeValue {
     }
 }
 
+enum QNameField {
+    Type,
+    Value,
+}
+
+fn wire_qname<'a>(
+    root: &mut BytesStart<'_>,
+    raw: &'a str,
+    field: QNameField,
+) -> Result<Cow<'a, str>, XmlWriteError> {
+    if let Some(ch) = find_disallowed_xml_char(raw) {
+        return Err(XmlWriteError::InvalidChar(ch));
+    }
+    let invalid = |type_error| {
+        XmlWriteError::UnsupportedContent(match field {
+            QNameField::Type => type_error,
+            QNameField::Value => {
+                "AttributeValue with xsi:type=\"xs:QName\" must use a valid XML QName \
+                 with a declared prefix or {namespace-uri}LocalName"
+            }
+        })
+    };
+    let trimmed = trim_xml_ws(raw);
+    if let Some(rest) = trimmed.strip_prefix('{') {
+        let Some((uri, local)) = rest.rsplit_once('}') else {
+            return Err(invalid("AttributeValue xsi:type must be a valid XML QName"));
+        };
+        if uri.is_empty() || !is_valid_ncname(local) || uri == XMLNS_NAMESPACE {
+            return Err(invalid(
+                "AttributeValue xsi:type must have a valid namespace URI and local NCName",
+            ));
+        }
+        let prefix = match uri {
+            XML_XS_NS => "xs",
+            XML_XSI_NS => "xsi",
+            SAML_ASSERTION_NS => "saml2",
+            XML_NAMESPACE => "xml",
+            _ => {
+                let (declaration, prefix) = match field {
+                    QNameField::Type => ("xmlns:t", "t"),
+                    QNameField::Value => ("xmlns:v", "v"),
+                };
+                push_xml_attr(root, declaration, uri);
+                prefix
+            }
+        };
+        return Ok(Cow::Owned(format!("{prefix}:{local}")));
+    }
+    if let Some((prefix, local)) = trimmed.split_once(':') {
+        if !is_valid_ncname(prefix)
+            || !is_valid_ncname(local)
+            || !matches!(prefix, "xs" | "xsd" | "xsi" | "saml2" | "xml")
+        {
+            return Err(invalid(
+                "AttributeValue xsi:type must use a declared namespace prefix \
+                 (xs, xsd, xsi, saml2, xml) or {namespace-uri}LocalName",
+            ));
+        }
+    } else if !is_valid_ncname(trimmed) {
+        return Err(invalid("AttributeValue xsi:type must be a valid XML QName"));
+    }
+    Ok(Cow::Borrowed(trimmed))
+}
+
 impl ToXml for AttributeValue {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut root = BytesStart::new(ATTRIBUTE_VALUE_NAME);
-
         for &attr in ATTRIBUTE_VALUE_SCHEMA {
             root.push_attribute(attr);
         }
 
+        let mut is_xs_qname = false;
+        let mut xsd_declared = false;
         if let Some(typ) = &self.attribute_type {
-            if let Some(ch) = find_disallowed_xml_char(typ) {
-                return Err(XmlWriteError::InvalidChar(ch));
+            let typ = wire_qname(&mut root, typ, QNameField::Type)?;
+            is_xs_qname = matches!(typ.as_ref(), "xs:QName" | "xsd:QName");
+            if typ.starts_with("xsd:") {
+                root.push_attribute(("xmlns:xsd", XML_XS_NS));
+                xsd_declared = true;
             }
-            let trimmed = trim_xml_ws(typ);
-            if let Some(rest) = trimmed.strip_prefix('{') {
-                let Some((uri, local)) = rest.rsplit_once('}') else {
-                    return Err(XmlWriteError::UnsupportedContent(
-                        "AttributeValue xsi:type must be a valid XML QName",
-                    ));
-                };
-                if uri.is_empty() || !is_valid_ncname(local) || uri == XMLNS_NAMESPACE {
-                    return Err(XmlWriteError::UnsupportedContent(
-                        "AttributeValue xsi:type must have a valid namespace URI and local NCName",
-                    ));
-                }
-                match uri {
-                    XML_XS_NS => push_xml_attr(&mut root, "xsi:type", &format!("xs:{local}")),
-                    XML_XSI_NS => push_xml_attr(&mut root, "xsi:type", &format!("xsi:{local}")),
-                    SAML_ASSERTION_NS => {
-                        push_xml_attr(&mut root, "xsi:type", &format!("saml2:{local}"));
-                    }
-                    XML_NAMESPACE => push_xml_attr(&mut root, "xsi:type", &format!("xml:{local}")),
-                    _ => {
-                        push_xml_attr(&mut root, "xmlns:t", uri);
-                        push_xml_attr(&mut root, "xsi:type", &format!("t:{local}"));
-                    }
-                }
-            } else if let Some((prefix, local)) = trimmed.split_once(':') {
-                if !is_valid_ncname(prefix)
-                    || !is_valid_ncname(local)
-                    || !matches!(prefix, "xs" | "xsd" | "xsi" | "saml2" | "xml")
-                {
-                    return Err(XmlWriteError::UnsupportedContent(
-                        "AttributeValue xsi:type must use a declared namespace prefix (xs, xsd, xsi, saml2, xml) or {namespace-uri}LocalName",
-                    ));
-                }
-                if prefix == "xsd" {
-                    root.push_attribute(("xmlns:xsd", XML_XS_NS));
-                }
-                push_xml_attr(&mut root, "xsi:type", trimmed);
-            } else if is_valid_ncname(trimmed) {
-                push_xml_attr(&mut root, "xsi:type", trimmed);
-            } else {
-                return Err(XmlWriteError::UnsupportedContent(
-                    "AttributeValue xsi:type must be a valid XML QName",
-                ));
-            }
+            push_xml_attr(&mut root, "xsi:type", &typ);
         }
 
-        match &self.value {
-            None => {
-                root.push_attribute(("xsi:nil", "true"));
-                writer.write_event(Event::Empty(root))
+        let Some(value) = &self.value else {
+            root.push_attribute(("xsi:nil", "true"));
+            return writer.write_event(Event::Empty(root));
+        };
+        let value = if is_xs_qname {
+            let name = wire_qname(&mut root, value, QNameField::Value)?;
+            if !xsd_declared && name.starts_with("xsd:") {
+                root.push_attribute(("xmlns:xsd", XML_XS_NS));
             }
-            Some(value) if value.is_empty() => writer.write_event(Event::Empty(root)),
-            Some(value) => {
-                writer.write_event(Event::Start(root))?;
-                write_xml_text(writer, value)?;
-                writer.write_event(Event::End(BytesEnd::new(ATTRIBUTE_VALUE_NAME)))
-            }
+            name
+        } else {
+            Cow::Borrowed(value.as_str())
+        };
+        if value.is_empty() {
+            return writer.write_event(Event::Empty(root));
         }
+        writer.write_event(Event::Start(root))?;
+        write_xml_text(writer, &value)?;
+        writer.write_event(Event::End(BytesEnd::new(ATTRIBUTE_VALUE_NAME)))
     }
 }
 
@@ -243,7 +280,7 @@ impl ToXml for Attribute {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::traits::{assert_strict_namespaces, deserialize_xml};
+    use crate::traits::{ParseError, assert_strict_namespaces, deserialize_xml};
 
     #[test]
     fn test_attribute_value_round_trip_and_escaping() {
@@ -428,6 +465,139 @@ mod test {
         };
         let ws_xml = ws_attr.to_xml().unwrap();
         assert_eq!(deserialize_xml::<Attribute>(&ws_xml).unwrap(), ws_attr);
+    }
+
+    #[test]
+    fn qname_text_uses_attribute_value_namespace_scope() {
+        let xml = format!(
+            r#"<s:Attribute xmlns:s="{SAML_ASSERTION_NS}" xmlns:i="{XML_XSI_NS}"
+                xmlns:schema="{XML_XS_NS}" xmlns:t="urn:outer" Name="role">
+                <s:AttributeValue i:type="schema:QName" xmlns:t="urn:inner">
+                    t:Employee
+                </s:AttributeValue>
+                <s:AttributeValue i:type="schema:QName" xmlns:t="urn:a&amp;b">
+                    t&#58;Em<![CDATA[ployee]]>
+                </s:AttributeValue>
+                <s:AttributeValue i:type="schema:QName">t:Employee</s:AttributeValue>
+                <s:AttributeValue i:type="schema:QName" xmlns="urn:default">
+                    Employee
+                </s:AttributeValue>
+                <s:AttributeValue i:type="QName" xmlns="{XML_XS_NS}">string</s:AttributeValue>
+                <s:AttributeValue i:type="schema:string"> t:Employee </s:AttributeValue>
+            </s:Attribute>"#
+        );
+        let attr: Attribute = deserialize_xml(&xml).unwrap();
+        assert_eq!(
+            attr.values
+                .iter()
+                .map(|v| v.value.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("{urn:inner}Employee"),
+                Some("{urn:a&b}Employee"),
+                Some("{urn:outer}Employee"),
+                Some("{urn:default}Employee"),
+                Some("xs:string"),
+                Some(" t:Employee "),
+            ]
+        );
+        let wire = attr.to_xml().unwrap();
+        assert!(wire.contains(r#"xmlns:v="urn:a&amp;b">v:Employee<"#));
+        assert_strict_namespaces(&wire);
+        assert_eq!(deserialize_xml::<Attribute>(&wire).unwrap(), attr);
+    }
+
+    #[test]
+    fn qname_text_serializes_declared_names_and_nil() {
+        for typ in [
+            "xs:QName",
+            "xsd:QName",
+            "{http://www.w3.org/2001/XMLSchema}QName",
+        ] {
+            for (value, wire) in [
+                (format!("{{{XML_XS_NS}}}string"), "xs:string"),
+                (format!("{{{XML_XSI_NS}}}type"), "xsi:type"),
+                (format!("{{{SAML_ASSERTION_NS}}}NameID"), "saml2:NameID"),
+                (format!("{{{XML_NAMESPACE}}}lang"), "xml:lang"),
+                (" xsd:string ".to_owned(), "xsd:string"),
+                (" Employee ".to_owned(), "Employee"),
+            ] {
+                let xml = AttributeValue {
+                    attribute_type: Some(typ.to_owned()),
+                    value: Some(value),
+                }
+                .to_xml()
+                .unwrap();
+                assert!(xml.contains(&format!(">{wire}</saml2:AttributeValue>")));
+                let needs_xsd = typ == "xsd:QName" || wire == "xsd:string";
+                assert_eq!(xml.matches("xmlns:xsd=").count(), usize::from(needs_xsd));
+                let parsed: AttributeValue = deserialize_xml(&xml).unwrap();
+                assert_eq!(parsed.attribute_type.as_deref(), Some("xs:QName"));
+                assert_eq!(parsed.value.unwrap(), wire.replace("xsd:", "xs:"));
+            }
+        }
+        let nil = AttributeValue {
+            attribute_type: Some("xs:QName".to_owned()),
+            value: None,
+        };
+        let xml = nil.to_xml().unwrap();
+        assert!(xml.ends_with(r#"xsi:nil="true"/>"#));
+        assert_eq!(deserialize_xml::<AttributeValue>(&xml).unwrap(), nil);
+    }
+
+    #[test]
+    fn qname_text_rejects_wire_clark_notation_and_preserves_nil_error() {
+        for (nil, expected) in [
+            ("false", "invalid XML QName in AttributeValue"),
+            ("true", "element with xsi:nil=\"true\" must be empty"),
+        ] {
+            let xml = format!(
+                r#"<AttributeValue xmlns:i="{XML_XSI_NS}" xmlns:xs="{XML_XS_NS}"
+                    i:type="xs:QName" i:nil="{nil}"> &#123;urn:t}}Role</AttributeValue>"#
+            );
+            assert!(matches!(
+                deserialize_xml::<AttributeValue>(&xml),
+                Err(ParseError::InvalidValue(msg)) if msg == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn qname_text_rejects_invalid_values_on_write() {
+        let mut attr = AttributeValue {
+            attribute_type: Some("xs:QName".to_owned()),
+            value: None,
+        };
+        for invalid in [
+            "",
+            " \t",
+            "t:Employee",
+            "1bad",
+            "xs:",
+            "xs:a:b",
+            ":name",
+            "{urn:missing",
+            "{}name",
+            "{urn:test}1bad",
+            "{http://www.w3.org/2000/xmlns/}name",
+        ] {
+            attr.value = Some(invalid.to_owned());
+            assert!(
+                matches!(
+                    attr.to_xml(),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "AttributeValue with xsi:type=\"xs:QName\" must use a valid XML QName \
+                         with a declared prefix or {namespace-uri}LocalName"
+                    ))
+                ),
+                "{invalid:?}"
+            );
+        }
+        attr.value = Some("{urn:test\0}name".to_owned());
+        assert!(matches!(
+            attr.to_xml(),
+            Err(XmlWriteError::InvalidChar('\0'))
+        ));
     }
 
     #[test]

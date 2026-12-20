@@ -26,6 +26,7 @@ use crate::ns::{
     SAML_PROTOCOL_NS, XML_NAMESPACE, XMLNS_NAMESPACE,
 };
 
+const MIN_SAML_TIMESTAMP: Timestamp = Timestamp::constant(-62_135_596_800, 0);
 const MAX_FORMATTED_TIMESTAMP_LEN: usize = 36;
 
 /// Error returned while serializing a SAML2 value to XML.
@@ -262,10 +263,15 @@ pub fn push_opt_bool_attr(elem: &mut BytesStart<'_>, name: &str, value: Option<b
 /// Pushes a full-precision RFC 3339 UTC timestamp attribute onto `elem` when `value` is `Some`.
 #[doc(hidden)]
 #[inline]
-pub fn push_opt_timestamp_attr(elem: &mut BytesStart<'_>, name: &str, value: Option<Timestamp>) {
+pub fn push_opt_timestamp_attr(
+    elem: &mut BytesStart<'_>,
+    name: &str,
+    value: Option<Timestamp>,
+) -> Result<(), XmlWriteError> {
     if let Some(ts) = value {
-        push_timestamp_attr(elem, name, ts);
+        push_timestamp_attr(elem, name, ts)?;
     }
+    Ok(())
 }
 
 /// Writes `value` into `writer` when `value` is `Some`.
@@ -365,9 +371,18 @@ impl fmt::Write for TimestampBuf {
 
 /// Pushes a full-precision RFC 3339 UTC timestamp attribute onto `elem`, formatting
 /// into a stack buffer without an intermediate `String` (`BytesStart::push_attribute`
-/// may still grow `elem`).
+/// may still grow `elem`). Rejects timestamps before year 0001 UTC.
 #[doc(hidden)]
-pub fn push_timestamp_attr(elem: &mut BytesStart<'_>, name: &str, ts: Timestamp) {
+pub fn push_timestamp_attr(
+    elem: &mut BytesStart<'_>,
+    name: &str,
+    ts: Timestamp,
+) -> Result<(), XmlWriteError> {
+    if ts < MIN_SAML_TIMESTAMP {
+        return Err(XmlWriteError::UnsupportedContent(
+            "SAML 2.0 timestamps must be at or after 0001-01-01T00:00:00Z",
+        ));
+    }
     let mut out = TimestampBuf {
         buf: [0u8; MAX_FORMATTED_TIMESTAMP_LEN],
         len: 0,
@@ -377,6 +392,7 @@ pub fn push_timestamp_attr(elem: &mut BytesStart<'_>, name: &str, ts: Timestamp)
     let formatted = std::str::from_utf8(&out.buf[..usize::from(out.len)])
         .expect("TimestampBuf always holds valid UTF-8");
     elem.push_attribute((name, formatted));
+    Ok(())
 }
 
 /// Defines a private field identifier enum with a streaming `serde::Deserialize`
@@ -1213,6 +1229,16 @@ pub fn is_valid_ncname(s: &str) -> bool {
     is_ncname_start_char(first) && chars.all(is_ncname_char)
 }
 
+/// Validates an XML 1.0 (5th edition) `Name` (`NameStartChar NameChar*`, allowing `':'`).
+#[doc(hidden)]
+pub fn is_valid_xml_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == ':' || is_ncname_start_char(first)) && chars.all(|c| c == ':' || is_ncname_char(c))
+}
+
 const fn is_ncname_start_char(c: char) -> bool {
     matches!(
         c,
@@ -1770,11 +1796,29 @@ mod tests {
 
     #[test]
     fn formatted_timestamp_extremes_and_flooring() {
-        let min_plus = Timestamp::MIN
+        assert_eq!(MIN_SAML_TIMESTAMP.to_string(), "0001-01-01T00:00:00Z");
+        let before_min = MIN_SAML_TIMESTAMP
+            .checked_sub(SignedDuration::from_nanos(1))
+            .unwrap();
+        assert_eq!(before_min.to_string(), "0000-12-31T23:59:59.999999999Z");
+        for ts in [Timestamp::MIN, before_min] {
+            let mut start = BytesStart::new("Event");
+            assert!(matches!(
+                push_timestamp_attr(&mut start, "Ts", ts),
+                Err(XmlWriteError::UnsupportedContent(_))
+            ));
+            assert!(matches!(
+                push_opt_timestamp_attr(&mut start, "Opt", Some(ts)),
+                Err(XmlWriteError::UnsupportedContent(_))
+            ));
+            assert!(start.attributes().next().is_none());
+        }
+
+        let min_plus = MIN_SAML_TIMESTAMP
             .checked_add(SignedDuration::from_nanos(999_999_999))
             .unwrap();
         for ts in [
-            Timestamp::MIN,
+            MIN_SAML_TIMESTAMP,
             min_plus,
             Timestamp::new(-2, 999_500_000).unwrap(),
             Timestamp::new(-1, -1).unwrap(),
@@ -1783,16 +1827,16 @@ mod tests {
             Timestamp::MAX,
         ] {
             let mut start = BytesStart::new("Event");
-            push_timestamp_attr(&mut start, "Ts", ts);
+            push_timestamp_attr(&mut start, "Ts", ts).unwrap();
             let attr = start.try_get_attribute("Ts").unwrap().unwrap();
             assert_eq!(attr.value.as_ref(), ts.to_string().as_bytes());
         }
 
         let mut start = BytesStart::new("Event");
         let ts = Timestamp::new(1, 500_000_000).unwrap();
-        push_timestamp_attr(&mut start, "Full", ts);
-        push_opt_timestamp_attr(&mut start, "Opt", Some(ts));
-        push_opt_timestamp_attr(&mut start, "None", None);
+        push_timestamp_attr(&mut start, "Full", ts).unwrap();
+        push_opt_timestamp_attr(&mut start, "Opt", Some(ts)).unwrap();
+        push_opt_timestamp_attr(&mut start, "None", None).unwrap();
         push_opt_bool_attr(&mut start, "Flag", Some(true));
         push_opt_attr(&mut start, "Label", Some("ok"));
         let mut buf = Vec::new();
@@ -1803,6 +1847,16 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             r#"<Event Full="1970-01-01T00:00:01.5Z" Opt="1970-01-01T00:00:01.5Z" Flag="true" Label="ok"/>"#
         );
+    }
+
+    #[test]
+    fn xml_name_allows_colons_and_requires_a_name_start_char() {
+        for valid in [":foo", "a:b", "foo-bar_1.2", "a:b:c", "_", "名"] {
+            assert!(is_valid_xml_name(valid), "{valid:?}");
+        }
+        for invalid in ["", "1foo", "first name", "-foo", ".foo"] {
+            assert!(!is_valid_xml_name(invalid), "{invalid:?}");
+        }
     }
 
     #[test]

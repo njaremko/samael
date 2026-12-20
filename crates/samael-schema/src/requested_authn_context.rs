@@ -9,6 +9,7 @@ use samael_core::traits::{
     ParseError, ToXml, XmlWriteError, XmlWriter, push_opt_attr, set_unique_field, trim_xml_ws,
     write_text_elements,
 };
+use samael_core::url::has_uri_scheme;
 use serde::{Deserialize, Deserializer, de};
 
 const NAME: &str = "saml2p:RequestedAuthnContext";
@@ -32,6 +33,11 @@ pub enum AuthnContextRefs {
 }
 
 impl AuthnContextRefs {
+    fn is_valid(&self) -> bool {
+        let refs = self.as_slice();
+        !refs.is_empty() && refs.iter().all(|s| has_uri_scheme(trim_xml_ws(s)))
+    }
+
     /// Returns `true` if this list contains no reference URIs.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -55,8 +61,7 @@ impl AuthnContextRefs {
 
 /// SAML 2.0 `<saml2p:RequestedAuthnContext>` element.
 ///
-/// The wrapped [`AuthnContextRefs`] is guaranteed to be non-empty on construction and
-/// deserialization.
+/// Construction and deserialization require one or more absolute URI references.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RequestedAuthnContext {
     refs: AuthnContextRefs,
@@ -65,12 +70,12 @@ pub struct RequestedAuthnContext {
 }
 
 impl RequestedAuthnContext {
-    /// Creates a `RequestedAuthnContext` from a non-empty [`AuthnContextRefs`],
-    /// returning `None` if the inner `Vec` is empty or any URI is blank (empty or
-    /// whitespace-only).
+    /// Creates a `RequestedAuthnContext` from one or more absolute URI references.
+    /// Returns `None` if `refs` is empty or any reference lacks a URI scheme after
+    /// trimming XML whitespace.
     #[must_use]
     pub fn new(refs: AuthnContextRefs) -> Option<Self> {
-        if refs.is_empty() || refs.as_slice().iter().any(|s| trim_xml_ws(s).is_empty()) {
+        if !refs.is_valid() {
             return None;
         }
         Some(Self {
@@ -80,14 +85,14 @@ impl RequestedAuthnContext {
     }
 
     /// Creates a `RequestedAuthnContext` containing a single `<saml2:AuthnContextClassRef>`,
-    /// returning `None` if `uri` is empty or whitespace-only.
+    /// returning `None` if `uri` lacks a scheme after trimming XML whitespace.
     #[must_use]
     pub fn class_ref(uri: impl Into<String>) -> Option<Self> {
         Self::new(AuthnContextRefs::ClassRefs(vec![uri.into()]))
     }
 
     /// Creates a `RequestedAuthnContext` containing a single `<saml2:AuthnContextDeclRef>`,
-    /// returning `None` if `uri` is empty or whitespace-only.
+    /// returning `None` if `uri` lacks a scheme after trimming XML whitespace.
     #[must_use]
     pub fn decl_ref(uri: impl Into<String>) -> Option<Self> {
         Self::new(AuthnContextRefs::DeclRefs(vec![uri.into()]))
@@ -158,14 +163,22 @@ impl<'de> Deserialize<'de> for RequestedAuthnContext {
                                 ));
                             }
                             let item: ContextRefValue = map.next_value()?;
-                            let Some(value) = item.value.filter(|s| !trim_xml_ws(s).is_empty())
-                            else {
+                            let value = item.value.unwrap_or_default();
+                            let uri = trim_xml_ws(&value);
+                            if uri.is_empty() {
                                 return Err(de::Error::custom(if field_is_class {
                                     "AuthnContextClassRef must not be empty or whitespace-only"
                                 } else {
                                     "AuthnContextDeclRef must not be empty or whitespace-only"
                                 }));
-                            };
+                            }
+                            if !has_uri_scheme(uri) {
+                                return Err(de::Error::custom(if field_is_class {
+                                    "AuthnContextClassRef must be an absolute URI"
+                                } else {
+                                    "AuthnContextDeclRef must be an absolute URI"
+                                }));
+                            }
                             values.push(value);
                         }
                         Field::Ignore => {
@@ -199,6 +212,11 @@ impl<'de> Deserialize<'de> for RequestedAuthnContext {
 
 impl ToXml for RequestedAuthnContext {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if !self.refs.is_valid() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "RequestedAuthnContext requires one or more absolute URI references",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         for &attr in SCHEMA {
             root.push_attribute(attr);
@@ -373,6 +391,50 @@ mod test {
             deserialize_xml::<RequestedAuthnContext>(&multi_xml).unwrap(),
             multi
         );
+    }
+
+    #[test]
+    fn test_rejects_relative_requested_authn_context_refs() {
+        let relative = "relative/path";
+        assert!(RequestedAuthnContext::class_ref(relative).is_none());
+        assert!(RequestedAuthnContext::decl_ref(relative).is_none());
+        for name in ["AuthnContextClassRef", "AuthnContextDeclRef"] {
+            let xml = format!(
+                r#"<saml2p:RequestedAuthnContext xmlns:saml2p="{SAML_PROTOCOL_NS}" xmlns:saml2="{SAML_ASSERTION_NS}">
+                    <saml2:{name}>urn:example:valid</saml2:{name}>
+                    <saml2:{name}>{relative}</saml2:{name}>
+                </saml2p:RequestedAuthnContext>"#
+            );
+            assert!(matches!(
+                deserialize_xml::<RequestedAuthnContext>(&xml),
+                Err(ParseError::Xml(msg)) if msg.contains("absolute URI")
+            ));
+        }
+        let context = RequestedAuthnContext::class_ref(" \turn:example:class\n").unwrap();
+        let xml = context.to_xml().unwrap();
+        assert_eq!(
+            deserialize_xml::<RequestedAuthnContext>(&xml).unwrap(),
+            context
+        );
+    }
+
+    #[test]
+    fn test_write_rejects_blank_or_relative_requested_refs() {
+        for uri in ["", " \t\n", "relative/path"] {
+            let context = RequestedAuthnContext {
+                refs: AuthnContextRefs::DeclRefs(vec![
+                    "urn:example:valid".to_owned(),
+                    uri.to_owned(),
+                ]),
+                comparison: None,
+            };
+            let mut buf = Vec::new();
+            assert!(matches!(
+                context.write_xml(&mut XmlWriter::new(&mut buf)),
+                Err(XmlWriteError::UnsupportedContent(_))
+            ));
+            assert!(buf.is_empty());
+        }
     }
 
     #[test]

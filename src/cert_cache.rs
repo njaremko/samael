@@ -8,8 +8,9 @@ use samael_core::traits::supports_saml2_protocol;
 use samael_crypto::{Certificate, CryptoError};
 use samael_metadata::{EntityDescriptor, KeyDescriptor};
 
-/// Maximum number of signing-capable `<ds:X509Certificate>` entries examined across all
-/// SAML 2.0 role descriptors in a single metadata `EntityDescriptor`.
+/// Maximum number of signing-capable `<ds:X509Certificate>` entries examined per SAML 2.0
+/// role-descriptor kind (`IDPSSODescriptor` or `SPSSODescriptor`) in a single metadata
+/// `EntityDescriptor` (not summed across both kinds).
 ///
 /// Entries are counted before per-descriptor deduplication and CA filtering; exceeding this
 /// limit fails eagerly during `ServiceProvider` or `SpMetadata` construction.
