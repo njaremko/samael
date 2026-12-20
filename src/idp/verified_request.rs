@@ -1255,7 +1255,7 @@ mod test {
         let dest = "https://idp.example.com/sso";
         let sp = sample_sp_metadata();
 
-        // SAML Version is xs:string and must match "2.0" verbatim (Core §§1.3.1, 4.1.2).
+        // SAML Version is xs:string and must match "2.0" verbatim (Core §§1.3.1, 4.1.3.1).
         let mut req_ws_ver = sample_verified_request(now);
         req_ws_ver.version = " 2.0 \n".to_owned();
         assert!(matches!(

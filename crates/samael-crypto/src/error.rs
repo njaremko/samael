@@ -36,10 +36,11 @@ pub enum CryptoError {
         algorithm: String,
     },
 
-    /// An XMLDSig reference transform is missing or not permitted by policy.
+    /// An XMLDSig `<ds:SignedInfo>/<ds:CanonicalizationMethod>` method is not permitted by policy,
+    /// or a `<ds:Reference>` transform is missing or not permitted by policy.
     #[error("XML transform is not allowed: {transform}")]
     TransformNotAllowed {
-        /// Disallowed transform URI, or a diagnostic string such as
+        /// Disallowed canonicalization method or transform URI, or a diagnostic string such as
         /// `"missing required enveloped-signature transform"` when a required transform is absent.
         transform: String,
     },

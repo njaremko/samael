@@ -3,8 +3,10 @@ use std::io::Write;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::attribute::AttributeValue;
 use samael_core::impl_xml_struct_deserialize;
+use samael_core::ns::ATTRNAME_FORMAT_BASIC;
 use samael_core::traits::{
-    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr, push_xml_attr, write_all,
+    ToXml, XmlWriteError, XmlWriter, is_valid_xml_name, push_opt_attr, push_opt_bool_attr,
+    push_xml_attr, trim_xml_ws, write_all,
 };
 
 use crate::LocalizedName;
@@ -105,6 +107,13 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for RequestedAttribute {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.name_format.as_deref().map(trim_xml_ws) == Some(ATTRNAME_FORMAT_BASIC)
+            && !is_valid_xml_name(&self.name)
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "basic-format RequestedAttribute Name must be a valid XML Name",
+            ));
+        }
         let mut root = BytesStart::new(REQUESTED_ATTRIBUTE_NAME);
         push_xml_attr(&mut root, "Name", &self.name);
         push_opt_attr(&mut root, "NameFormat", self.name_format.as_deref());
@@ -121,9 +130,10 @@ impl ToXml for RequestedAttribute {
 
 #[cfg(test)]
 mod tests {
-    use samael_core::traits::{ToXml, deserialize_xml};
+    use samael_core::ns::{ATTRNAME_FORMAT_BASIC, SAML_METADATA_NS};
+    use samael_core::traits::{ToXml, XmlWriteError, assert_strict_namespaces, deserialize_xml};
 
-    use super::AttributeConsumingService;
+    use super::{AttributeConsumingService, RequestedAttribute};
     use crate::{assert_unsupported, assert_unsupported_before_write};
 
     fn service() -> AttributeConsumingService {
@@ -167,5 +177,53 @@ mod tests {
         service.service_names.pop();
         service.service_descriptions[1].lang = Some("".to_owned());
         assert_unsupported(&service);
+    }
+
+    #[test]
+    fn basic_requested_attribute_requires_xml_name_before_writing() {
+        let padded = format!(" \t{ATTRNAME_FORMAT_BASIC}\r\n");
+        for format in [ATTRNAME_FORMAT_BASIC, &padded] {
+            for name in ["1bad", "attr<1>"] {
+                let attr = RequestedAttribute {
+                    friendly_name: None,
+                    name: name.to_owned(),
+                    name_format: Some(format.to_owned()),
+                    values: vec![],
+                    is_required: None,
+                };
+                let mut bytes = Vec::new();
+                assert!(matches!(
+                    attr.to_writer(&mut bytes),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "basic-format RequestedAttribute Name must be a valid XML Name"
+                    ))
+                ));
+                assert!(bytes.is_empty());
+            }
+        }
+        for (name, format) in [
+            ("mail", Some(ATTRNAME_FORMAT_BASIC)),
+            ("a:b", Some(ATTRNAME_FORMAT_BASIC)),
+            ("1bad", None),
+            (
+                "1bad",
+                Some("urn:oasis:names:tc:SAML:2.0:attrname-format:uri"),
+            ),
+        ] {
+            let attr = RequestedAttribute {
+                friendly_name: None,
+                name: name.to_owned(),
+                name_format: format.map(str::to_owned),
+                values: vec![],
+                is_required: None,
+            };
+            let xml = attr.to_xml().unwrap();
+            let with_md = xml.replacen(' ', &format!(r#" xmlns:md="{SAML_METADATA_NS}" "#), 1);
+            assert_strict_namespaces(&with_md);
+            assert_eq!(
+                deserialize_xml::<RequestedAttribute>(&with_md).unwrap(),
+                attr
+            );
+        }
     }
 }

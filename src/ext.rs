@@ -175,6 +175,7 @@ pub use sign_ext::{AuthnRequestSignExt, SignXmlError};
 mod xmlenc_ext {
     use samael_core::algorithms::ContentEncryptionAlgorithm;
     use samael_core::ns::{DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, XMLENC_ELEMENT_TYPE};
+    use samael_core::traits::trim_xml_ws;
     use samael_crypto::{
         CryptoError, EntropySource, KeyTransportParams, PrivateKey, SecretString, SystemRng,
         decode_encrypted_value, decrypt_assertion_key_info_with_rng,
@@ -397,7 +398,11 @@ mod xmlenc_ext {
         ea: &EncryptedAssertion,
     ) -> Result<PreparedEncryptedAssertion<'_>, CryptoError> {
         let ed = ea.data.as_ref().ok_or(CryptoError::DecryptionFailed)?;
-        if ed.ty.as_deref().is_some_and(|ty| ty != XMLENC_ELEMENT_TYPE) {
+        if ed
+            .ty
+            .as_deref()
+            .is_some_and(|ty| trim_xml_ws(ty) != XMLENC_ELEMENT_TYPE)
+        {
             return Err(CryptoError::DecryptionFailed);
         }
 

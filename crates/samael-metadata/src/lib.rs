@@ -198,13 +198,32 @@ fn check_entity_id(id: &str) -> Result<(), XmlWriteError> {
     Ok(())
 }
 
-pub(crate) fn check_opt_id(id: Option<&str>) -> Result<(), XmlWriteError> {
+pub(crate) fn check_descriptor_id_and_signature(
+    id: Option<&str>,
+    signature: Option<&Signature>,
+) -> Result<(), XmlWriteError> {
     if let Some(id) = id
         && !is_valid_ncname(id)
     {
         return Err(XmlWriteError::UnsupportedContent(
             "metadata ID must be a valid XML NCName",
         ));
+    }
+    if let Some(sig) = signature {
+        let Some(id) = id else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "signed metadata descriptor requires an ID attribute",
+            ));
+        };
+        let matches_id = matches!(
+            sig.signed_info.references.as_slice(),
+            [reference] if reference.uri.as_deref().and_then(|u| u.strip_prefix('#')) == Some(id)
+        );
+        if !matches_id {
+            return Err(XmlWriteError::UnsupportedContent(
+                "signed metadata descriptor signature must contain a single Reference targeting #<ID>",
+            ));
+        }
     }
     Ok(())
 }
@@ -246,7 +265,6 @@ pub(crate) fn push_role_descriptor_attrs(
             "role descriptors require a non-empty protocolSupportEnumeration",
         ));
     }
-    check_opt_id(id)?;
     push_opt_attr(root, "ID", id);
     push_opt_timestamp_attr(root, "validUntil", valid_until)?;
     push_opt_attr(root, "cacheDuration", cache_duration);
@@ -316,6 +334,10 @@ macro_rules! write_role_descriptor_xml {
                 $($(
                     $crate::check_unique_indices(self.$indexed.iter().map(|service| service.index))?;
                 )+)?
+                $crate::check_descriptor_id_and_signature(
+                    self.id.as_deref(),
+                    self.signature.as_deref(),
+                )?;
                 let name: &str = $name;
                 let mut root = ::quick_xml::events::BytesStart::new(name);
                 $crate::push_role_descriptor_attrs(

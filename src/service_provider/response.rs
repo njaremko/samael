@@ -908,7 +908,6 @@ impl ServiceProvider {
         let acs_url = self.acs_url();
         let max_clock_skew = self.timing_policy().max_clock_skew();
 
-        let mut saw_bearer = false;
         let mut first_error = None;
         let mut matched: Option<(usize, Timestamp)> = None;
         let mut max_bearer_not_on_or_after: Option<Timestamp> = None;
@@ -917,7 +916,6 @@ impl ServiceProvider {
             if trim_xml_ws(&confirmation.method) != SUBJECT_CONFIRMATION_METHOD_BEARER {
                 continue;
             }
-            saw_bearer = true;
 
             let Some(data) = confirmation.subject_confirmation_data.as_ref() else {
                 first_error.get_or_insert(Error::AssertionSubjectConfirmationMissing);
@@ -971,12 +969,9 @@ impl ServiceProvider {
             matched = Some((idx, not_on_or_after));
         }
 
-        if !saw_bearer {
-            return Err(Error::AssertionBearerSubjectConfirmationMissing);
-        }
-
-        let (matched_idx, matched_noa) = matched
-            .ok_or_else(|| first_error.unwrap_or(Error::AssertionSubjectConfirmationMissing))?;
+        let (matched_idx, matched_noa) = matched.ok_or_else(|| {
+            first_error.unwrap_or(Error::AssertionBearerSubjectConfirmationMissing)
+        })?;
         let max_noa = max_bearer_not_on_or_after
             .expect("matched bearer confirmation recorded its NotOnOrAfter");
         debug_assert!(max_noa >= matched_noa);

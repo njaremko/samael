@@ -48,7 +48,10 @@ use std::io::Write;
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::attribute::Attribute;
-use samael_core::ns::{SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS, XML_XS_NS};
+use samael_core::ns::{
+    MAX_ENTITY_ID_CHARS, MAX_NAME_ID_CHARS, NAMEID_FORMAT_ENTITY, NAMEID_FORMAT_PERSISTENT,
+    NAMEID_FORMAT_TRANSIENT, SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS, XML_XS_NS,
+};
 use samael_core::signature::Signature;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
@@ -56,7 +59,7 @@ use samael_core::traits::{
     push_timestamp_attr, push_xml_attr, set_unique_field, trim_xml_ws, write_all, write_opt,
     write_text_element, write_text_elements, write_xml_text,
 };
-use samael_core::url::has_uri_scheme;
+use samael_core::url::is_valid_absolute_uri;
 use samael_core::{define_field_enum, impl_xml_parse, impl_xml_struct_deserialize};
 use serde::{Deserialize, Deserializer, de};
 
@@ -145,6 +148,34 @@ impl NameId {
 
 impl ToXml for NameId {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let fmt = self.format.as_deref().map(trim_xml_ws);
+        if matches!(
+            fmt,
+            Some(NAMEID_FORMAT_PERSISTENT | NAMEID_FORMAT_TRANSIENT)
+        ) && self.value.chars().count() > MAX_NAME_ID_CHARS
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "persistent or transient NameID exceeds 256 characters",
+            ));
+        }
+        if fmt == Some(NAMEID_FORMAT_ENTITY) {
+            if self.name_qualifier.is_some()
+                || self.sp_name_qualifier.is_some()
+                || self.sp_provided_id.is_some()
+            {
+                return Err(XmlWriteError::UnsupportedContent(
+                    "entity-format NameID must omit NameQualifier, SPNameQualifier, and SPProvidedID",
+                ));
+            }
+            if trim_xml_ws(&self.value).is_empty()
+                || self.value.chars().count() > MAX_ENTITY_ID_CHARS
+            {
+                return Err(XmlWriteError::UnsupportedContent(
+                    "entity-format NameID must be non-blank and at most 1024 characters",
+                ));
+            }
+        }
+
         let mut root = BytesStart::new(NAME_ID_NAME);
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
 
@@ -818,7 +849,7 @@ impl ToXml for AuthnContext {
             .authn_context_class_ref
             .iter()
             .chain(&self.authn_context_decl_ref)
-            .any(|uri| !has_uri_scheme(trim_xml_ws(uri)))
+            .any(|uri| !is_valid_absolute_uri(trim_xml_ws(uri)))
         {
             return Err(XmlWriteError::UnsupportedContent(
                 "AuthnContext references must be absolute URIs",
@@ -870,8 +901,9 @@ impl ToXml for Status {
                 "Top-level StatusCode must be Success, Requester, Responder, or VersionMismatch",
             ));
         }
+        self.status_code.validate_uris()?;
         writer.write_event(Event::Start(BytesStart::new(STATUS_NAME)))?;
-        self.status_code.write_xml(writer)?;
+        self.status_code.write_validated(writer)?;
         write_opt(writer, self.status_message.as_ref())?;
         write_opt(writer, self.status_detail.as_ref())?;
         writer.write_event(Event::End(BytesEnd::new(STATUS_NAME)))
@@ -939,6 +971,26 @@ const STATUS_CODE_NAME: &str = "saml2p:StatusCode";
 
 impl ToXml for StatusCode {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        self.validate_uris()?;
+        self.write_validated(writer)
+    }
+}
+
+impl StatusCode {
+    fn validate_uris(&self) -> Result<(), XmlWriteError> {
+        let mut current = Some(self);
+        while let Some(sc) = current {
+            if !is_valid_absolute_uri(trim_xml_ws(&sc.value)) {
+                return Err(XmlWriteError::UnsupportedContent(
+                    "StatusCode Value must be an absolute URI",
+                ));
+            }
+            current = sc.nested.as_deref();
+        }
+        Ok(())
+    }
+
+    fn write_validated<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         let mut cur = Some(self);
         let mut depth = 0usize;
         while let Some(sc) = cur {
@@ -1170,7 +1222,7 @@ impl ToXmlDocument for LogoutResponse {}
 #[cfg(test)]
 mod test {
     use samael_core::attribute::AttributeValue;
-    use samael_core::ns::{NAMEID_FORMAT_TRANSIENT, XMLENC_ELEMENT_TYPE};
+    use samael_core::ns::XMLENC_ELEMENT_TYPE;
     use samael_core::traits::{assert_strict_namespaces, deserialize_xml};
 
     use super::*;
@@ -1814,12 +1866,12 @@ mod test {
 
         // Confirm iterative `ToXml::write_xml` handles deep programmatic chains without stack overflow.
         let mut deep_write = StatusCode {
-            value: "leaf".to_owned(),
+            value: "urn:example:leaf".to_owned(),
             nested: None,
         };
         for _ in 1..2_000 {
             deep_write = StatusCode {
-                value: "node".to_owned(),
+                value: "urn:example:node".to_owned(),
                 nested: Some(Box::new(deep_write)),
             };
         }
@@ -1828,17 +1880,24 @@ mod test {
             .expect("depth-2000 StatusCode should serialize");
         assert_eq!(
             deep_xml
-                .matches(r#"<saml2p:StatusCode Value="node">"#)
+                .matches(r#"<saml2p:StatusCode Value="urn:example:node">"#)
                 .count(),
             1_999
         );
         assert_eq!(
             deep_xml
-                .matches(r#"<saml2p:StatusCode Value="leaf"/>"#)
+                .matches(r#"<saml2p:StatusCode Value="urn:example:leaf"/>"#)
                 .count(),
             1
         );
         assert_eq!(deep_xml.matches("</saml2p:StatusCode>").count(), 1_999);
+
+        let mut leaf = &mut deep_write;
+        while let Some(nested) = leaf.nested.as_deref_mut() {
+            leaf = nested;
+        }
+        leaf.value.clear();
+        assert_rejected_before_write(&deep_write);
         drop(deep_write);
 
         // Confirm iterative Drop handles chains far deeper than stack limits.
@@ -2345,7 +2404,7 @@ mod test {
     }
 
     #[track_caller]
-    fn assert_rejected_before_write(value: &impl ToXml) {
+    pub(super) fn assert_rejected_before_write(value: &impl ToXml) {
         let mut buf = Vec::new();
         let result = value.write_xml(&mut XmlWriter::new(&mut buf));
         assert!(
@@ -2436,6 +2495,76 @@ mod test {
     }
 
     #[test]
+    fn test_write_rejects_invalid_status_code_uris_before_write() {
+        for invalid in [
+            StatusCode::default(),
+            StatusCode {
+                value: "relative/code".to_owned(),
+                nested: None,
+            },
+            StatusCode {
+                value: "urn:example:%GG".to_owned(),
+                nested: None,
+            },
+        ] {
+            assert_rejected_before_write(&invalid);
+            let status = Status {
+                status_code: StatusCode {
+                    value: "urn:oasis:names:tc:SAML:2.0:status:Responder".to_owned(),
+                    nested: Some(Box::new(invalid)),
+                },
+                status_message: None,
+                status_detail: None,
+            };
+            assert_rejected_before_write(&status.status_code);
+            assert_rejected_before_write(&status);
+        }
+    }
+
+    #[test]
+    fn test_write_persistent_and_transient_name_id_character_limit() {
+        for format in [NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT] {
+            for fmt in [format.to_owned(), format!("\t{format}\r")] {
+                let mut id = NameId::with_format("é".repeat(256), fmt);
+                assert!(id.to_xml().is_ok());
+                id.value.push('é');
+                assert_rejected_before_write(&id);
+            }
+        }
+    }
+
+    #[test]
+    fn test_write_entity_name_id_rejects_qualifiers() {
+        let entity = NameId::with_format("google.com/a/example.com", NAMEID_FORMAT_ENTITY);
+        assert!(entity.to_xml().is_ok());
+        assert_rejected_before_write(&NameId {
+            name_qualifier: Some(String::new()),
+            ..entity.clone()
+        });
+        assert_rejected_before_write(&NameId {
+            sp_name_qualifier: Some(String::new()),
+            ..entity.clone()
+        });
+        assert_rejected_before_write(&NameId {
+            sp_provided_id: Some(String::new()),
+            ..entity
+        });
+    }
+
+    #[test]
+    fn test_write_entity_name_id_value_limits() {
+        let mut entity =
+            NameId::with_format("é".repeat(1024), format!(" {NAMEID_FORMAT_ENTITY}\n"));
+        assert!(entity.to_xml().is_ok());
+        entity.value.push('é');
+        assert_rejected_before_write(&entity);
+        for blank in ["", " \t\r\n"] {
+            entity.value = blank.to_owned();
+            assert_rejected_before_write(&entity);
+        }
+    }
+
+    #[test]
     fn test_write_rejects_allow_create_with_transient_format() {
         let mut policy = NameIdPolicy {
             format: Some(format!("\t{NAMEID_FORMAT_TRANSIENT}\r")),
@@ -2448,14 +2577,23 @@ mod test {
         }
     }
 
+    pub(super) const INVALID_AUTHN_CONTEXT_URIS: [&str; 6] = [
+        "relative/path",
+        "urn:example:%GG",
+        "urn:example:%2",
+        "urn:",
+        "urn:example:a b",
+        "urn:example:a#b#c",
+    ];
+
     #[test]
-    fn test_write_rejects_blank_or_relative_authn_context_refs() {
+    fn test_write_rejects_invalid_authn_context_refs() {
         let mut context = AuthnContext {
             authn_context_class_ref: Some(" \turn:example:class\n".to_owned()),
             ..AuthnContext::default()
         };
         assert!(context.to_xml().is_ok());
-        for uri in ["", " \t\n", "relative/path"] {
+        for uri in ["", " \t\n"].into_iter().chain(INVALID_AUTHN_CONTEXT_URIS) {
             assert_rejected_before_write(&AuthnContext {
                 authn_context_class_ref: Some(uri.to_owned()),
                 ..AuthnContext::default()
@@ -2546,7 +2684,9 @@ mod test {
         use hegel::TestCase;
         use hegel::generators as gs;
         use jiff::Timestamp;
-        use samael_core::ns::NAMEID_FORMAT_TRANSIENT;
+        use samael_core::ns::{
+            NAMEID_FORMAT_ENTITY, NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT,
+        };
         use samael_core::traits::{is_valid_ncname, trim_xml_ws};
 
         use crate::{
@@ -2765,6 +2905,18 @@ mod test {
         }
 
         fn draw_name_id(tc: &TestCase) -> NameId {
+            let format = match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(4)) {
+                0 => None,
+                1 => Some(draw_xml_attr_string(tc, 16)),
+                2 => Some(NAMEID_FORMAT_PERSISTENT.to_owned()),
+                3 => Some(NAMEID_FORMAT_TRANSIENT.to_owned()),
+                _ => {
+                    return NameId::with_format(
+                        draw_non_xml_ws_text_string(tc, 24),
+                        NAMEID_FORMAT_ENTITY,
+                    );
+                }
+            };
             let value = match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(2)) {
                 0 => String::new(),
                 1 => draw_xml_ws_string(tc, 1, 8),
@@ -2773,7 +2925,7 @@ mod test {
             NameId {
                 name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
                 sp_name_qualifier: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
-                format: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
+                format,
                 sp_provided_id: draw_opt(tc, |tc| draw_xml_attr_string(tc, 16)),
                 value,
             }
@@ -2822,11 +2974,13 @@ mod test {
             }
         }
 
+        fn draw_absolute_uri(tc: &TestCase) -> String {
+            format!("urn:test:{}", draw_id_string(tc))
+        }
+
         fn draw_requested_authn_context(tc: &TestCase) -> RequestedAuthnContext {
             let is_class = tc.draw_silent(gs::booleans());
-            let uris = draw_vec(tc, 1, 3, |tc| {
-                format!("urn:test:{}", draw_xml_text_string(tc, 20))
-            });
+            let uris = draw_vec(tc, 1, 3, draw_absolute_uri);
             let comparison = draw_opt(tc, |tc| tc.draw_silent(gs::sampled_from(AUTH_COMPARISONS)));
             let refs = if is_class {
                 AuthnContextRefs::ClassRefs(uris)
@@ -2910,7 +3064,7 @@ mod test {
         fn draw_status(tc: &TestCase) -> Status {
             let nested = draw_opt(tc, |tc| {
                 Box::new(StatusCode {
-                    value: draw_xml_attr_string(tc, 20),
+                    value: draw_absolute_uri(tc),
                     nested: None,
                 })
             });

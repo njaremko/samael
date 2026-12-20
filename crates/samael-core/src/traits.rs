@@ -210,16 +210,20 @@ impl<T: ToXmlDocument + ?Sized> ToXmlDocument for &T {}
 
 /// Pushes `name="value"` onto `elem`, escaping XML markup and XML 1.0 §3.3.3 normalized
 /// whitespace (`\t`, `\n`, `\r`) as character references so attribute values round-trip
-/// losslessly.
+/// losslessly. Escaping apostrophes inside double quotes can push an otherwise valid
+/// namespace declaration over the raw `xmlns` byte limit.
 #[doc(hidden)]
 #[inline]
 pub fn push_xml_attr(elem: &mut BytesStart<'_>, name: &str, value: &str) {
     if !value
         .as_bytes()
         .iter()
-        .any(|&b| matches!(b, b'\t' | b'\n' | b'\r'))
+        .any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\t' | b'\n' | b'\r'))
     {
-        elem.push_attribute((name, value));
+        elem.push_attribute(Attribute {
+            key: QName(name.as_bytes()),
+            value: Cow::Borrowed(value.as_bytes()),
+        });
         return;
     }
     let mut escaped = String::with_capacity(value.len() + 8);
@@ -229,7 +233,6 @@ pub fn push_xml_attr(elem: &mut BytesStart<'_>, name: &str, value: &str) {
             '<' => escaped.push_str("&lt;"),
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
             '\t' => escaped.push_str("&#x9;"),
             '\n' => escaped.push_str("&#xA;"),
             '\r' => escaped.push_str("&#xD;"),
@@ -2404,7 +2407,7 @@ mod tests {
     #[test]
     fn xml_de_regression_f1_f3_f5_f6_f7() {
         use crate::attribute::AttributeValue;
-        use crate::ns::XML_XSI_NS;
+        use crate::ns::{XML_XS_NS, XML_XSI_NS};
 
         #[derive(Debug, Deserialize, PartialEq, Eq)]
         struct Root {
@@ -2520,7 +2523,7 @@ mod tests {
         .unwrap();
         assert_eq!(nil_empty.value, None);
         let nil_open_close: AttributeValue = deserialize_xml(&format!(
-            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xsi:type="xs:string" xsi:nil="1"></AttributeValue>"#
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xmlns:xs="{XML_XS_NS}" xsi:type="xs:string" xsi:nil="1"></AttributeValue>"#
         ))
         .unwrap();
         assert_eq!(nil_open_close.attribute_type.as_deref(), Some("xs:string"));

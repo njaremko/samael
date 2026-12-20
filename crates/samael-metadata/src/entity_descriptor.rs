@@ -20,7 +20,7 @@ use serde::{Deserialize, Deserializer};
 use crate::{
     AffiliationDescriptor, AttributeAuthorityDescriptor, AuthnAuthorityDescriptor, ContactPerson,
     Endpoint, IdpSsoDescriptor, Organization, PdpDescriptor, RoleDescriptor, SpSsoDescriptor,
-    check_entity_id, check_opt_id,
+    check_descriptor_id_and_signature, check_entity_id,
 };
 
 /// Maximum permitted nesting depth of `<EntitiesDescriptor>` elements.
@@ -159,7 +159,7 @@ impl EntitiesDescriptor {
                 "md:EntitiesDescriptor requires at least one descriptor",
             ));
         }
-        check_opt_id(self.id.as_deref())?;
+        check_descriptor_id_and_signature(self.id.as_deref(), self.signature.as_deref())?;
         let mut root = BytesStart::new(ENTITIES_DESCRIPTOR_NAME);
         root.push_attribute(("xmlns:md", SAML_METADATA_NS));
         root.push_attribute(("xmlns:ds", XML_DSIG_NS));
@@ -530,7 +530,7 @@ impl ToXmlDocument for EntityDescriptor {}
 impl ToXml for EntityDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
         check_entity_id(&self.entity_id)?;
-        check_opt_id(self.id.as_deref())?;
+        check_descriptor_id_and_signature(self.id.as_deref(), self.signature.as_deref())?;
         let has_roles = !self.idp_sso_descriptors.is_empty()
             || !self.sp_sso_descriptors.is_empty()
             || !self.authn_authority_descriptors.is_empty()
@@ -796,6 +796,146 @@ mod test {
         }
         affiliation.id = Some("_aff-1".to_owned());
         affiliation.to_xml().unwrap();
+    }
+
+    #[test]
+    fn signed_descriptors_require_matching_id_and_single_reference_before_writing() {
+        use samael_core::algorithms::{DigestAlgorithm, SignatureAlgorithm};
+        use samael_core::signature::Signature;
+
+        #[track_caller]
+        fn assert_rejected(value: &impl ToXml, expected: &str) {
+            let mut buf = Vec::new();
+            let result = value.to_writer(&mut buf);
+            assert!(
+                matches!(result, Err(XmlWriteError::UnsupportedContent(msg)) if msg == expected),
+                "expected UnsupportedContent({expected:?}), got {result:?}"
+            );
+            assert!(
+                buf.is_empty(),
+                "unexpected output: {}",
+                String::from_utf8_lossy(&buf)
+            );
+        }
+
+        fn template_sig(reference_id: &str) -> Signature {
+            Signature::template(
+                reference_id,
+                b"cert",
+                SignatureAlgorithm::RsaSha256,
+                DigestAlgorithm::Sha256,
+            )
+        }
+
+        const REQUIRE_ID: &str = "signed metadata descriptor requires an ID attribute";
+        const BAD_REF: &str =
+            "signed metadata descriptor signature must contain a single Reference targeting #<ID>";
+        const BAD_NCNAME: &str = "metadata ID must be a valid XML NCName";
+
+        fn check_cases<T: ToXml>(
+            target_id: &str,
+            mut build: impl FnMut(Option<&str>, Option<Signature>) -> T,
+        ) -> T {
+            let valid_sig = template_sig(target_id);
+
+            // Dangling signature without ID attribute.
+            assert_rejected(&build(None, Some(valid_sig.clone())), REQUIRE_ID);
+
+            // Invalid NCName ID is still rejected even when the signature targets it.
+            assert_rejected(&build(Some("123"), Some(template_sig("123"))), BAD_NCNAME);
+
+            // Mismatched #other URI.
+            assert_rejected(
+                &build(Some(target_id), Some(template_sig("_other"))),
+                BAD_REF,
+            );
+
+            // Empty URI="".
+            let mut empty_uri = valid_sig.clone();
+            empty_uri.signed_info.references[0].uri = Some(String::new());
+            assert_rejected(&build(Some(target_id), Some(empty_uri)), BAD_REF);
+
+            // Missing URI attribute and fragmentless URI.
+            let mut missing_uri = valid_sig.clone();
+            missing_uri.signed_info.references[0].uri = None;
+            assert_rejected(&build(Some(target_id), Some(missing_uri)), BAD_REF);
+
+            let mut bare_id_uri = valid_sig.clone();
+            bare_id_uri.signed_info.references[0].uri = Some(target_id.to_owned());
+            assert_rejected(&build(Some(target_id), Some(bare_id_uri)), BAD_REF);
+
+            // 0 references (must fail before Event::Start, not in SignedInfo::write_xml).
+            let mut zero_refs = valid_sig.clone();
+            zero_refs.signed_info.references.clear();
+            assert_rejected(&build(Some(target_id), Some(zero_refs)), BAD_REF);
+
+            // 2 references (even when both target #<ID>).
+            let mut two_refs = valid_sig.clone();
+            let dup = two_refs.signed_info.references[0].clone();
+            two_refs.signed_info.references.push(dup);
+            assert_rejected(&build(Some(target_id), Some(two_refs)), BAD_REF);
+
+            build(Some(target_id), Some(valid_sig))
+        }
+
+        let entity = check_cases("_entity", |id, sig| {
+            let mut descriptor = sp_entity("urn:sp");
+            descriptor.id = id.map(str::to_owned);
+            descriptor.signature = sig.map(Box::new);
+            descriptor
+        });
+        let entity_xml = entity.to_xml().expect("signed EntityDescriptor");
+        assert_strict_namespaces(&entity_xml);
+        assert_eq!(entity_xml.parse::<EntityDescriptor>().unwrap(), entity);
+
+        let entities = check_cases("_entities", |id, sig| {
+            let mut descriptor = EntitiesDescriptor::default();
+            descriptor.id = id.map(str::to_owned);
+            descriptor.signature = sig.map(Box::new);
+            descriptor
+                .descriptors
+                .push(EntityDescriptorType::EntityDescriptor(Box::new(sp_entity(
+                    "urn:sp",
+                ))));
+            descriptor
+        });
+        let entities_xml = entities.to_xml().expect("signed EntitiesDescriptor");
+        assert_strict_namespaces(&entities_xml);
+        assert_eq!(
+            entities_xml.parse::<EntitiesDescriptor>().unwrap(),
+            entities
+        );
+
+        let role = check_cases("_role", |id, sig| {
+            let mut descriptor = sp_entity("urn:sp").sp_sso_descriptors.remove(0);
+            descriptor.id = id.map(str::to_owned);
+            descriptor.signature = sig.map(Box::new);
+            descriptor
+        });
+        let role_xml = role.to_xml().expect("signed SpSsoDescriptor");
+        let role_with_md =
+            role_xml.replacen(' ', &format!(r#" xmlns:md="{SAML_METADATA_NS}" "#), 1);
+        assert_strict_namespaces(&role_with_md);
+        assert_eq!(
+            deserialize_xml::<SpSsoDescriptor>(&role_with_md).unwrap(),
+            role
+        );
+
+        let affiliation = check_cases("_aff", |id, sig| AffiliationDescriptor {
+            affiliation_owner_id: Some("urn:owner".to_owned()),
+            id: id.map(str::to_owned),
+            signature: sig,
+            affiliate_members: vec!["urn:member".to_owned()],
+            ..AffiliationDescriptor::default()
+        });
+        let affiliation_xml = affiliation.to_xml().expect("signed AffiliationDescriptor");
+        let affiliation_with_md =
+            affiliation_xml.replacen(' ', &format!(r#" xmlns:md="{SAML_METADATA_NS}" "#), 1);
+        assert_strict_namespaces(&affiliation_with_md);
+        assert_eq!(
+            deserialize_xml::<AffiliationDescriptor>(&affiliation_with_md).unwrap(),
+            affiliation
+        );
     }
 
     #[test]
@@ -1835,12 +1975,12 @@ mod test {
 
     #[test]
     fn test_signature_with_and_without_key_info() {
-        let with_ki = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sig.example.org">
+        let with_ki = r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_entity-with-ki" entityID="https://sig.example.org">
           <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
             <ds:SignedInfo>
               <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
               <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
-              <ds:Reference URI="">
+              <ds:Reference URI="#_entity-with-ki">
                 <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
                 <ds:DigestValue/>
               </ds:Reference>
@@ -1854,7 +1994,7 @@ mod test {
           <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
             <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
           </md:IDPSSODescriptor>
-        </md:EntityDescriptor>"#;
+        </md:EntityDescriptor>"##;
 
         let ed: EntityDescriptor = with_ki.parse().expect("signed EntityDescriptor");
         let ki = ed
@@ -1870,29 +2010,29 @@ mod test {
         assert_strict_namespaces(&xml);
         assert_eq!(xml.parse::<EntityDescriptor>().unwrap(), ed);
 
-        let without_ki = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sig.example.org">
+        let without_ki = r##"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_entity-without-ki" entityID="https://sig.example.org">
           <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
             <ds:SignedInfo>
               <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
               <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
-              <ds:Reference URI="">
+              <ds:Reference URI="#_entity-without-ki">
                 <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
                 <ds:DigestValue/>
               </ds:Reference>
             </ds:SignedInfo>
             <ds:SignatureValue/>
           </ds:Signature>
-        </md:EntityDescriptor>"#;
+        </md:EntityDescriptor>"##;
 
         let ed_no_ki: EntityDescriptor = without_ki.parse().expect("signed without KeyInfo");
         assert!(ed_no_ki.signature.as_ref().unwrap().key_info.is_none());
 
-        let entities_sig = r#"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata">
+        let entities_sig = r##"<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_entities-sig">
           <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
             <ds:SignedInfo>
               <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
               <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
-              <ds:Reference URI="">
+              <ds:Reference URI="#_entities-sig">
                 <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
                 <ds:DigestValue/>
               </ds:Reference>
@@ -1904,7 +2044,7 @@ mod test {
               <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
             </md:IDPSSODescriptor>
           </md:EntityDescriptor>
-        </md:EntitiesDescriptor>"#;
+        </md:EntitiesDescriptor>"##;
         let entities: EntitiesDescriptor = entities_sig.parse().expect("signed EntitiesDescriptor");
         assert!(entities.signature.is_some());
         let entities_xml = entities

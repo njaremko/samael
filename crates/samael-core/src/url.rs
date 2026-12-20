@@ -31,6 +31,31 @@ pub fn has_uri_scheme(uri: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
+/// Checks absolute URI syntax without interpreting scheme-specific components.
+/// Allows a single fragment delimiter and requires complete percent escapes.
+#[doc(hidden)]
+#[must_use]
+pub fn is_valid_absolute_uri(uri: &str) -> bool {
+    let Some((_, rest)) = uri.split_once(':') else {
+        return false;
+    };
+    has_uri_scheme(uri)
+        && !rest.is_empty()
+        && rest.bytes().all(is_valid_uri_byte)
+        && !rest
+            .split_once('#')
+            .is_some_and(|(_, frag)| frag.contains('#'))
+        && has_valid_percent_encoding(rest)
+}
+
+fn is_valid_uri_byte(b: u8) -> bool {
+    b.is_ascii_graphic()
+        && !matches!(
+            b,
+            b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'^' | b'\\'
+        )
+}
+
 /// Returns the exact byte length of [`rfc3986_percent_encode`]`(input)`, saturating on overflow.
 #[doc(hidden)]
 #[must_use]
@@ -165,14 +190,7 @@ pub fn validate_http_url(input: &str) -> Result<ParsedHttpUrl<'_>, UrlError> {
     }
 
     let tail = &input[scheme_len + authority.len()..];
-    if tail.bytes().any(|b| {
-        b >= 0x80
-            || matches!(
-                b,
-                b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'^' | b'\\'
-            )
-    }) || fragment.is_some_and(|frag| frag.contains('#'))
-    {
+    if !tail.bytes().all(is_valid_uri_byte) || fragment.is_some_and(|frag| frag.contains('#')) {
         return Err(UrlError::InvalidCharacter);
     }
     if !has_valid_percent_encoding(tail) {
@@ -419,6 +437,48 @@ pub fn for_each_decoded_query_param<'a, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_uri_accepts_schemes_fragments_and_escapes() {
+        for uri in [
+            "urn:oasis:names:tc:SAML:2.0:status:Success",
+            "http://example.org/",
+            "https://[2001:db8::1]:443/path?q=one&b=two#frag",
+            "https://example.org/a%2Fb#%23",
+            "urn:example:%c3%a9",
+            "a+B-1.2:!$&'()*+,;=~#",
+        ] {
+            assert!(is_valid_absolute_uri(uri), "{uri:?}");
+        }
+    }
+
+    #[test]
+    fn absolute_uri_rejects_invalid_schemes_characters_and_escapes() {
+        for uri in [
+            "",
+            "urn:",
+            "relative/path",
+            ":missing-scheme",
+            "1bad:example",
+            "not_valid:example",
+            "urn:example:%GG",
+            "urn:example:%ZZ",
+            "urn:example:%2",
+            "urn:example:%",
+            "urn:example:a b",
+            "urn:example:<x>",
+            "urn:example:a#b#c",
+            "urn:example:é",
+        ] {
+            assert!(!is_valid_absolute_uri(uri), "{uri:?}");
+        }
+        for ch in "\0\t\n\r\x7f<>\"{}|\\^`".chars() {
+            assert!(
+                !is_valid_absolute_uri(&format!("urn:example:{ch}")),
+                "{ch:?}"
+            );
+        }
+    }
 
     #[test]
     fn validate_http_url_accepts_valid_inputs() {

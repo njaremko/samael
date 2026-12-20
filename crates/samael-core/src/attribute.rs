@@ -10,10 +10,12 @@ use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor};
 
 use crate::impl_xml_struct_deserialize;
-use crate::ns::{SAML_ASSERTION_NS, XML_NAMESPACE, XML_XS_NS, XML_XSI_NS, XMLNS_NAMESPACE};
+use crate::ns::{
+    ATTRNAME_FORMAT_BASIC, SAML_ASSERTION_NS, XML_NAMESPACE, XML_XS_NS, XML_XSI_NS, XMLNS_NAMESPACE,
+};
 use crate::traits::{
-    ToXml, XmlWriteError, XmlWriter, find_disallowed_xml_char, is_valid_ncname, push_opt_attr,
-    push_xml_attr, set_unique_field, trim_xml_ws, write_all, write_xml_text,
+    ToXml, XmlWriteError, XmlWriter, find_disallowed_xml_char, is_valid_ncname, is_valid_xml_name,
+    push_opt_attr, push_xml_attr, set_unique_field, trim_xml_ws, write_all, write_xml_text,
 };
 
 const ATTRIBUTE_VALUE_NAME: &str = "saml2:AttributeValue";
@@ -38,13 +40,16 @@ pub struct AttributeValue {
     /// During deserialization, QNames resolving to `xs`, `xsi`, `saml2`, or `xml` are
     /// canonicalized to `<prefix>:<local>`, while QNames bound to custom namespaces are
     /// preserved in Clark notation (`{namespace-uri}LocalName`) so serialization can re-emit
-    /// their namespace declaration losslessly.
+    /// their namespace declaration losslessly. Unbound prefixes on `xsi:type` are preserved
+    /// as written because Exclusive C14N strips namespace declarations that are not visibly
+    /// utilized in element or attribute names (such as `xmlns:xs` on `xsi:type="xs:string"`).
     pub attribute_type: Option<String>,
     /// Text content (`Some("")` for empty), or `None` for explicit `xsi:nil="true"`.
     ///
-    /// For `xsi:type="xs:QName"`, deserialization resolves text like [`Self::attribute_type`]:
-    /// `xs:`, `xsi:`, `saml2:`, or `xml:` for known namespaces and `{namespace-uri}LocalName`
-    /// for custom ones. Serialization re-emits the namespace binding losslessly.
+    /// For `xsi:type="xs:QName"` (with a bound XML Schema namespace), deserialization resolves
+    /// text like [`Self::attribute_type`]: `xs:`, `xsi:`, `saml2:`, or `xml:` for known
+    /// namespaces and `{namespace-uri}LocalName` for custom ones, rejecting unbound nonempty
+    /// prefixes. Serialization re-emits the namespace binding losslessly.
     pub value: Option<String>,
 }
 
@@ -265,6 +270,13 @@ const ATTRIBUTE_NAME: &str = "saml2:Attribute";
 
 impl ToXml for Attribute {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.name_format.as_deref().map(trim_xml_ws) == Some(ATTRNAME_FORMAT_BASIC)
+            && !is_valid_xml_name(&self.name)
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "basic-format Attribute Name must be a valid XML Name",
+            ));
+        }
         let mut root = BytesStart::new(ATTRIBUTE_NAME);
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
         push_xml_attr(&mut root, "Name", self.name.as_str());
@@ -285,9 +297,9 @@ mod test {
     #[test]
     fn test_attribute_value_round_trip_and_escaping() {
         let attr = Attribute {
-            friendly_name: Some(r#"A & "B""#.to_owned()),
+            friendly_name: Some(r#"A & "B's""#.to_owned()),
             name: "attr<1>".to_owned(),
-            name_format: Some("urn:oasis:names:tc:SAML:2.0:attrname-format:basic".to_owned()),
+            name_format: None,
             values: vec![
                 AttributeValue {
                     attribute_type: Some("xs:string".to_owned()),
@@ -311,11 +323,48 @@ mod test {
         let xml = attr.to_xml().expect("failed to serialize Attribute");
         assert!(xml.contains(r#"xsi:type="xs:string""#));
         assert!(xml.contains(r#"xsi:nil="true""#));
+        assert!(xml.contains(r#"FriendlyName="A &amp; &quot;B's&quot;""#));
         assert!(!xml.contains("<script>"));
         assert!(xml.contains("&lt;script&gt;"));
 
         let reparsed: Attribute = deserialize_xml(&xml).expect("failed to re-parse Attribute");
         assert_eq!(reparsed, attr);
+    }
+
+    #[test]
+    fn basic_attribute_requires_xml_name_before_writing() {
+        let padded = format!(" \t{ATTRNAME_FORMAT_BASIC}\r\n");
+        for format in [ATTRNAME_FORMAT_BASIC, &padded] {
+            for name in ["1bad", "attr<1>"] {
+                let attr = Attribute {
+                    name: name.to_owned(),
+                    name_format: Some(format.to_owned()),
+                    ..Attribute::default()
+                };
+                let mut bytes = Vec::new();
+                assert!(matches!(
+                    attr.to_writer(&mut bytes),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "basic-format Attribute Name must be a valid XML Name"
+                    ))
+                ));
+                assert!(bytes.is_empty());
+            }
+        }
+        for (name, format) in [
+            ("mail", Some(ATTRNAME_FORMAT_BASIC)),
+            ("a:b", Some(ATTRNAME_FORMAT_BASIC)),
+            ("attr<1>", None),
+            ("attr<1>", Some("urn:example:custom")),
+        ] {
+            let attr = Attribute {
+                name: name.to_owned(),
+                name_format: format.map(str::to_owned),
+                ..Attribute::default()
+            };
+            let xml = attr.to_xml().unwrap();
+            assert_eq!(deserialize_xml::<Attribute>(&xml).unwrap(), attr);
+        }
     }
 
     #[test]
@@ -341,7 +390,7 @@ mod test {
 
     #[test]
     fn test_attribute_value_deserializes_xsi_type() {
-        let xml = r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xs:string">hello</saml:AttributeValue>"#;
+        let xml = r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema" xsi:type="xs:string">hello</saml:AttributeValue>"#;
         let parsed: AttributeValue = deserialize_xml(xml).expect("failed to parse AttributeValue");
         assert_eq!(parsed.attribute_type.as_deref(), Some("xs:string"));
         assert_eq!(parsed.value.as_deref(), Some("hello"));
@@ -361,7 +410,7 @@ mod test {
         assert_eq!(unprefixed.value.as_deref(), Some("plain"));
 
         let both: AttributeValue = deserialize_xml(
-            r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" type="spoof" xsi:type="xs:integer">42</saml:AttributeValue>"#,
+            r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema" type="spoof" xsi:type="xs:integer">42</saml:AttributeValue>"#,
         )
         .expect("unprefixed type and xsi:type together should succeed");
         assert_eq!(both.attribute_type.as_deref(), Some("xs:integer"));
@@ -465,6 +514,58 @@ mod test {
         };
         let ws_xml = ws_attr.to_xml().unwrap();
         assert_eq!(deserialize_xml::<Attribute>(&ws_xml).unwrap(), ws_attr);
+    }
+
+    #[test]
+    fn attribute_value_rejects_unbound_qname_text_and_tolerates_c14n_xsi_type() {
+        let xml = format!(
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xmlns:xs="{XML_XS_NS}"
+                xsi:type="xs:QName">xsd:Employee</AttributeValue>"#
+        );
+        assert!(matches!(
+            deserialize_xml::<AttributeValue>(&xml),
+            Err(ParseError::InvalidValue(msg))
+                if msg == "unbound namespace prefix in AttributeValue QName"
+        ));
+        // Exclusive C14N strips `xmlns:xs` when `xs` only appears inside `xsi:type="xs:string"`.
+        let c14n_xml = format!(
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xsi:type="xs:string">alice</AttributeValue>"#
+        );
+        let parsed: AttributeValue = deserialize_xml(&c14n_xml).unwrap();
+        assert_eq!(parsed.attribute_type.as_deref(), Some("xs:string"));
+        assert_eq!(parsed.value.as_deref(), Some("alice"));
+        // Unbound `xsi:type="xs:QName"` must not resolve element text as an XML Schema QName.
+        let unbound_qname_type = format!(
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xmlns:t="urn:example" xsi:type="xs:QName">t:Role</AttributeValue>"#
+        );
+        let parsed_unbound: AttributeValue = deserialize_xml(&unbound_qname_type).unwrap();
+        assert_eq!(parsed_unbound.attribute_type.as_deref(), Some("xs:QName"));
+        assert_eq!(parsed_unbound.value.as_deref(), Some("t:Role"));
+    }
+
+    #[test]
+    fn only_attribute_value_resolves_xsi_type() {
+        let xml = format!(
+            r#"<Attribute Name="role" xmlns:xsi="{XML_XSI_NS}" xsi:type="example:Custom">
+                <AttributeValue xsi:type=" Employee ">alice</AttributeValue>
+            </Attribute>"#
+        );
+        let attr: Attribute = deserialize_xml(&xml).unwrap();
+        assert_eq!(attr.values[0].attribute_type.as_deref(), Some("Employee"));
+    }
+
+    #[test]
+    fn qname_namespace_apostrophes_round_trip_without_expansion() {
+        let uri = format!("https://example.org/{}", "'".repeat(350));
+        let xml = format!(
+            r#"<AttributeValue xmlns:xsi="{XML_XSI_NS}" xmlns:xs="{XML_XS_NS}"
+                xmlns:t="{uri}" xsi:type="xs:QName">t:Employee</AttributeValue>"#
+        );
+        let value: AttributeValue = deserialize_xml(&xml).unwrap();
+        let wire = value.to_xml().unwrap();
+        assert!(!wire.contains("&apos;"));
+        assert!(wire.contains(&uri));
+        assert_eq!(deserialize_xml::<AttributeValue>(&wire).unwrap(), value);
     }
 
     #[test]

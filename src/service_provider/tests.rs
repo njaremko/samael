@@ -5891,6 +5891,11 @@ fn test_builder_requires_uri_scheme_on_authn_name_id_format() {
         ("/relative/format", "/relative/format"),
         (":missing-scheme", ":missing-scheme"),
         ("1bad:scheme", "1bad:scheme"),
+        ("urn:example:%ZZ", "urn:example:%ZZ"),
+        ("urn:example:%2", "urn:example:%2"),
+        ("urn:", "urn:"),
+        ("urn:example:a b", "urn:example:a b"),
+        (" \turn:example:%ZZ\r\n ", "urn:example:%ZZ"),
     ] {
         let cfg_err = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
             .authn_name_id_format(raw)
@@ -6115,7 +6120,7 @@ fn test_padded_protocol_version_rejected() {
         default_authn_statement_xml(),
     );
 
-    // Padded Response Version=" 2.0 " -> rejected (Core §§1.3.1, 4.1.2).
+    // Padded Response Version=" 2.0 " -> rejected (Core §§1.3.1, 4.1.3.2).
     let padded_resp_xml = sample_response_xml(
         "r-ver",
         "2025-03-04T21:05:00Z",
@@ -6138,7 +6143,7 @@ fn test_padded_protocol_version_rejected() {
         Err(Error::InvalidProtocolVersion { ref version }) if version == " 2.0 "
     ));
 
-    // Padded Assertion Version=" 2.0 " -> rejected (Core §§1.3.1, 4.1.3).
+    // Padded Assertion Version=" 2.0 " -> rejected (Core §§1.3.1, 4.1.2).
     let padded_assertion_xml =
         valid_assertion.replacen(r#"Version="2.0""#, r#"Version=" 2.0 ""#, 1);
     let padded_assertion: Assertion = padded_assertion_xml.parse().unwrap();

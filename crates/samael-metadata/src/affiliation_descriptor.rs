@@ -9,7 +9,7 @@ use samael_core::traits::{
     write_all, write_opt, write_text_elements,
 };
 
-use crate::{KeyDescriptor, check_entity_id, check_opt_id};
+use crate::{KeyDescriptor, check_descriptor_id_and_signature, check_entity_id};
 
 const NAME: &str = "md:AffiliationDescriptor";
 
@@ -60,7 +60,7 @@ impl ToXml for AffiliationDescriptor {
                     "md:AffiliationDescriptor requires affiliationOwnerID",
                 ))?;
         check_entity_id(owner)?;
-        check_opt_id(self.id.as_deref())?;
+        check_descriptor_id_and_signature(self.id.as_deref(), self.signature.as_ref())?;
         if self.affiliate_members.is_empty() {
             return Err(XmlWriteError::UnsupportedContent(
                 "md:AffiliationDescriptor requires at least one AffiliateMember",

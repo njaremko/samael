@@ -31,6 +31,9 @@ pub const MDUI_NAMESPACE: &str = "urn:oasis:names:tc:SAML:metadata:ui";
 pub const SUBJECT_CONFIRMATION_METHOD_BEARER: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 /// SAML 2.0 `Success` status code URI.
 pub const SAML_STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
+/// SAML 2.0 basic attribute name format URI (Core §8.2.3).
+#[doc(hidden)]
+pub const ATTRNAME_FORMAT_BASIC: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
 /// SAML 2.0 entity `NameID` format URI.
 pub const NAMEID_FORMAT_ENTITY: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:entity";
 /// SAML 2.0 encrypted `NameID` format URI (Core §3.4.1.1).

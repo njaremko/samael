@@ -1,12 +1,13 @@
 use jiff::{SignedDuration, Timestamp};
 use samael_core::attribute::{Attribute, AttributeValue};
 use samael_core::ns::{
-    MAX_NAME_ID_CHARS, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_ENTITY, NAMEID_FORMAT_PERSISTENT,
-    NAMEID_FORMAT_TRANSIENT, SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER,
+    ATTRNAME_FORMAT_BASIC, MAX_NAME_ID_CHARS, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_ENTITY,
+    NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT, SAML_STATUS_SUCCESS,
+    SUBJECT_CONFIRMATION_METHOD_BEARER,
 };
 use samael_core::timing::truncate_millis;
 use samael_core::traits::{is_valid_ncname, is_valid_xml_name, trim_xml_ws};
-use samael_core::url::{has_uri_scheme, validate_http_endpoint_url};
+use samael_core::url::{is_valid_absolute_uri, validate_http_endpoint_url};
 use samael_crypto::{
     EntropySource, SigningCredentials, gen_saml_assertion_id_with_rng,
     gen_saml_response_id_with_rng,
@@ -33,8 +34,6 @@ pub const DEFAULT_AUTHN_CONTEXT_CLASS_REF: &str =
 
 /// Default assertion and subject-confirmation validity lifetime (5 minutes).
 pub const DEFAULT_RESPONSE_VALIDITY: SignedDuration = SignedDuration::from_secs(300);
-
-const ATTRNAME_FORMAT_BASIC: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AttributeValues<'a> {
@@ -240,7 +239,10 @@ impl<'a> AuthnResponseParams<'a> {
     ///
     /// If the request specifies a `Subject`, the returned `NameID` must strongly match the
     /// requested `NameID` (Core §§3.3.4, 3.4.1.4) unless `NameIDPolicy` requests a different
-    /// specific format; requests whose `Subject` lacks a plaintext `NameID` or specifies
+    /// specific format. In that cross-format case, the caller is still responsible for
+    /// establishing that `subject_name_id` identifies the same principal as the requested
+    /// `Subject/NameID` (SAML Core §3.4.1.4, Errata E75). In all cases (including cross-format
+    /// requests), requests whose `Subject` lacks a plaintext `NameID` or specifies
     /// `NameQualifier`, `SPNameQualifier`, or `SPProvidedID` are rejected with
     /// [`Error::SubjectMismatch`].
     ///
@@ -383,7 +385,7 @@ impl<'a> AuthnResponseParams<'a> {
 
     fn validate_name_id(&self) -> Result<(), Error> {
         let format = self.name_id_format;
-        assert!(format == trim_xml_ws(format) && has_uri_scheme(format));
+        assert!(format == trim_xml_ws(format) && is_valid_absolute_uri(format));
         let policy_format = if let Some(policy) = self.requested_name_id_policy {
             let requested = policy.format.as_deref().map(trim_xml_ws);
             // We emit only plaintext NameID and cannot authorize affiliations (Core §3.4.1.1, E15).
@@ -402,6 +404,12 @@ impl<'a> AuthnResponseParams<'a> {
             let Some(req_nid) = subject.name_id.as_ref() else {
                 return Err(Error::SubjectMismatch);
             };
+            if req_nid.name_qualifier.is_some()
+                || req_nid.sp_name_qualifier.is_some()
+                || req_nid.sp_provided_id.is_some()
+            {
+                return Err(Error::SubjectMismatch);
+            }
             let req_format = req_nid
                 .format
                 .as_deref()
@@ -410,13 +418,10 @@ impl<'a> AuthnResponseParams<'a> {
             // Core §3.4.1.4 + Errata E75: a NameIDPolicy requesting a different specific format
             // permits a format/value change (verified above); otherwise enforce strong matching
             // (Core §3.3.4) against our unqualified NameID output.
-            if !policy_format.is_some_and(|pf| pf != req_format) {
-                let unqualified = req_nid.name_qualifier.is_none()
-                    && req_nid.sp_name_qualifier.is_none()
-                    && req_nid.sp_provided_id.is_none();
-                if self.subject_name_id != req_nid.value || format != req_format || !unqualified {
-                    return Err(Error::SubjectMismatch);
-                }
+            if !policy_format.is_some_and(|pf| pf != req_format)
+                && (self.subject_name_id != req_nid.value || format != req_format)
+            {
+                return Err(Error::SubjectMismatch);
             }
         }
         if format == NAMEID_FORMAT_ENCRYPTED {
@@ -575,13 +580,13 @@ pub(crate) fn build_response_template(
             )));
         }
     }
-    if !has_uri_scheme(params.name_id_format) {
+    if !is_valid_absolute_uri(params.name_id_format) {
         return Err(Error::InvalidConfiguration(format!(
             "response name_id_format must be an absolute URI: {}",
             params.name_id_format
         )));
     }
-    if !has_uri_scheme(params.authn_context_class_ref) {
+    if !is_valid_absolute_uri(params.authn_context_class_ref) {
         return Err(Error::InvalidConfiguration(format!(
             "response authn_context_class_ref must be an absolute URI: {}",
             params.authn_context_class_ref
@@ -608,7 +613,7 @@ pub(crate) fn build_response_template(
                     "response attribute format must not be empty".to_owned(),
                 ));
             }
-            if !has_uri_scheme(format) {
+            if !is_valid_absolute_uri(format) {
                 return Err(Error::InvalidConfiguration(format!(
                     "response attribute format must be an absolute URI: {format}"
                 )));

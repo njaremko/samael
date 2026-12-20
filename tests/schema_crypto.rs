@@ -406,6 +406,29 @@ fn decrypt_response_encrypted_fixture() {
 }
 
 #[test]
+fn decrypt_encrypted_data_type_trims_xml_whitespace() {
+    let key = load_sp_rsa();
+    let response: Response = RESPONSE_ENCRYPTED_XML.parse().unwrap();
+    let mut ea = response.encrypted_assertion.unwrap();
+
+    ea.data.as_mut().unwrap().ty = Some(format!("\t{XMLENC_ELEMENT_TYPE} "));
+    let xml = ea.decrypt_to_xml(&key).unwrap();
+    let assertion: Assertion = xml.parse().unwrap();
+    assert_eq!(assertion.id, "_bb0e31bd93b04d8da9c675bd58c22757");
+
+    for bad_type in [
+        " \thttp://www.w3.org/2001/04/xmlenc#Content\r\n ".to_owned(),
+        format!("\u{00A0}{XMLENC_ELEMENT_TYPE}"),
+    ] {
+        ea.data.as_mut().unwrap().ty = Some(bad_type);
+        assert!(matches!(
+            ea.decrypt_to_xml(&key),
+            Err(CryptoError::DecryptionFailed)
+        ));
+    }
+}
+
+#[test]
 fn decrypt_all_aes_gcm_and_cbc_modes() {
     let (key, _, _) = load_idp_rsa();
     for &alg in ContentEncryptionAlgorithm::ALL {

@@ -89,7 +89,7 @@ let config: SpConfig = ServiceProvider::builder(
     "https://sp.example.com",
     "https://sp.example.com/acs",
 )
-.signing_credentials(creds)
+.signing_credentials(creds.clone())
 .decryption(decryption)
 .require_assertions_signed(true)
 .build_config()?; // or `.build_with_idp(idp_metadata)?` for a single tenant

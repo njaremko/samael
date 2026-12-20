@@ -549,8 +549,17 @@ fn check_no_cdata_end(bytes: &[u8]) -> Result<(), ParseError> {
     }
 }
 
-// Preserve malformed or unbound names for validation on write, as for xsi:type.
-fn resolve_qname_into(ns_scope: &NsScope<'_>, raw: &str, out: &mut String) {
+// Resolve a valid XML QName in `ns_scope`, returning whether it expands to `xs:QName`.
+// Malformed syntax is preserved for validation on write. When `reject_unbound` is true
+// (`xs:QName` element text), unbound nonempty prefixes fail immediately so serialization
+// cannot invent namespace bindings; `xsi:type` keeps unbound prefixes because Exclusive C14N
+// strips namespace declarations that are not visibly utilized in element/attribute names.
+fn resolve_qname_into(
+    ns_scope: &NsScope<'_>,
+    raw: &str,
+    out: &mut String,
+    reject_unbound: bool,
+) -> Result<bool, ParseError> {
     let trimmed = trim_xml_ws(raw);
     let (prefix, local) = match trimmed.split_once(':') {
         Some((prefix, local)) if is_valid_ncname(prefix) && is_valid_ncname(local) => {
@@ -559,12 +568,17 @@ fn resolve_qname_into(ns_scope: &NsScope<'_>, raw: &str, out: &mut String) {
         None if is_valid_ncname(trimmed) => ("", trimmed),
         _ => {
             out.push_str(raw);
-            return;
+            return Ok(false);
         }
     };
     let Some(binding) = ns_scope.get(prefix) else {
+        if reject_unbound && !prefix.is_empty() {
+            return Err(ParseError::InvalidValue(
+                "unbound namespace prefix in AttributeValue QName".to_owned(),
+            ));
+        }
         out.push_str(trimmed);
-        return;
+        return Ok(false);
     };
     match binding.kind {
         NsKind::Xs => out.push_str("xs:"),
@@ -579,6 +593,7 @@ fn resolve_qname_into(ns_scope: &NsScope<'_>, raw: &str, out: &mut String) {
         }
     }
     out.push_str(local);
+    Ok(binding.kind == NsKind::Xs && local == "QName")
 }
 
 fn xsi_nil_error() -> ParseError {
@@ -860,7 +875,7 @@ impl<'de> XmlDeserializer<'de> {
                         value,
                     });
                 }
-                NsKind::Xsi if alocal == "type" => {
+                NsKind::Xsi if alocal == "type" && local == "AttributeValue" => {
                     let raw = normalize_xml_attr(&attr)?;
                     let trimmed = trim_xml_ws(&raw);
                     // Reserve `{uri}LocalName` Clark notation exclusively for resolved custom
@@ -871,8 +886,8 @@ impl<'de> XmlDeserializer<'de> {
                         ));
                     }
                     let start = self.attr_arena.len();
-                    resolve_qname_into(&self.ns_scope, &raw, &mut self.attr_arena);
-                    is_qname_type = &self.attr_arena[start..] == "xs:QName";
+                    is_qname_type =
+                        resolve_qname_into(&self.ns_scope, &raw, &mut self.attr_arena, false)?;
                     self.attrs_pool.push(ParsedAttr {
                         key: AttrKey::Static("@xsi:type"),
                         value: start..self.attr_arena.len(),
@@ -1044,7 +1059,7 @@ impl<'de> XmlDeserializer<'de> {
                     ));
                 }
                 let mut resolved = String::new();
-                resolve_qname_into(&self.ns_scope, text, &mut resolved);
+                resolve_qname_into(&self.ns_scope, text, &mut resolved, true)?;
                 self.text_cow = Cow::Owned(resolved);
                 using_buf = false;
             }

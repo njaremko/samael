@@ -3381,9 +3381,7 @@ fn test_response_builder_xml_ws_only_and_cert_cap_const() {
 
     let idp = test_idp_from_fixtures();
     let now: Timestamp = "2027-01-15T12:00:00Z".parse().unwrap();
-    let nbsp_attrs = [ResponseAttribute::new("\u{00A0}", "v")
-        .with_format("urn:example:\u{00A0}")
-        .with_friendly_name("\u{00A0}")];
+    let nbsp_attrs = [ResponseAttribute::new("\u{00A0}", "v").with_friendly_name("\u{00A0}")];
     let nbsp_params = AuthnResponseParams::new(
         "\u{00A0}",
         "\u{00A0}",
@@ -3393,12 +3391,26 @@ fn test_response_builder_xml_ws_only_and_cert_cap_const() {
     .session_index("\u{00A0}")
     .attributes(&nbsp_attrs);
     let nbsp_resp = idp.build_response_template_at(&nbsp_params, now).unwrap();
-    assert_eq!(
-        nbsp_resp.assertion.unwrap().attribute_statements[0].attributes[0]
-            .name_format
-            .as_deref(),
-        Some("urn:example:\u{00A0}")
-    );
+    let nbsp_attr = &nbsp_resp.assertion.unwrap().attribute_statements[0].attributes[0];
+    assert_eq!(nbsp_attr.name, "\u{00A0}");
+    assert_eq!(nbsp_attr.friendly_name.as_deref(), Some("\u{00A0}"));
+
+    for nbsp_fmt in ["\u{00A0}", "urn:example:\u{00A0}"] {
+        let attrs = [ResponseAttribute::new("a", "v").with_format(nbsp_fmt)];
+        let params = AuthnResponseParams::new(
+            "https://idp.example.com",
+            "https://sp.example.com",
+            "https://sp.example.com/acs",
+            "alice",
+        )
+        .attributes(&attrs);
+        let err = idp.build_response_template_at(&params, now).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidConfiguration(ref msg)
+                if msg.contains("absolute URI") && msg.contains(nbsp_fmt)
+        ));
+    }
 
     let nbsp_irt = AuthnResponseParams::new(
         "https://idp.example.com",
@@ -4440,8 +4452,16 @@ fn test_response_attribute_format_validation_and_basic_xml_name() {
         idp.build_response_template_at(&params, now)
     };
 
-    // Relative URIs are rejected.
-    for bad_fmt in ["basic", "  basic  ", "/relative/format"] {
+    // Relative and malformed URIs are rejected.
+    for bad_fmt in [
+        "basic",
+        "  basic  ",
+        "/relative/format",
+        "urn:example:%ZZ",
+        "urn:example:%2",
+        "urn:",
+        "urn:example:a b",
+    ] {
         let attrs = [ResponseAttribute::new("email", "a@b.com").with_format(bad_fmt)];
         assert!(matches!(
             build_with(&attrs),
@@ -4487,5 +4507,85 @@ fn test_response_attribute_format_validation_and_basic_xml_name() {
         build_with(&omitted).unwrap();
         let with_uri = [ResponseAttribute::new(non_xml_name, "v").with_format(uri_fmt)];
         build_with(&with_uri).unwrap();
+    }
+}
+
+#[test]
+fn test_response_builder_rejects_malformed_name_id_format_and_authn_context_uris() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let idp = test_idp_from_fixtures();
+    let malformed = [
+        "urn:example:%ZZ",
+        "urn:example:%2",
+        "urn:",
+        "urn:example:a b",
+        " \turn:example:%ZZ\r\n ",
+    ];
+
+    for bad_uri in malformed {
+        let bad_name_id = AuthnResponseParams::new(
+            ISSUER,
+            "https://sp.example.com",
+            "https://sp.example.com/acs",
+            "alice",
+        )
+        .name_id_format(bad_uri);
+        assert!(matches!(
+            idp.build_response_template_at(&bad_name_id, now),
+            Err(Error::InvalidConfiguration(ref msg)) if msg.contains("absolute URI")
+        ));
+
+        let bad_authn_ctx = AuthnResponseParams::new(
+            ISSUER,
+            "https://sp.example.com",
+            "https://sp.example.com/acs",
+            "alice",
+        )
+        .authn_context_class_ref(bad_uri);
+        assert!(matches!(
+            idp.build_response_template_at(&bad_authn_ctx, now),
+            Err(Error::InvalidConfiguration(ref msg)) if msg.contains("absolute URI")
+        ));
+    }
+}
+
+#[test]
+fn test_for_request_cross_format_qualified_subject_mismatch() {
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let idp = test_idp_from_fixtures();
+    let sp = sp_metadata_with_certs(&[]);
+    let base_request = sample_redirect_authn_request_xml(now);
+    let email = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
+    let persistent = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
+
+    for qual_attr in [
+        r#"NameQualifier="https://idp.example.com""#,
+        r#"SPNameQualifier="https://sp.example.com""#,
+        r#"SPProvidedID="sp-123""#,
+    ] {
+        for subject_name_id_xml in [
+            format!(
+                r#"<saml2:NameID Format="{email}" {qual_attr}>alice@example.com</saml2:NameID>"#
+            ),
+            format!(r#"<saml2:NameID {qual_attr}>alice</saml2:NameID>"#),
+        ] {
+            let xml = base_request.replace(
+                "</saml2p:AuthnRequest>",
+                &format!(
+                    r#"<saml2:Subject>{subject_name_id_xml}</saml2:Subject>
+                    <saml2p:NameIDPolicy Format="{persistent}"/></saml2p:AuthnRequest>"#
+                ),
+            );
+            let validated = UnverifiedAuthnRequest::from_xml(&xml)
+                .unwrap()
+                .validate_unsigned_at(&sp, DESTINATION, now)
+                .unwrap();
+            let params = AuthnResponseParams::for_request(ISSUER, &validated, "opaque-12345")
+                .name_id_format(persistent);
+            assert!(matches!(
+                idp.build_response_template_at(&params, now),
+                Err(Error::SubjectMismatch)
+            ));
+        }
     }
 }
