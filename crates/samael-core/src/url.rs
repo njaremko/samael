@@ -31,21 +31,96 @@ pub fn has_uri_scheme(uri: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-/// Checks absolute URI syntax without interpreting scheme-specific components.
-/// Allows a single fragment delimiter and requires complete percent escapes.
+/// Checks RFC 3986 absolute URI reference syntax (scheme, authority when present, path,
+/// optional query/fragment, and complete percent escapes).
 #[doc(hidden)]
 #[must_use]
 pub fn is_valid_absolute_uri(uri: &str) -> bool {
     let Some((_, rest)) = uri.split_once(':') else {
         return false;
     };
-    has_uri_scheme(uri)
+    if !has_uri_scheme(uri)
+        || rest.is_empty()
+        || !rest.bytes().all(is_valid_uri_byte)
+        || !has_valid_percent_encoding(rest)
+    {
+        return false;
+    }
+    let (before_query, query, fragment) = split_uri_query_fragment(rest);
+    if fragment.is_some_and(|frag| frag.contains('#') || contains_bracket(frag))
+        || query.is_some_and(contains_bracket)
+    {
+        return false;
+    }
+    if let Some(after_slashes) = before_query.strip_prefix("//") {
+        let (authority, path) = after_slashes
+            .split_once('/')
+            .map_or((after_slashes, ""), |(auth, p)| (auth, p));
+        !contains_bracket(path) && is_valid_uri_authority(authority)
+    } else {
+        !contains_bracket(before_query)
+    }
+}
+
+fn contains_bracket(s: &str) -> bool {
+    s.as_bytes().iter().any(|&b| matches!(b, b'[' | b']'))
+}
+
+fn is_valid_uri_authority(authority: &str) -> bool {
+    let hostport = match authority.split_once('@') {
+        Some((userinfo, rest)) => {
+            if contains_bracket(userinfo) || rest.contains('@') {
+                return false;
+            }
+            rest
+        }
+        None => authority,
+    };
+    if let Some(ip_rest) = hostport.strip_prefix('[') {
+        let Some((ip_lit, after_bracket)) = ip_rest.split_once(']') else {
+            return false;
+        };
+        let valid_ip = ip_lit.parse::<Ipv6Addr>().is_ok() || is_valid_ipvfuture(ip_lit);
+        let valid_port = after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
+        valid_ip && valid_port
+    } else {
+        if contains_bracket(hostport) {
+            return false;
+        }
+        match hostport.split_once(':') {
+            Some((_, port)) => port.bytes().all(|b| b.is_ascii_digit()),
+            None => true,
+        }
+    }
+}
+
+fn is_valid_ipvfuture(s: &str) -> bool {
+    let Some((ver, rest)) = s.strip_prefix(['v', 'V']).and_then(|r| r.split_once('.')) else {
+        return false;
+    };
+    !ver.is_empty()
+        && ver.bytes().all(|b| b.is_ascii_hexdigit())
         && !rest.is_empty()
-        && rest.bytes().all(is_valid_uri_byte)
-        && !rest
-            .split_once('#')
-            .is_some_and(|(_, frag)| frag.contains('#'))
-        && has_valid_percent_encoding(rest)
+        && rest.bytes().all(|b| {
+            is_rfc3986_unreserved(b)
+                || matches!(
+                    b,
+                    b'!' | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                )
+        })
 }
 
 fn is_valid_uri_byte(b: u8) -> bool {
@@ -444,6 +519,8 @@ mod tests {
             "urn:oasis:names:tc:SAML:2.0:status:Success",
             "http://example.org/",
             "https://[2001:db8::1]:443/path?q=one&b=two#frag",
+            "https://[v1.fe80::a+en1]/path",
+            "https://user:pass@example.org:/path",
             "https://example.org/a%2Fb#%23",
             "urn:example:%c3%a9",
             "a+B-1.2:!$&'()*+,;=~#",
@@ -461,6 +538,16 @@ mod tests {
             ":missing-scheme",
             "1bad:example",
             "not_valid:example",
+            "https://example.org:abc/class",
+            "https://example.org:443:80/class",
+            "https://user@host@other/class",
+            "https://[not-ipv6]/class",
+            "https://[::1]:abc/class",
+            "https://[::1]extra/class",
+            "https://example.org/bad[bracket]",
+            "https://example.org/?q=[1]",
+            "https://example.org/#[1]",
+            "urn:example:[bad]",
             "urn:example:%GG",
             "urn:example:%ZZ",
             "urn:example:%2",

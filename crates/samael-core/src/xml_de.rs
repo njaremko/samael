@@ -552,8 +552,10 @@ fn check_no_cdata_end(bytes: &[u8]) -> Result<(), ParseError> {
 // Resolve a valid XML QName in `ns_scope`, returning whether it expands to `xs:QName`.
 // Malformed syntax is preserved for validation on write. When `reject_unbound` is true
 // (`xs:QName` element text), unbound nonempty prefixes fail immediately so serialization
-// cannot invent namespace bindings; `xsi:type` keeps unbound prefixes because Exclusive C14N
-// strips namespace declarations that are not visibly utilized in element/attribute names.
+// cannot invent namespace bindings. `xsi:type` generally preserves unbound prefixes because
+// Exclusive C14N strips namespace declarations not visibly utilized in element/attribute names,
+// except unbound `xs:QName` / `xsd:QName`, which are rejected so parse and write never disagree
+// on whether the element text is a QName.
 fn resolve_qname_into(
     ns_scope: &NsScope<'_>,
     raw: &str,
@@ -572,9 +574,16 @@ fn resolve_qname_into(
         }
     };
     let Some(binding) = ns_scope.get(prefix) else {
-        if reject_unbound && !prefix.is_empty() {
+        if !prefix.is_empty()
+            && (reject_unbound || (matches!(prefix, "xs" | "xsd") && local == "QName"))
+        {
             return Err(ParseError::InvalidValue(
-                "unbound namespace prefix in AttributeValue QName".to_owned(),
+                if reject_unbound {
+                    "unbound namespace prefix in AttributeValue QName"
+                } else {
+                    "unbound namespace prefix in xsi:type"
+                }
+                .to_owned(),
             ));
         }
         out.push_str(trimmed);
