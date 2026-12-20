@@ -71,6 +71,12 @@ deserialize_role_descriptor!(
 write_role_descriptor_xml!(
     SpSsoDescriptor,
     "md:SPSSODescriptor",
+    required: assertion_consumer_services => "md:AssertionConsumerService",
+    indexed: [
+        artifact_resolution_services,
+        assertion_consumer_services,
+        attribute_consuming_services,
+    ],
     attrs: |this, root| {
         push_opt_bool_attr(root, "AuthnRequestsSigned", this.authn_requests_signed);
         push_opt_bool_attr(root, "WantAssertionsSigned", this.want_assertions_signed);

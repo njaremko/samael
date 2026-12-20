@@ -6,8 +6,8 @@ use samael_core::impl_xml_parse;
 use samael_core::ns::SAML_PROTOCOL_NS;
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    ToXml, ToXmlDocument, XmlWriteError, XmlWriter, push_opt_attr, push_opt_bool_attr,
-    push_timestamp_attr, push_xml_attr, write_opt,
+    ToXml, ToXmlDocument, XmlWriteError, XmlWriter, is_valid_ncname, push_opt_attr,
+    push_opt_bool_attr, push_timestamp_attr, push_xml_attr, write_opt,
 };
 use serde::Deserialize;
 
@@ -144,6 +144,11 @@ impl AuthnRequest {
         writer: &mut XmlWriter<W>,
         signature: Option<&Signature>,
     ) -> Result<(), XmlWriteError> {
+        if !is_valid_ncname(&self.id) {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AuthnRequest ID must be a valid XML NCName",
+            ));
+        }
         if self.assertion_consumer_service_index.is_some()
             && (self.assertion_consumer_service_url.is_some() || self.protocol_binding.is_some())
         {
@@ -250,14 +255,25 @@ mod unit_tests {
 
     #[test]
     fn test_default_is_deterministic_and_v2() {
-        let req = AuthnRequest::default();
+        let mut req = AuthnRequest::default();
         assert_eq!(req.version, "2.0");
         assert_eq!(req.issue_instant, Timestamp::UNIX_EPOCH);
         assert_eq!(req.subject_name_id(), None);
         assert_eq!(req.issuer_value(), None);
 
+        let mut buf = Vec::new();
+        assert!(matches!(
+            req.write_xml(&mut XmlWriter::new(&mut buf)),
+            Err(XmlWriteError::UnsupportedContent(
+                "AuthnRequest ID must be a valid XML NCName"
+            ))
+        ));
+        assert!(buf.is_empty());
+
+        req.id = "_default".to_owned();
         let xml = req.to_xml().expect("failed to serialize AuthnRequest");
         assert!(!xml.starts_with("<?xml"));
+        assert!(xml.contains(r#"ID="_default""#));
         assert!(xml.contains(r#"Version="2.0""#));
         assert!(xml.contains(r#"IssueInstant="1970-01-01T00:00:00Z""#));
     }
@@ -471,12 +487,46 @@ mod unit_tests {
 
         // Disallowed XML 1.0 characters are rejected by XmlWriter::write_event.
         let bad_char = AuthnRequest {
-            id: "bad\0id".to_owned(),
+            id: "_bad_char".to_owned(),
+            provider_name: Some("bad\0provider".to_owned()),
             ..Default::default()
         };
         assert!(matches!(
             bad_char.to_xml(),
             Err(XmlWriteError::InvalidChar('\0'))
         ));
+    }
+
+    #[test]
+    fn test_authn_request_id_ncname_write_guard() {
+        let non_ncname_xml = format!(
+            r#"<saml2p:AuthnRequest xmlns:saml2p="{SAML_PROTOCOL_NS}" ID="123" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"/>"#
+        );
+        let mut parsed: AuthnRequest = non_ncname_xml
+            .parse()
+            .expect("non-NCName AuthnRequest ID should parse tolerantly");
+        assert_eq!(parsed.id, "123");
+
+        for bad_id in ["", "123", "a:b", "a b", "-bad"] {
+            parsed.id = bad_id.to_owned();
+            let mut buf = Vec::new();
+            assert!(
+                matches!(
+                    parsed.write_xml_with_signature(&mut XmlWriter::new(&mut buf), None),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "AuthnRequest ID must be a valid XML NCName"
+                    ))
+                ),
+                "expected NCName rejection for AuthnRequest ID {bad_id:?}"
+            );
+            assert!(buf.is_empty());
+        }
+
+        parsed.id = "_123".to_owned();
+        let xml = parsed
+            .to_xml()
+            .expect("valid NCName AuthnRequest should serialize");
+        assert_strict_namespaces(&xml);
+        assert_eq!(AuthnRequest::from_xml(&xml).unwrap(), parsed);
     }
 }

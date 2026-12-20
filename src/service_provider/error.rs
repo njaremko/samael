@@ -36,6 +36,13 @@ pub enum ConfigError {
     /// The configured `AuthnRequest` `NameIDFormat` is empty or whitespace-only.
     #[error("AuthnRequest NameIDFormat must not be empty")]
     EmptyNameIdFormat,
+    /// The configured `AuthnRequest` `NameIDFormat` is not an absolute URI with a scheme
+    /// (SAML 2.0 Core §1.3.2).
+    #[error("AuthnRequest NameIDFormat must be an absolute URI: {format}")]
+    InvalidNameIdFormat {
+        /// The trimmed invalid `NameIDFormat` value.
+        format: String,
+    },
     /// The configured `AuthnRequest` `NameIDFormat` is not supported by [`super::ServiceProvider`]
     /// (for example `urn:oasis:names:tc:SAML:2.0:nameid-format:encrypted`, since `<EncryptedID>`
     /// decryption is unsupported).
@@ -355,10 +362,12 @@ pub enum Error {
         /// Actual byte length of `RelayState` in UTF-8 octets.
         actual: usize,
     },
-    /// Outbound HTTP-POST `RelayState` contains an unpaired CR (`\r`) or LF (`\n`), which HTML
-    /// form submission would normalize to CRLF (`\r\n`), mutating opaque state and potentially
-    /// exceeding the 80-byte SAML 2.0 Bindings §3.5.3 limit.
-    #[error("HTTP-POST RelayState must not contain unpaired CR or LF characters")]
+    /// Outbound HTTP-POST `RelayState` contains a NUL (`\0`) byte or an unpaired CR (`\r`) or LF
+    /// (`\n`). HTML5 tokenizers unconditionally replace `\0` (and `&#x00;`) in attribute values
+    /// with `U+FFFD` (expanding 1 byte to 3 UTF-8 bytes), and HTML form submission normalizes
+    /// unpaired CR/LF to CRLF (`\r\n`), mutating opaque state and potentially exceeding the
+    /// 80-byte SAML 2.0 Bindings §3.5.3 limit.
+    #[error("HTTP-POST RelayState must not contain NUL or unpaired CR or LF characters")]
     InvalidPostRelayState,
     /// A cryptographic operation failed.
     #[error("Cryptographic error: {0}")]

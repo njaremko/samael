@@ -57,14 +57,14 @@ mod sign_ext {
         include_decl: bool,
         rng: &mut dyn EntropySource,
     ) -> Result<String, SignXmlError> {
+        let id = trim_xml_ws(&req.id);
+        if id.is_empty() {
+            return Err(SignXmlError::MissingId);
+        }
         let generated;
         let sig_opt = if let Some(sig) = req.signature.as_ref() {
             Some(sig)
         } else {
-            let id = trim_xml_ws(&req.id);
-            if id.is_empty() {
-                return Err(SignXmlError::MissingId);
-            }
             generated = build_signature_template(id, creds);
             Some(&generated)
         };
@@ -132,6 +132,35 @@ mod sign_ext {
         ) -> Result<String, SignXmlError> {
             let mut rng = rng;
             sign_authn_request_xml(self, creds, policy, false, &mut rng)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use samael_crypto::{Certificate, PrivateKey};
+
+        #[test]
+        fn blank_request_id_is_missing_with_or_without_a_signature_template() {
+            let key =
+                PrivateKey::from_pem(include_bytes!("../test_vectors/ec_private.pem")).unwrap();
+            let cert =
+                Certificate::from_der(include_bytes!("../test_vectors/ec_cert.der").as_slice())
+                    .unwrap();
+            let creds = SigningCredentials::new(key, cert).unwrap();
+            for id in ["", " \t\r\n"] {
+                for signature in [None, Some(build_signature_template("request", &creds))] {
+                    let req = AuthnRequest {
+                        id: id.to_owned(),
+                        signature,
+                        ..AuthnRequest::default()
+                    };
+                    assert!(matches!(
+                        req.to_signed_xml(&creds),
+                        Err(SignXmlError::MissingId)
+                    ));
+                }
+            }
         }
     }
 }

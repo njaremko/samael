@@ -45,6 +45,11 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for Subject {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.name_id.is_none() && self.subject_confirmations.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Subject requires a NameID or at least one SubjectConfirmation",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
 
@@ -381,5 +386,66 @@ mod test {
             deserialize_xml::<Subject>(&over_limit),
             Err(ParseError::Xml(ref msg)) if msg.contains("SubjectConfirmation")
         ));
+    }
+
+    #[test]
+    fn test_subject_empty_write_guard_and_tolerant_deserialization() {
+        let mut buf = Vec::new();
+        assert!(matches!(
+            Subject::default().write_xml(&mut XmlWriter::new(&mut buf)),
+            Err(XmlWriteError::UnsupportedContent(
+                "Subject requires a NameID or at least one SubjectConfirmation"
+            ))
+        ));
+        assert!(buf.is_empty());
+
+        for empty_xml in [
+            format!(r#"<saml2:Subject xmlns:saml2="{SAML_ASSERTION_NS}"/>"#),
+            format!(
+                r#"<saml2:Subject xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:EncryptedID/></saml2:Subject>"#
+            ),
+        ] {
+            let parsed: Subject =
+                deserialize_xml(&empty_xml).expect("empty Subject should parse tolerantly");
+            assert_eq!(parsed, Subject::default());
+            let mut empty_buf = Vec::new();
+            assert!(matches!(
+                parsed.write_xml(&mut XmlWriter::new(&mut empty_buf)),
+                Err(XmlWriteError::UnsupportedContent(
+                    "Subject requires a NameID or at least one SubjectConfirmation"
+                ))
+            ));
+            assert!(empty_buf.is_empty());
+        }
+
+        let name_id_only = Subject {
+            name_id: Some(NameId::new("alice@example.com")),
+            subject_confirmations: Vec::new(),
+        };
+        let name_id_xml = name_id_only
+            .to_xml()
+            .expect("NameID-only Subject should serialize");
+        assert_strict_namespaces(&name_id_xml);
+        assert_eq!(
+            deserialize_xml::<Subject>(&name_id_xml).unwrap(),
+            name_id_only
+        );
+
+        let confirmation_only = Subject {
+            name_id: None,
+            subject_confirmations: vec![SubjectConfirmation {
+                method: "urn:oasis:names:tc:SAML:2.0:cm:bearer".to_owned(),
+                name_id: None,
+                subject_confirmation_data: None,
+            }],
+        };
+        let confirmation_xml = confirmation_only
+            .to_xml()
+            .expect("SubjectConfirmation-only Subject should serialize");
+        assert_strict_namespaces(&confirmation_xml);
+        assert_eq!(
+            deserialize_xml::<Subject>(&confirmation_xml).unwrap(),
+            confirmation_only
+        );
     }
 }

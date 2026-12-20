@@ -32,6 +32,14 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for Organization {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.organization_names.is_empty()
+            || self.organization_display_names.is_empty()
+            || self.organization_urls.is_empty()
+        {
+            return Err(XmlWriteError::UnsupportedContent(
+                "md:Organization requires OrganizationName, OrganizationDisplayName and OrganizationURL",
+            ));
+        }
         writer.write_event(Event::Start(BytesStart::new(NAME)))?;
         write_localized_names(writer, "md:OrganizationName", &self.organization_names)?;
         write_localized_names(
@@ -47,25 +55,58 @@ impl ToXml for Organization {
 
 #[cfg(test)]
 mod tests {
-    use samael_core::traits::deserialize_xml;
+    use samael_core::traits::{ToXml, deserialize_xml};
 
     use super::Organization;
-    use crate::assert_unsupported;
+    use crate::{assert_unsupported, assert_unsupported_before_write};
+
+    fn organization() -> Organization {
+        deserialize_xml(
+            r#"<Organization>
+            <OrganizationName xml:lang="en">Example Inc.</OrganizationName>
+            <OrganizationDisplayName xml:lang="en">Example</OrganizationDisplayName>
+            <OrganizationURL xml:lang="en">https://example.org/</OrganizationURL>
+            <OrganizationURL xml:lang="en">https://example.org/about</OrganizationURL>
+        </Organization>"#,
+        )
+        .unwrap()
+    }
 
     #[test]
-    fn organization_rejects_duplicate_languages_per_element() {
-        for name in [
-            "OrganizationName",
-            "OrganizationDisplayName",
-            "OrganizationURL",
-        ] {
-            let xml = format!(
-                r#"<Organization>
-                    <{name} xml:lang="fr">one</{name}>
-                    <{name} xml:lang=" FR&#xD;">two</{name}>
-                </Organization>"#
-            );
-            assert_unsupported(&deserialize_xml::<Organization>(&xml).unwrap());
+    fn organization_allows_multiple_urls_in_one_language() {
+        let org = organization();
+        let xml = org.to_xml().unwrap();
+        assert_eq!(
+            xml.matches(r#"<md:OrganizationURL xml:lang="en">"#).count(),
+            2
+        );
+        assert!(xml.contains(">https://example.org/</md:OrganizationURL>"));
+        assert!(xml.contains(">https://example.org/about</md:OrganizationURL>"));
+    }
+
+    #[test]
+    fn organization_requires_names_display_names_and_urls_before_start_tag() {
+        let org = organization();
+        assert_unsupported_before_write(&Organization {
+            organization_names: vec![],
+            ..org.clone()
+        });
+        assert_unsupported_before_write(&Organization {
+            organization_display_names: vec![],
+            ..org.clone()
+        });
+        assert_unsupported_before_write(&Organization {
+            organization_urls: vec![],
+            ..org
+        });
+    }
+
+    #[test]
+    fn organization_requires_language_on_every_entry() {
+        for lang in [None, Some(""), Some(" \t\r\n")] {
+            let mut org = organization();
+            org.organization_urls[1].lang = lang.map(str::to_owned);
+            assert_unsupported(&org);
         }
     }
 }

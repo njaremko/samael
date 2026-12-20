@@ -8,6 +8,7 @@ use samael_core::traits::{
 };
 
 use crate::LocalizedName;
+use crate::localized::write_localized_names;
 
 const NAME: &str = "md:AttributeConsumingService";
 
@@ -47,17 +48,18 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for AttributeConsumingService {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.service_names.is_empty() || self.requested_attributes.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "md:AttributeConsumingService requires ServiceName and RequestedAttribute",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         push_xml_attr(&mut root, "index", &self.index.to_string());
         push_opt_bool_attr(&mut root, "isDefault", self.is_default);
         writer.write_event(Event::Start(root))?;
 
-        for name in &self.service_names {
-            name.write_xml_as(writer, "md:ServiceName")?;
-        }
-        for description in &self.service_descriptions {
-            description.write_xml_as(writer, "md:ServiceDescription")?;
-        }
+        write_localized_names(writer, "md:ServiceName", &self.service_names)?;
+        write_localized_names(writer, "md:ServiceDescription", &self.service_descriptions)?;
         write_all(writer, &self.requested_attributes)?;
 
         writer.write_event(Event::End(BytesEnd::new(NAME)))?;
@@ -114,5 +116,56 @@ impl ToXml for RequestedAttribute {
 
         writer.write_event(Event::End(BytesEnd::new(REQUESTED_ATTRIBUTE_NAME)))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use samael_core::traits::{ToXml, deserialize_xml};
+
+    use super::AttributeConsumingService;
+    use crate::{assert_unsupported, assert_unsupported_before_write};
+
+    fn service() -> AttributeConsumingService {
+        deserialize_xml(
+            r#"<AttributeConsumingService index="0">
+            <ServiceName xml:lang="en">Example</ServiceName>
+            <ServiceName xml:lang="en">Example Service</ServiceName>
+            <ServiceDescription xml:lang="en">One</ServiceDescription>
+            <ServiceDescription xml:lang="en">Two</ServiceDescription>
+            <RequestedAttribute Name="mail"/>
+        </AttributeConsumingService>"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn service_requires_names_and_attributes_before_start_tag() {
+        let service = service();
+        assert_unsupported_before_write(&AttributeConsumingService {
+            service_names: vec![],
+            ..service.clone()
+        });
+        assert_unsupported_before_write(&AttributeConsumingService {
+            requested_attributes: vec![],
+            ..service
+        });
+    }
+
+    #[test]
+    fn service_languages_are_required_but_may_repeat() {
+        let mut service = service();
+        let xml = service.to_xml().unwrap();
+        assert_eq!(xml.matches(r#"<md:ServiceName xml:lang="en">"#).count(), 2);
+        assert_eq!(
+            xml.matches(r#"<md:ServiceDescription xml:lang="en">"#)
+                .count(),
+            2
+        );
+        service.service_names[1].lang = None;
+        assert_unsupported(&service);
+        service.service_names.pop();
+        service.service_descriptions[1].lang = Some("".to_owned());
+        assert_unsupported(&service);
     }
 }

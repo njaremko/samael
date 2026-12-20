@@ -394,6 +394,18 @@ mod test {
             ));
         }
 
+        // Wire `xsi:type` starting with `{` is not an XML QName and must not collide with
+        // internal `{uri}LocalName` Clark notation.
+        for clark_wire in [
+            r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="{urn:example:types}Employee">v</saml:AttributeValue>"#,
+            r#"<saml:AttributeValue xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type=" {http://www.w3.org/2001/XMLSchema}string ">v</saml:AttributeValue>"#,
+        ] {
+            assert!(matches!(
+                deserialize_xml::<AttributeValue>(clark_wire),
+                Err(crate::traits::ParseError::InvalidValue(_))
+            ));
+        }
+
         // Undeclared custom prefix on write fails explicitly instead of emitting unresolved QName.
         let undeclared = AttributeValue {
             attribute_type: Some("custom:Employee".to_owned()),

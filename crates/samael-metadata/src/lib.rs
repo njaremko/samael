@@ -31,17 +31,18 @@ pub use samael_core::ns::DEFAULT_MAX_XML_BYTES;
 pub use samael_core::traits::{ParseError, ToXml, ToXmlDocument, XmlWriteError, XmlWriter};
 pub use sp_sso_descriptor::SpSsoDescriptor;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Write;
 use std::str::FromStr;
 
 use quick_xml::events::BytesStart;
 use samael_core::attribute::Attribute;
-use samael_core::ns::NAMEID_FORMAT_ENTITY;
+use samael_core::ns::{MAX_ENTITY_ID_CHARS, NAMEID_FORMAT_ENTITY};
 use samael_core::signature::Signature;
 use samael_core::traits::{
     non_empty_trimmed, push_opt_attr, push_opt_bool_attr, push_opt_timestamp_attr,
-    supports_saml2_protocol, write_all, write_opt, write_text_elements,
+    supports_saml2_protocol, trim_xml_ws, write_all, write_opt, write_text_elements,
 };
 use serde::Deserialize;
 
@@ -188,6 +189,39 @@ impl From<NameIdFormat> for String {
     }
 }
 
+fn check_entity_id(id: &str) -> Result<(), XmlWriteError> {
+    if trim_xml_ws(id).is_empty() || id.chars().count() > MAX_ENTITY_ID_CHARS {
+        return Err(XmlWriteError::UnsupportedContent(
+            "metadata entity IDs must be non-blank and at most 1024 characters long",
+        ));
+    }
+    Ok(())
+}
+
+fn check_unique_indices(indices: impl ExactSizeIterator<Item = u16>) -> Result<(), XmlWriteError> {
+    let duplicate = XmlWriteError::UnsupportedContent("duplicate index for the same service type");
+    if indices.len() > usize::from(u16::MAX) + 1 {
+        return Err(duplicate);
+    }
+    let mut inline = [0u16; 16];
+    if indices.len() <= inline.len() {
+        for (i, index) in indices.enumerate() {
+            if inline[..i].contains(&index) {
+                return Err(duplicate);
+            }
+            inline[i] = index;
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(indices.len());
+        for index in indices {
+            if !seen.insert(index) {
+                return Err(duplicate);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn push_role_descriptor_attrs(
     root: &mut BytesStart<'_>,
     id: Option<&str>,
@@ -250,7 +284,9 @@ pub(crate) fn write_sso_descriptor_children<W: Write>(
 macro_rules! write_role_descriptor_xml {
     (
         $ty:ty,
-        $name:expr
+        $name:literal,
+        required: $required:ident => $endpoint:literal
+        $(, indexed: [$($indexed:ident),+ $(,)?])?
         $(, attrs: |$this_a:ident, $root:ident| $attrs:block)?
         $(, children: |$this_c:ident, $writer:ident| $children:block)?
         $(,)?
@@ -260,6 +296,14 @@ macro_rules! write_role_descriptor_xml {
                 &self,
                 writer: &mut ::samael_core::traits::XmlWriter<W>,
             ) -> ::core::result::Result<(), ::samael_core::traits::XmlWriteError> {
+                if self.$required.is_empty() {
+                    return Err($crate::XmlWriteError::UnsupportedContent(concat!(
+                        $name, " requires at least one ", $endpoint,
+                    )));
+                }
+                $($(
+                    $crate::check_unique_indices(self.$indexed.iter().map(|service| service.index))?;
+                )+)?
                 let name: &str = $name;
                 let mut root = ::quick_xml::events::BytesStart::new(name);
                 $crate::push_role_descriptor_attrs(
@@ -542,6 +586,8 @@ deserialize_role_descriptor!(
 write_role_descriptor_xml!(
     IdpSsoDescriptor,
     "md:IDPSSODescriptor",
+    required: single_sign_on_services => "md:SingleSignOnService",
+    indexed: [artifact_resolution_services],
     attrs: |this, root| {
         push_opt_bool_attr(root, "WantAuthnRequestsSigned", this.want_authn_requests_signed);
     },
@@ -617,6 +663,7 @@ deserialize_role_descriptor!(
 write_role_descriptor_xml!(
     AuthnAuthorityDescriptor,
     "md:AuthnAuthorityDescriptor",
+    required: authn_query_services => "md:AuthnQueryService",
     children: |this, writer| {
         for service in &this.authn_query_services {
             service.write_xml_as(writer, "md:AuthnQueryService")?;
@@ -680,6 +727,7 @@ deserialize_role_descriptor!(
 write_role_descriptor_xml!(
     AttributeAuthorityDescriptor,
     "md:AttributeAuthorityDescriptor",
+    required: attribute_services => "md:AttributeService",
     children: |this, writer| {
         for service in &this.attribute_services {
             service.write_xml_as(writer, "md:AttributeService")?;
@@ -743,6 +791,7 @@ deserialize_role_descriptor!(
 write_role_descriptor_xml!(
     PdpDescriptor,
     "md:PDPDescriptor",
+    required: authz_services => "md:AuthzService",
     children: |this, writer| {
         for service in &this.authz_services {
             service.write_xml_as(writer, "md:AuthzService")?;
@@ -753,6 +802,39 @@ write_role_descriptor_xml!(
         write_text_elements(writer, "md:NameIDFormat", &this.name_id_formats)?;
     },
 );
+
+#[cfg(test)]
+fn sp_entity(entity_id: &str) -> EntityDescriptor {
+    EntityDescriptor {
+        entity_id: entity_id.to_owned(),
+        sp_sso_descriptors: vec![SpSsoDescriptor {
+            protocol_support_enumeration: Some(samael_core::ns::SAML_PROTOCOL_NS.to_owned()),
+            assertion_consumer_services: vec![IndexedEndpoint {
+                binding: HTTP_POST_BINDING.to_owned(),
+                location: "https://sp.example.org/acs".to_owned(),
+                ..IndexedEndpoint::default()
+            }],
+            ..SpSsoDescriptor::default()
+        }],
+        ..EntityDescriptor::default()
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn assert_unsupported_before_write(value: &impl ToXml) {
+    let mut buf = Vec::new();
+    let result = value.to_writer(&mut buf);
+    assert!(
+        matches!(result, Err(XmlWriteError::UnsupportedContent(_))),
+        "expected UnsupportedContent, got {result:?}"
+    );
+    assert!(
+        buf.is_empty(),
+        "unexpected output: {}",
+        String::from_utf8_lossy(&buf)
+    );
+}
 
 #[cfg(test)]
 fn assert_unsupported(value: &impl ToXml) {
@@ -981,18 +1063,118 @@ mod tests {
     }
 
     #[test]
-    fn concrete_roles_require_protocol_support_enumeration() {
-        assert_unsupported(&IdpSsoDescriptor::default());
-        assert_unsupported(&SpSsoDescriptor::default());
-        assert_unsupported(&AuthnAuthorityDescriptor::default());
-        assert_unsupported(&AttributeAuthorityDescriptor::default());
-        assert_unsupported(&PdpDescriptor::default());
-        for protocols in ["", " \t\n\r"] {
-            assert_unsupported(&IdpSsoDescriptor {
-                protocol_support_enumeration: Some(protocols.to_owned()),
-                ..IdpSsoDescriptor::default()
-            });
+    fn concrete_roles_require_protocol_and_endpoint_before_start_tag() {
+        let endpoint = Endpoint {
+            binding: HTTP_POST_BINDING.to_owned(),
+            location: "https://example.org/service".to_owned(),
+            response_location: None,
+        };
+        macro_rules! check_role {
+            ($role:ident, $services:ident, $endpoint:expr) => {{
+                let mut role = $role {
+                    protocol_support_enumeration: Some(
+                        samael_core::ns::SAML_PROTOCOL_NS.to_owned(),
+                    ),
+                    ..$role::default()
+                };
+                assert_unsupported_before_write(&role);
+                role.$services.push($endpoint);
+                role.to_xml().unwrap();
+                for protocols in [None, Some(""), Some(" \t\n\r")] {
+                    role.protocol_support_enumeration = protocols.map(str::to_owned);
+                    assert_unsupported_before_write(&role);
+                }
+            }};
         }
+        check_role!(IdpSsoDescriptor, single_sign_on_services, endpoint.clone());
+        check_role!(
+            AuthnAuthorityDescriptor,
+            authn_query_services,
+            endpoint.clone()
+        );
+        check_role!(
+            AttributeAuthorityDescriptor,
+            attribute_services,
+            endpoint.clone()
+        );
+        check_role!(PdpDescriptor, authz_services, endpoint.clone());
+        check_role!(
+            SpSsoDescriptor,
+            assertion_consumer_services,
+            IndexedEndpoint {
+                binding: endpoint.binding,
+                location: endpoint.location,
+                ..IndexedEndpoint::default()
+            }
+        );
+    }
+
+    #[test]
+    fn indexed_services_are_unique_within_each_kind() {
+        let mut sp: SpSsoDescriptor = samael_core::traits::deserialize_xml(
+            r#"<SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+                <ArtifactResolutionService Binding="urn:oasis:names:tc:SAML:2.0:bindings:SOAP" Location="urn:ars" index="0"/>
+                <AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="urn:acs" index="0"/>
+                <AttributeConsumingService index="0">
+                    <ServiceName xml:lang="en">Example</ServiceName>
+                    <RequestedAttribute Name="mail"/>
+                </AttributeConsumingService>
+            </SPSSODescriptor>"#,
+        ).unwrap();
+        sp.to_xml().unwrap();
+        assert_unsupported_before_write(&SpSsoDescriptor {
+            attribute_consuming_services: vec![sp.attribute_consuming_services[0].clone(); 2],
+            ..sp.clone()
+        });
+        assert_unsupported_before_write(&SpSsoDescriptor {
+            assertion_consumer_services: vec![sp.assertion_consumer_services[0].clone(); 2],
+            ..sp.clone()
+        });
+        sp.artifact_resolution_services
+            .push(sp.artifact_resolution_services[0].clone());
+        assert_unsupported_before_write(&sp);
+        let mut idp = IdpSsoDescriptor {
+            protocol_support_enumeration: sp.protocol_support_enumeration,
+            single_sign_on_services: vec![Endpoint {
+                binding: HTTP_POST_BINDING.to_owned(),
+                location: "https://idp.example.org/sso".to_owned(),
+                response_location: None,
+            }],
+            artifact_resolution_services: sp.artifact_resolution_services,
+            ..IdpSsoDescriptor::default()
+        };
+        assert_unsupported_before_write(&idp);
+        idp.artifact_resolution_services[1].index = 1;
+        idp.to_xml().unwrap();
+    }
+
+    #[test]
+    fn service_index_checks_cover_inline_and_larger_collections() {
+        let mut entity = sp_entity("urn:sp");
+        let sp = &mut entity.sp_sso_descriptors[0];
+        let first = sp.assertion_consumer_services[0].clone();
+        for count in [16, 17] {
+            sp.assertion_consumer_services = (0..count)
+                .map(|index| IndexedEndpoint {
+                    index,
+                    location: format!("https://sp.example.org/acs/{index}"),
+                    ..first.clone()
+                })
+                .collect();
+            sp.to_xml().unwrap();
+            sp.assertion_consumer_services.last_mut().unwrap().index = 0;
+            assert_unsupported_before_write(sp);
+        }
+    }
+
+    #[test]
+    fn all_unsigned_short_indices_can_coexist() {
+        check_unique_indices(0..=u16::MAX).unwrap();
+        let too_many = std::iter::repeat_n(0, usize::from(u16::MAX) + 2);
+        assert!(matches!(
+            check_unique_indices(too_many),
+            Err(XmlWriteError::UnsupportedContent(_))
+        ));
     }
 
     #[test]

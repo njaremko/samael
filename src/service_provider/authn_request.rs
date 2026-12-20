@@ -98,7 +98,7 @@ fn validate_relay_state(relay_state: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn has_unpaired_cr_or_lf(bytes: &[u8]) -> bool {
+fn has_disallowed_post_relay_byte(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -108,7 +108,7 @@ fn has_unpaired_cr_or_lf(bytes: &[u8]) -> bool {
                 }
                 i += 2;
             }
-            b'\n' => return true,
+            b'\n' | b'\0' => return true,
             _ => i += 1,
         }
     }
@@ -118,7 +118,7 @@ fn has_unpaired_cr_or_lf(bytes: &[u8]) -> bool {
 fn validate_post_relay_state(relay_state: &str) -> Result<(), Error> {
     validate_relay_state(relay_state)?;
     assert!(relay_state.len() <= MAX_RELAY_STATE_BYTES);
-    if has_unpaired_cr_or_lf(relay_state.as_bytes()) {
+    if has_disallowed_post_relay_byte(relay_state.as_bytes()) {
         return Err(Error::InvalidPostRelayState);
     }
     Ok(())
@@ -260,7 +260,8 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
     /// Call [`PostBinding::to_html_form`] to render an auto-submitting HTML `<form>`. An empty
     /// `relay_state` yields `relay_state: None`. Returns [`Error::MissingDestination`] if
     /// `self.destination` is `None`, [`Error::RelayStateTooLong`] if `relay_state.len() > 80`, or
-    /// [`Error::InvalidPostRelayState`] if `relay_state` contains an unpaired `\r` or `\n`.
+    /// [`Error::InvalidPostRelayState`] if `relay_state` contains a NUL (`\0`) or an unpaired `\r`
+    /// or `\n`.
     fn post(&self, relay_state: &str) -> Result<PostBinding, Error>;
 
     /// Enveloped-signs this request with `credentials` under [`SignaturePolicy::default`]
@@ -270,7 +271,7 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
     /// Call [`PostBinding::to_html_form`] to render an auto-submitting HTML `<form>`. An empty
     /// `relay_state` yields `relay_state: None`. See [`Self::signed_post_with_policy`] for
     /// signature-template handling, [`Error::MissingDestination`], [`Error::RelayStateTooLong`],
-    /// and [`Error::InvalidPostRelayState`].
+    /// and [`Error::InvalidPostRelayState`] (NUL or unpaired `\r`/`\n`).
     fn signed_post(
         &self,
         relay_state: &str,
@@ -285,7 +286,8 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
     /// template built from `credentials` referencing `self.id` without modifying `self`.
     /// An empty `relay_state` yields `relay_state: None`. Returns [`Error::MissingDestination`]
     /// if `self.destination` is `None`, [`Error::RelayStateTooLong`] if `relay_state.len() > 80`,
-    /// or [`Error::InvalidPostRelayState`] if `relay_state` contains an unpaired `\r` or `\n`.
+    /// or [`Error::InvalidPostRelayState`] if `relay_state` contains a NUL (`\0`) or an unpaired
+    /// `\r` or `\n`.
     fn signed_post_with_policy(
         &self,
         relay_state: &str,
@@ -332,6 +334,10 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
     /// Like [`Self::signed_redirect`], signing with `alg` and enforcing `policy` (including
     /// `policy.max_xml_bytes` on the uncompressed serialized XML, returning
     /// [`Error::Crypto`]`(`[`CryptoError::InputTooLarge`]`)` if exceeded).
+    ///
+    /// The streaming encoder stops at the first chunk that overflows `policy.max_xml_bytes`, so
+    /// `CryptoError::InputTooLarge.actual` is a lower bound (`>= max + 1`) rather than the full
+    /// uncompressed XML length.
     fn signed_redirect_with_policy(
         &self,
         relay_state: &str,
@@ -343,6 +349,8 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
     /// Like [`Self::signed_redirect_with_policy`], signing with explicit `alg` and `policy`
     /// while drawing any required signing randomness from `rng` instead of [`SystemRng`].
     ///
+    /// As with [`Self::signed_redirect_with_policy`], the streaming encoder stops at the first
+    /// overflowing chunk so `CryptoError::InputTooLarge.actual` is a lower bound (`>= max + 1`).
     /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     fn signed_redirect_with_alg_policy_and_rng<R: EntropySource + ?Sized>(
         &self,

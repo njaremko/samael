@@ -24,6 +24,7 @@ use samael_core::traits::{
     normalize_xml_attr, prepare_xml_str, reserve_capped, reserve_str_capped,
     resolve_xml_general_ref, validate_xml_pi, visit_valid_start_tag_attrs,
 };
+use samael_core::url::has_uri_scheme;
 
 use crate::error::CryptoError;
 
@@ -704,17 +705,6 @@ fn resolve_xml_str<'a>(input: &'a str, arena: &'a str, s: XmlStr) -> &'a str {
     }
 }
 
-// Canonical XML 1.0 §2.1 forbids relative namespaces. Test the RFC 3986 scheme
-// on the normalized value, not on the source spelling of character references.
-fn has_uri_scheme(uri: &str) -> bool {
-    let Some((scheme, _)) = uri.split_once(':') else {
-        return false;
-    };
-    let mut bytes = scheme.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
 #[inline]
 fn push_arena_str(arena: &mut String, s: &str, max_arena: usize) -> XmlStr {
     if s.is_empty() {
@@ -1082,6 +1072,7 @@ impl<'a> DomBuilder<'a> {
             attr_scratch,
             |xmlns_prefix, uri| {
                 bump_total_attrs(&total_attrs_cell, max_total_attrs)?;
+                // Canonical XML 1.0 §2.1 forbids relative namespaces after normalization.
                 if !uri.is_empty() && !has_uri_scheme(&uri) {
                     return Err(ParseError::InvalidValue(
                         "relative namespace URI".to_owned(),

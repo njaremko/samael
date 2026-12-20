@@ -52,9 +52,9 @@ use samael_core::ns::{SAML_ASSERTION_NS, SAML_PROTOCOL_NS, XML_XS_NS};
 use samael_core::signature::Signature;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
-    IgnoredElement, enter_depth, push_opt_attr, push_opt_timestamp_attr, push_timestamp_attr,
-    push_xml_attr, set_unique_field, write_all, write_opt, write_text_element, write_text_elements,
-    write_xml_text,
+    IgnoredElement, enter_depth, is_valid_ncname, push_opt_attr, push_opt_timestamp_attr,
+    push_timestamp_attr, push_xml_attr, set_unique_field, write_all, write_opt, write_text_element,
+    write_text_elements, write_xml_text,
 };
 use samael_core::{define_field_enum, impl_xml_parse, impl_xml_struct_deserialize};
 use serde::{Deserialize, Deserializer, de};
@@ -394,6 +394,11 @@ const PROTOCOL_SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 
 impl ToXml for LogoutRequest {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if !is_valid_ncname(&self.id) {
+            return Err(XmlWriteError::UnsupportedContent(
+                "LogoutRequest ID must be a valid XML NCName",
+            ));
+        }
         let Some(name_id) = &self.name_id else {
             return Err(XmlWriteError::UnsupportedContent(
                 "LogoutRequest requires a NameID principal identifier",
@@ -515,6 +520,11 @@ impl Assertion {
 
 impl ToXml for Assertion {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if !is_valid_ncname(&self.id) {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Assertion ID must be a valid XML NCName",
+            ));
+        }
         let mut root = BytesStart::new(ASSERTION_NAME);
 
         for &attr in ASSERTION_SCHEMA {
@@ -566,6 +576,11 @@ const ATTRIBUTE_STATEMENT_NAME: &str = "saml2:AttributeStatement";
 
 impl ToXml for AttributeStatement {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.attributes.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AttributeStatement requires at least one Attribute",
+            ));
+        }
         let mut root = BytesStart::new(ATTRIBUTE_STATEMENT_NAME);
         root.push_attribute(("xmlns:saml2", SAML_ASSERTION_NS));
 
@@ -657,12 +672,21 @@ impl ToXml for SubjectLocality {
 }
 
 /// SAML 2.0 `<saml2:AuthnContext>` element identifying how the subject was authenticated.
+///
+/// Inline `<saml2:AuthnContextDecl>` elements are skipped during deserialization while recording
+/// their presence in [`Self::has_inline_decl`]. [`ToXml`] returns
+/// [`XmlWriteError::UnsupportedContent`] when [`Self::has_inline_decl`] is `true` so inline
+/// declarations are not silently dropped on serialization.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnContext {
     /// Referenced authentication context class URI (`<saml2:AuthnContextClassRef>`).
     pub authn_context_class_ref: Option<String>,
     /// Referenced authentication context declaration URI (`<saml2:AuthnContextDeclRef>`).
     pub authn_context_decl_ref: Option<String>,
+    /// Whether an inline `<saml2:AuthnContextDecl>` element was present during deserialization.
+    ///
+    /// When `true`, [`ToXml`] returns [`XmlWriteError::UnsupportedContent`].
+    pub has_inline_decl: bool,
     /// Zero or more `<saml2:AuthenticatingAuthority>` entity IDs identifying upstream authorities.
     pub authenticating_authorities: Vec<String>,
 }
@@ -756,6 +780,7 @@ impl<'de> Deserialize<'de> for AuthnContext {
                 Ok(AuthnContext {
                     authn_context_class_ref,
                     authn_context_decl_ref,
+                    has_inline_decl: saw_inline_decl,
                     authenticating_authorities,
                 })
             }
@@ -772,6 +797,11 @@ const AUTHENTICATING_AUTHORITY_NAME: &str = "saml2:AuthenticatingAuthority";
 
 impl ToXml for AuthnContext {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.has_inline_decl {
+            return Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext with inline AuthnContextDecl cannot be serialized without loss",
+            ));
+        }
         if self.authn_context_class_ref.is_none() && self.authn_context_decl_ref.is_none() {
             return Err(XmlWriteError::UnsupportedContent(
                 "AuthnContext requires AuthnContextClassRef or AuthnContextDeclRef",
@@ -1072,6 +1102,11 @@ const LOGOUT_RESPONSE_NAME: &str = "saml2p:LogoutResponse";
 
 impl ToXml for LogoutResponse {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if !is_valid_ncname(&self.id) {
+            return Err(XmlWriteError::UnsupportedContent(
+                "LogoutResponse ID must be a valid XML NCName",
+            ));
+        }
         let mut root = BytesStart::new(LOGOUT_RESPONSE_NAME);
         root.push_attribute(PROTOCOL_SCHEMA);
         push_xml_attr(&mut root, "ID", &self.id);
@@ -1108,7 +1143,7 @@ mod test {
             env!("CARGO_MANIFEST_DIR"),
             "/../../test_vectors/logout_request.xml",
         ));
-        let expected_request: LogoutRequest = request_xml
+        let mut expected_request: LogoutRequest = request_xml
             .parse()
             .expect("failed to parse logout_request.xml");
         assert_eq!(expected_request.id, "123");
@@ -1126,6 +1161,32 @@ mod test {
             Some("test@example.com")
         );
 
+        let mut bad_buf = Vec::new();
+        assert!(matches!(
+            expected_request.write_xml(&mut XmlWriter::new(&mut bad_buf)),
+            Err(XmlWriteError::UnsupportedContent(
+                "LogoutRequest ID must be a valid XML NCName"
+            ))
+        ));
+        assert!(bad_buf.is_empty());
+
+        for bad_id in ["", "123", "a:b", "a b", "-bad"] {
+            let mut invalid = expected_request.clone();
+            invalid.id = bad_id.to_owned();
+            let mut buf = Vec::new();
+            assert!(
+                matches!(
+                    invalid.write_xml(&mut XmlWriter::new(&mut buf)),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "LogoutRequest ID must be a valid XML NCName"
+                    ))
+                ),
+                "expected NCName rejection for LogoutRequest ID {bad_id:?}"
+            );
+            assert!(buf.is_empty());
+        }
+
+        expected_request.id = "_123".to_owned();
         let serialized_request = expected_request
             .to_xml()
             .expect("failed to convert request to xml");
@@ -1173,6 +1234,16 @@ mod test {
 
         assert!(matches!(
             LogoutRequest::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "LogoutRequest ID must be a valid XML NCName"
+            ))
+        ));
+        assert!(matches!(
+            LogoutRequest {
+                id: "_lr".to_owned(),
+                ..Default::default()
+            }
+            .to_xml(),
             Err(XmlWriteError::UnsupportedContent(
                 "LogoutRequest requires a NameID principal identifier"
             ))
@@ -1292,7 +1363,7 @@ mod test {
             env!("CARGO_MANIFEST_DIR"),
             "/../../test_vectors/logout_response.xml",
         ));
-        let expected_response: LogoutResponse = response_xml
+        let mut expected_response: LogoutResponse = response_xml
             .parse()
             .expect("failed to parse logout_response.xml");
         assert_eq!(expected_response.id, "123");
@@ -1306,6 +1377,29 @@ mod test {
             "urn:oasis:names:tc:SAML:2.0:status:Success"
         );
 
+        for bad_id in ["", "123", "a:b", "a b", "-bad"] {
+            let mut invalid = expected_response.clone();
+            invalid.id = bad_id.to_owned();
+            let mut buf = Vec::new();
+            assert!(
+                matches!(
+                    invalid.write_xml(&mut XmlWriter::new(&mut buf)),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "LogoutResponse ID must be a valid XML NCName"
+                    ))
+                ),
+                "expected NCName rejection for LogoutResponse ID {bad_id:?}"
+            );
+            assert!(buf.is_empty());
+        }
+        assert!(matches!(
+            LogoutResponse::default().to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "LogoutResponse ID must be a valid XML NCName"
+            ))
+        ));
+
+        expected_response.id = "_123".to_owned();
         let serialized_response = expected_response
             .to_xml()
             .expect("failed to convert Response to xml");
@@ -1366,6 +1460,7 @@ mod test {
                     "urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_owned(),
                 ),
                 authn_context_decl_ref: Some("https://idp.example.com/ac/decl".to_owned()),
+                has_inline_decl: false,
                 authenticating_authorities: vec![
                     "https://upstream1.example.com".to_owned(),
                     "https://upstream2.example.com".to_owned(),
@@ -1490,16 +1585,19 @@ mod test {
 
     #[test]
     fn test_authn_context_serialization_and_validation() {
+        let mut empty_buf = Vec::new();
         assert!(matches!(
-            AuthnContext::default().to_xml(),
+            AuthnContext::default().write_xml(&mut XmlWriter::new(&mut empty_buf)),
             Err(XmlWriteError::UnsupportedContent(
                 "AuthnContext requires AuthnContextClassRef or AuthnContextDeclRef"
             ))
         ));
+        assert!(empty_buf.is_empty());
         assert!(matches!(
             AuthnContext {
                 authn_context_class_ref: None,
                 authn_context_decl_ref: None,
+                has_inline_decl: false,
                 authenticating_authorities: vec!["https://idp.example.com".to_owned()],
             }
             .to_xml(),
@@ -1511,6 +1609,7 @@ mod test {
         let decl_only = AuthnContext {
             authn_context_class_ref: None,
             authn_context_decl_ref: Some("https://idp.example.com/ac/decl".to_owned()),
+            has_inline_decl: false,
             authenticating_authorities: vec!["https://auth.example.com".to_owned()],
         };
         let xml = decl_only.to_xml().unwrap();
@@ -1534,6 +1633,7 @@ mod test {
             Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")
         );
         assert_eq!(class_only.authn_context_decl_ref, None);
+        assert!(!class_only.has_inline_decl);
         assert!(class_only.authenticating_authorities.is_empty());
 
         let inline_decl_only: AuthnContext = deserialize_xml(&format!(
@@ -1542,6 +1642,7 @@ mod test {
         .expect("AuthnContextDecl-only should parse");
         assert_eq!(inline_decl_only.authn_context_class_ref, None);
         assert_eq!(inline_decl_only.authn_context_decl_ref, None);
+        assert!(inline_decl_only.has_inline_decl);
         assert_eq!(
             inline_decl_only.authenticating_authorities,
             vec!["https://upstream.example.com"]
@@ -1549,7 +1650,7 @@ mod test {
         assert!(matches!(
             inline_decl_only.to_xml(),
             Err(XmlWriteError::UnsupportedContent(
-                "AuthnContext requires AuthnContextClassRef or AuthnContextDeclRef"
+                "AuthnContext with inline AuthnContextDecl cannot be serialized without loss"
             ))
         ));
 
@@ -1561,6 +1662,21 @@ mod test {
             class_and_inline_decl.authn_context_class_ref.as_deref(),
             Some("urn:oasis:names:tc:SAML:2.0:ac:classes:Password")
         );
+        assert!(class_and_inline_decl.has_inline_decl);
+        let mut inline_buf = Vec::new();
+        assert!(matches!(
+            class_and_inline_decl.write_xml(&mut XmlWriter::new(&mut inline_buf)),
+            Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext with inline AuthnContextDecl cannot be serialized without loss"
+            ))
+        ));
+        assert!(inline_buf.is_empty());
+        assert!(matches!(
+            class_and_inline_decl.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "AuthnContext with inline AuthnContextDecl cannot be serialized without loss"
+            ))
+        ));
 
         for bad in [
             format!(r#"<saml2:AuthnContext xmlns:saml2="{SAML_ASSERTION_NS}"/>"#),
@@ -1729,6 +1845,7 @@ mod test {
                         "urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_owned(),
                     ),
                     authn_context_decl_ref: None,
+                    has_inline_decl: false,
                     authenticating_authorities: Vec::new(),
                 }),
             }],
@@ -2118,7 +2235,7 @@ mod test {
         assert_eq!(deserialize_xml::<Issuer>(&issuer_xml).unwrap(), issuer);
 
         let resp = Response {
-            id: "id\t\n\r".to_owned(),
+            id: "_resp_id".to_owned(),
             in_response_to: Some("irt\t\n\r".to_owned()),
             version: "2\t.\n0\r".to_owned(),
             issue_instant: Timestamp::UNIX_EPOCH,
@@ -2136,13 +2253,13 @@ mod test {
             },
             encrypted_assertion: None,
             assertion: Some(Assertion {
-                id: "aid\t\n\r".to_owned(),
+                id: "_assert_id".to_owned(),
                 issue_instant: Timestamp::UNIX_EPOCH,
                 version: "2\t.\n0\r".to_owned(),
                 issuer,
                 signature: None,
                 subject: Some(Subject {
-                    name_id: Some(name_id),
+                    name_id: Some(name_id.clone()),
                     subject_confirmations: vec![SubjectConfirmation {
                         method: "meth\t\n\r".to_owned(),
                         name_id: None,
@@ -2153,19 +2270,115 @@ mod test {
                     }],
                 }),
                 conditions: None,
-                authn_statements: Vec::new(),
+                authn_statements: vec![AuthnStatement {
+                    authn_instant: Some(Timestamp::UNIX_EPOCH),
+                    session_index: Some("sess\t\n\r".to_owned()),
+                    session_not_on_or_after: None,
+                    subject_locality: None,
+                    authn_context: Some(AuthnContext {
+                        authn_context_class_ref: Some(
+                            "urn:oasis:names:tc:SAML:2.0:ac:classes:Password".to_owned(),
+                        ),
+                        ..AuthnContext::default()
+                    }),
+                }],
                 attribute_statements: Vec::new(),
             }),
         };
         let resp_xml = resp.to_xml().unwrap();
         assert_eq!(Response::from_xml(&resp_xml).unwrap(), resp);
+
+        let logout_req = LogoutRequest {
+            id: "_lr_ws".to_owned(),
+            destination: Some("dest\t\n\r".to_owned()),
+            consent: Some("consent\t\n\r".to_owned()),
+            session_indexes: vec!["sess\t\n\r".to_owned()],
+            name_id: Some(name_id),
+            ..LogoutRequest::default()
+        };
+        let logout_req_xml = logout_req.to_xml().unwrap();
+        assert_eq!(
+            LogoutRequest::from_xml(&logout_req_xml).unwrap(),
+            logout_req
+        );
+    }
+
+    #[test]
+    fn test_assertion_id_ncname_and_empty_attribute_statement_write_guards() {
+        let non_ncname_xml = format!(
+            r#"<saml2:Assertion xmlns:saml2="{SAML_ASSERTION_NS}" ID="123" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer></saml2:Assertion>"#
+        );
+        let mut assertion: Assertion = non_ncname_xml
+            .parse()
+            .expect("non-NCName Assertion ID should parse tolerantly");
+        assert_eq!(assertion.id, "123");
+
+        for bad_id in ["", "123", "a:b", "a b", "-bad"] {
+            assertion.id = bad_id.to_owned();
+            let mut buf = Vec::new();
+            assert!(
+                matches!(
+                    assertion.write_xml(&mut XmlWriter::new(&mut buf)),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "Assertion ID must be a valid XML NCName"
+                    ))
+                ),
+                "expected NCName rejection for Assertion ID {bad_id:?}"
+            );
+            assert!(buf.is_empty());
+        }
+
+        assertion.id = "_123".to_owned();
+        let xml = assertion
+            .to_xml()
+            .expect("valid NCName Assertion should serialize");
+        assert_strict_namespaces(&xml);
+        assert_eq!(Assertion::from_xml(&xml).unwrap(), assertion);
+
+        for empty_stmt_xml in [
+            format!(r#"<saml2:AttributeStatement xmlns:saml2="{SAML_ASSERTION_NS}"/>"#),
+            format!(
+                r#"<saml2:AttributeStatement xmlns:saml2="{SAML_ASSERTION_NS}"><saml2:EncryptedAttribute/></saml2:AttributeStatement>"#
+            ),
+        ] {
+            let parsed: AttributeStatement = deserialize_xml(&empty_stmt_xml)
+                .expect("empty AttributeStatement should parse tolerantly");
+            assert!(parsed.attributes.is_empty());
+            let mut buf = Vec::new();
+            assert!(matches!(
+                parsed.write_xml(&mut XmlWriter::new(&mut buf)),
+                Err(XmlWriteError::UnsupportedContent(
+                    "AttributeStatement requires at least one Attribute"
+                ))
+            ));
+            assert!(buf.is_empty());
+        }
+
+        let mut default_buf = Vec::new();
+        assert!(matches!(
+            AttributeStatement::default().write_xml(&mut XmlWriter::new(&mut default_buf)),
+            Err(XmlWriteError::UnsupportedContent(
+                "AttributeStatement requires at least one Attribute"
+            ))
+        ));
+        assert!(default_buf.is_empty());
+
+        assertion
+            .attribute_statements
+            .push(AttributeStatement::default());
+        assert!(matches!(
+            assertion.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "AttributeStatement requires at least one Attribute"
+            ))
+        ));
     }
 
     pub(crate) mod props {
         use hegel::TestCase;
         use hegel::generators as gs;
         use jiff::Timestamp;
-        use samael_core::traits::trim_xml_ws;
+        use samael_core::traits::{is_valid_ncname, trim_xml_ws};
 
         use crate::{
             Assertion, AudienceRestriction, AuthnContextComparison, AuthnContextRefs, AuthnRequest,
@@ -2178,6 +2391,7 @@ mod test {
         // 0001-01-01T00:00:00Z in nanoseconds (smallest 4-digit RFC 3339 year).
         const MIN_YEAR1_NS: i128 = -62_135_596_800_i128 * 1_000_000_000;
 
+        const ID_START_ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
         const ID_ALPHABET: &str =
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_.";
 
@@ -2332,7 +2546,16 @@ mod test {
         }
 
         fn draw_id_string(tc: &TestCase) -> String {
-            tc.draw_silent(gs::text().alphabet(ID_ALPHABET).min_size(1).max_size(32))
+            let mut id = tc.draw_silent(
+                gs::text()
+                    .alphabet(ID_START_ALPHABET)
+                    .min_size(1)
+                    .max_size(1),
+            );
+            let tail = tc.draw_silent(gs::text().alphabet(ID_ALPHABET).min_size(0).max_size(31));
+            id.push_str(&tail);
+            assert!(is_valid_ncname(&id));
+            id
         }
 
         fn draw_timestamp(tc: &TestCase) -> Timestamp {
@@ -2401,13 +2624,18 @@ mod test {
         }
 
         fn draw_subject(tc: &TestCase) -> Subject {
-            Subject {
-                name_id: draw_opt(tc, draw_name_id),
-                subject_confirmations: draw_vec(tc, 0, 2, |tc| SubjectConfirmation {
+            let name_id = draw_opt(tc, draw_name_id);
+            let min_confirmations = usize::from(name_id.is_none());
+            let subject_confirmations =
+                draw_vec(tc, min_confirmations, 2, |tc| SubjectConfirmation {
                     method: draw_xml_attr_string(tc, 16),
                     name_id: draw_opt(tc, draw_name_id),
                     subject_confirmation_data: draw_opt(tc, draw_subject_confirmation_data),
-                }),
+                });
+            assert!(name_id.is_some() || !subject_confirmations.is_empty());
+            Subject {
+                name_id,
+                subject_confirmations,
             }
         }
 

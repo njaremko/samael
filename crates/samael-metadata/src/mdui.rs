@@ -7,7 +7,7 @@ use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_xml_attr, write_
 use serde::Deserialize;
 
 use crate::localized::{
-    check_unique_languages, required_lang, write_localized_names, write_localized_text,
+    check_unique_languages, required_lang, write_localized_text, write_unique_localized_names,
 };
 use crate::{LocalizedName, LocalizedUri};
 
@@ -112,8 +112,8 @@ impl ToXml for UiInfo {
         let mut root = BytesStart::new("mdui:UIInfo");
         root.push_attribute(("xmlns:mdui", MDUI_NAMESPACE));
         writer.write_event(Event::Start(root))?;
-        write_localized_names(writer, "mdui:DisplayName", &self.display_names)?;
-        write_localized_names(writer, "mdui:Description", &self.descriptions)?;
+        write_unique_localized_names(writer, "mdui:DisplayName", &self.display_names)?;
+        write_unique_localized_names(writer, "mdui:Description", &self.descriptions)?;
         check_unique_languages(
             self.keywords
                 .iter()
@@ -121,8 +121,8 @@ impl ToXml for UiInfo {
         )?;
         write_all(writer, &self.keywords)?;
         write_all(writer, &self.logos)?;
-        write_localized_names(writer, "mdui:InformationURL", &self.information_urls)?;
-        write_localized_names(
+        write_unique_localized_names(writer, "mdui:InformationURL", &self.information_urls)?;
+        write_unique_localized_names(
             writer,
             "mdui:PrivacyStatementURL",
             &self.privacy_statement_urls,

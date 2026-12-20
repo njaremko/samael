@@ -10,8 +10,8 @@ use samael_core::signature::Signature;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
     ToXml, ToXmlDocument, XmlWriteError, XmlWriter, enter_depth, push_opt_attr,
-    push_opt_timestamp_attr, push_xml_attr, set_unique_field, supports_saml2_protocol, trim_xml_ws,
-    write_all, write_opt,
+    push_opt_timestamp_attr, push_xml_attr, set_unique_field, supports_saml2_protocol, write_all,
+    write_opt,
 };
 use samael_core::{define_field_enum, impl_xml_parse, impl_xml_struct_deserialize};
 use serde::de::{self, MapAccess, Visitor};
@@ -20,6 +20,7 @@ use serde::{Deserialize, Deserializer};
 use crate::{
     AffiliationDescriptor, AttributeAuthorityDescriptor, AuthnAuthorityDescriptor, ContactPerson,
     Endpoint, IdpSsoDescriptor, Organization, PdpDescriptor, RoleDescriptor, SpSsoDescriptor,
+    check_entity_id,
 };
 
 /// Maximum permitted nesting depth of `<EntitiesDescriptor>` elements.
@@ -110,6 +111,9 @@ impl ToXml for EntityDescriptorType {
 const ENTITIES_DESCRIPTOR_NAME: &str = "md:EntitiesDescriptor";
 
 /// SAML 2.0 `<md:EntitiesDescriptor>` aggregate containing entity or nested entities descriptors.
+///
+/// For a standalone document root, SAML Metadata §§2.3.1–2.3.2 recommend setting
+/// `validUntil` or `cacheDuration`. Both are optional when serializing.
 ///
 /// # Note
 ///
@@ -335,6 +339,9 @@ const ENTITY_DESCRIPTOR_NAME: &str = "md:EntityDescriptor";
 
 /// SAML 2.0 `<md:EntityDescriptor>` element specifying metadata for a single SAML entity.
 ///
+/// For a standalone document root, SAML Metadata §§2.3.1–2.3.2 recommend setting
+/// `validUntil` or `cacheDuration`. Both are optional when serializing.
+///
 /// During deserialization, each role-descriptor collection is capped at
 /// [`MAX_ROLE_DESCRIPTORS_PER_ENTITY`] (64) entries per kind, and `contact_people` is capped
 /// at [`MAX_CONTACT_PEOPLE_PER_ENTITY`] (64) entries; documents exceeding either limit are
@@ -519,11 +526,7 @@ impl ToXmlDocument for EntityDescriptor {}
 
 impl ToXml for EntityDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        if trim_xml_ws(&self.entity_id).is_empty() {
-            return Err(XmlWriteError::UnsupportedContent(
-                "md:EntityDescriptor requires a non-empty entityID",
-            ));
-        }
+        check_entity_id(&self.entity_id)?;
         let has_roles = !self.idp_sso_descriptors.is_empty()
             || !self.sp_sso_descriptors.is_empty()
             || !self.authn_authority_descriptors.is_empty()
@@ -637,6 +640,7 @@ impl std::iter::FusedIterator for EntityDescriptorValidUntilIterator<'_> {}
 #[cfg(test)]
 mod test {
     use jiff::Timestamp;
+    use samael_core::ns::MAX_ENTITY_ID_CHARS;
     use samael_core::traits::{
         ParseError, ToXml, ToXmlDocument, XmlWriteError, assert_strict_namespaces, deserialize_xml,
     };
@@ -644,7 +648,7 @@ mod test {
     use crate::{
         AffiliationDescriptor, AttributeAuthorityDescriptor, AuthnAuthorityDescriptor, Binding,
         ContactPerson, HTTP_POST_BINDING, HTTP_REDIRECT_BINDING, PdpDescriptor, SpSsoDescriptor,
-        assert_unsupported,
+        assert_unsupported, assert_unsupported_before_write, sp_entity,
     };
 
     use super::{
@@ -656,15 +660,23 @@ mod test {
         s.parse().expect("valid RFC 3339 timestamp")
     }
 
-    fn sp_entity(entity_id: &str) -> EntityDescriptor {
-        EntityDescriptor {
-            entity_id: entity_id.to_owned(),
-            sp_sso_descriptors: vec![SpSsoDescriptor {
-                protocol_support_enumeration: Some(samael_core::ns::SAML_PROTOCOL_NS.to_owned()),
-                ..SpSsoDescriptor::default()
-            }],
-            ..EntityDescriptor::default()
-        }
+    #[test]
+    fn entity_id_limit_counts_characters_including_surrounding_whitespace() {
+        let id = "é".repeat(MAX_ENTITY_ID_CHARS);
+        sp_entity(&id).to_xml().unwrap();
+        assert_unsupported_before_write(&sp_entity(&format!("{id} ")));
+        let mut affiliation = AffiliationDescriptor {
+            affiliation_owner_id: Some(id.clone()),
+            affiliate_members: vec!["urn:member".to_owned(), id.clone()],
+            ..AffiliationDescriptor::default()
+        };
+        affiliation.to_xml().unwrap();
+        assert_unsupported_before_write(&AffiliationDescriptor {
+            affiliation_owner_id: Some(format!("{id}x")),
+            ..affiliation.clone()
+        });
+        affiliation.affiliate_members[1].push('x');
+        assert_unsupported_before_write(&affiliation);
     }
 
     #[test]
@@ -836,7 +848,9 @@ mod test {
             </mdrpi:PublicationInfo>
           </md:Extensions>
           <md:EntityDescriptor entityID="https://idp.example.org">
-            <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+            <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+              <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
+            </md:IDPSSODescriptor>
           </md:EntityDescriptor>
         </md:EntitiesDescriptor>"#;
 
@@ -867,7 +881,10 @@ mod test {
                 <mdui:UnknownChild>ignored</mdui:UnknownChild>
               </mdui:UIInfo>
             </md:Extensions>
-            <md:KeyDescriptor><ds:KeyInfo/></md:KeyDescriptor>
+            <md:KeyDescriptor><ds:KeyInfo>
+              <ds:X509Data><ds:X509Certificate>Q0VSVA==</ds:X509Certificate></ds:X509Data>
+            </ds:KeyInfo></md:KeyDescriptor>
+            <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
           </md:IDPSSODescriptor>
         </md:EntityDescriptor>"#;
 
@@ -1005,7 +1022,10 @@ mod test {
                 r#"<EntityDescriptor xmlns="{SAML_METADATA_NS}" entityID="urn:sp">
             <SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
                 <AssertionConsumerService Binding="{HTTP_POST_BINDING}" Location="urn:acs" index="{endpoint}"/>
-                <AttributeConsumingService index="{service}"/>
+                <AttributeConsumingService index="{service}">
+                    <ServiceName xml:lang="en">Example</ServiceName>
+                    <RequestedAttribute Name="mail"/>
+                </AttributeConsumingService>
             </SPSSODescriptor>
         </EntityDescriptor>"#
             )
@@ -1614,18 +1634,32 @@ mod test {
             validUntil="2030-01-01T00:00:00Z">
           <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
             <md:ArtifactResolutionService Binding="urn:oasis:names:tc:SAML:2.0:bindings:SOAP" Location="https://idp.example.org/ars" index="0"/>
+            <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
           </md:IDPSSODescriptor>
           <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
-            <md:KeyDescriptor><ds:KeyInfo/></md:KeyDescriptor>
+            <md:KeyDescriptor><ds:KeyInfo>
+              <ds:X509Data><ds:X509Certificate>Q0VSVA==</ds:X509Certificate></ds:X509Data>
+            </ds:KeyInfo></md:KeyDescriptor>
             <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://sp.example.org/acs" index="0"/>
             <md:AttributeConsumingService index="0">
+              <md:ServiceName xml:lang="en">Example</md:ServiceName>
               <md:RequestedAttribute Name="mail"/>
             </md:AttributeConsumingService>
           </md:SPSSODescriptor>
-          <md:AuthnAuthorityDescriptor validUntil="2030-02-01T00:00:00Z" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
-          <md:AttributeAuthorityDescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
-          <md:PDPDescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
-          <md:Organization/>
+          <md:AuthnAuthorityDescriptor validUntil="2030-02-01T00:00:00Z" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+            <md:AuthnQueryService Binding="urn:oasis:names:tc:SAML:2.0:bindings:SOAP" Location="https://example.org/authn"/>
+          </md:AuthnAuthorityDescriptor>
+          <md:AttributeAuthorityDescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+            <md:AttributeService Binding="urn:oasis:names:tc:SAML:2.0:bindings:SOAP" Location="https://example.org/attributes"/>
+          </md:AttributeAuthorityDescriptor>
+          <md:PDPDescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+            <md:AuthzService Binding="urn:oasis:names:tc:SAML:2.0:bindings:SOAP" Location="https://example.org/authz"/>
+          </md:PDPDescriptor>
+          <md:Organization>
+            <md:OrganizationName xml:lang="en">Example Inc.</md:OrganizationName>
+            <md:OrganizationDisplayName xml:lang="en">Example</md:OrganizationDisplayName>
+            <md:OrganizationURL xml:lang="en">https://example.org/</md:OrganizationURL>
+          </md:Organization>
           <md:ContactPerson contactType="technical"/>
         </md:EntityDescriptor>"#;
 
@@ -1645,7 +1679,7 @@ mod test {
         assert!(sp.name_id_formats.is_empty());
         assert_eq!(sp.attribute_consuming_services.len(), 1);
         let acs = &sp.attribute_consuming_services[0];
-        assert!(acs.service_names.is_empty());
+        assert_eq!(acs.service_names[0].value, "Example");
         assert!(acs.service_descriptions.is_empty());
         assert_eq!(acs.requested_attributes.len(), 1);
         assert!(acs.requested_attributes[0].values.is_empty());
@@ -1658,9 +1692,9 @@ mod test {
         assert_eq!(ed.pdp_descriptors.len(), 1);
 
         let org = ed.organization.as_ref().expect("Organization");
-        assert!(org.organization_names.is_empty());
-        assert!(org.organization_display_names.is_empty());
-        assert!(org.organization_urls.is_empty());
+        assert_eq!(org.organization_names[0].value, "Example Inc.");
+        assert_eq!(org.organization_display_names[0].value, "Example");
+        assert_eq!(org.organization_urls[0].value, "https://example.org/");
 
         assert_eq!(ed.contact_people.len(), 1);
         assert!(ed.contact_people[0].email_addresses.is_empty());
@@ -1728,7 +1762,9 @@ mod test {
               <ds:X509Data><ds:X509Certificate>CERT2</ds:X509Certificate></ds:X509Data>
             </ds:KeyInfo>
           </ds:Signature>
-          <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+          <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+            <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
+          </md:IDPSSODescriptor>
         </md:EntityDescriptor>"#;
 
         let ed: EntityDescriptor = with_ki.parse().expect("signed EntityDescriptor");
@@ -1775,7 +1811,9 @@ mod test {
             <ds:SignatureValue/>
           </ds:Signature>
           <md:EntityDescriptor entityID="https://sig.example.org">
-            <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"/>
+            <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+              <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
+            </md:IDPSSODescriptor>
           </md:EntityDescriptor>
         </md:EntitiesDescriptor>"#;
         let entities: EntitiesDescriptor = entities_sig.parse().expect("signed EntitiesDescriptor");
@@ -1799,6 +1837,7 @@ mod test {
             xmlns:remd="http://refeds.org/metadata"
             entityID="https://entity.example.org">
           <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+            <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.example.org/sso"/>
             <saml:Attribute Name="urn:oid:0.9.2342.19200300.100.1.3">
               <saml:AttributeValue xsi:type="xs:string">user@example.org</saml:AttributeValue>
             </saml:Attribute>

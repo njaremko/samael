@@ -710,8 +710,8 @@ fn xmlsec1_sign_verified_by_samael() {
             .root_was_signed()
     );
 
-    // 4. Single-transform [enveloped-signature] with unused namespace (implicit Inclusive C14N;
-    // requires explicit Inclusive C14N opt-in under Wave 2 policy).
+    // 4. The enveloped-signature transform alone implies Inclusive C14N, which requires
+    // explicit opt-in even with an unused namespace.
     let single_sig = SigTemplate {
         uri: "#r-single",
         sig_alg: SignatureAlgorithm::RsaSha256,
@@ -1250,17 +1250,17 @@ fn samael_dual_signed_response_verified_by_xmlsec1() {
     }
     .render();
 
-    // `sign_xml` signs the first empty `<ds:Signature>` in document order, so sign the inner
-    // Assertion before inserting the outer Response `<ds:Signature>` template.
-    let inner_template = format!(
-        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="r-dual" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer><!--outer-sig--><saml2:Assertion ID="a-dual" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer>{inner_sig}</saml2:Assertion></saml2p:Response>"#
+    // The Response signature must cover the signed Assertion, so sign inside out.
+    let template = format!(
+        r#"<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion" ID="r-dual" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer>{outer_sig}<saml2:Assertion ID="a-dual" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2:Issuer>https://idp.example.com</saml2:Issuer>{inner_sig}</saml2:Assertion></saml2p:Response>"#
     );
-    let inner_signed = sign_xml(&inner_template, &rsa_key, &policy).unwrap();
-    assert!(!inner_signed.contains("<ds:SignatureValue/>"));
+    let inner_signed = sign_xml(&template, &rsa_key, &policy).unwrap();
+    assert_eq!(inner_signed.matches("<ds:SignatureValue/>").count(), 1);
+    assert!(inner_signed.contains(&outer_sig));
+    assert!(inner_signed.contains("<ds:SignatureValue>"));
 
-    let outer_template = inner_signed.replace("<!--outer-sig-->", &outer_sig);
-    let dual_signed = sign_xml(&outer_template, &rsa_key, &policy).unwrap();
-    assert!(!dual_signed.contains("<ds:SignatureValue/>"));
+    let dual_signed = sign_xml(&inner_signed, &rsa_key, &policy).unwrap();
+    assert_eq!(dual_signed.matches("<ds:SignatureValue/>").count(), 0);
 
     xmlsec1_verify_raw(
         &dir,

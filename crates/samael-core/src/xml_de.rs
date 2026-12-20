@@ -829,6 +829,13 @@ impl<'de> XmlDeserializer<'de> {
                 NsKind::Xsi if alocal == "type" => {
                     let raw = normalize_xml_attr(&attr)?;
                     let trimmed = trim_xml_ws(&raw);
+                    // Reserve `{uri}LocalName` Clark notation exclusively for resolved custom
+                    // QNames; `{` is never a legal XML QName start character.
+                    if trimmed.starts_with('{') {
+                        return Err(ParseError::InvalidValue(
+                            "invalid XML QName in xsi:type".to_owned(),
+                        ));
+                    }
                     let start = self.attr_arena.len();
                     if let Some((qprefix, qlocal)) = trimmed.split_once(':') {
                         if is_valid_ncname(qprefix) && is_valid_ncname(qlocal) {

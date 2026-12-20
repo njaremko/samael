@@ -804,6 +804,12 @@ fn is_valid_pem_label(label: &str) -> bool {
             .all(|b| b == b' ' || (b.is_ascii_graphic() && b != b'-'))
 }
 
+// RFC 7468 §3: consume CRLF as one line ending before splitting on standalone CR.
+fn pem_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_terminator('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+}
+
 pub(crate) fn parse_pem_blocks(
     pem: &[u8],
     max_bytes: usize,
@@ -822,8 +828,7 @@ pub(crate) fn parse_pem_blocks(
     let mut current_label: Option<&str> = None;
     let mut b64 = Zeroizing::new(Vec::new());
 
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in pem_lines(text) {
         match current_label {
             None => {
                 if line.bytes().all(|b| b == b' ' || b == b'\t') {
@@ -968,6 +973,44 @@ mod tests {
         assert_eq!(KeyAlgorithm::EcP256.to_string(), "ECDSA P-256");
         assert_eq!(KeyAlgorithm::EcP384.to_string(), "ECDSA P-384");
         assert_eq!(KeyAlgorithm::EcP521.to_string(), "ECDSA P-521");
+    }
+
+    #[test]
+    fn certificate_pem_accepts_rfc7468_line_endings() {
+        let der = include_bytes!("../../../test_vectors/ec_cert.der");
+        let cert = crate::Certificate::from_der(der.as_slice()).unwrap();
+        let pem = cert.to_pem().unwrap();
+        for eol in ["\n", "\r\n", "\r"] {
+            let encoded = pem.replace('\n', eol);
+            assert_eq!(
+                crate::Certificate::from_pem(encoded.as_bytes()).unwrap(),
+                cert
+            );
+        }
+    }
+
+    #[test]
+    fn private_key_pem_accepts_rfc7468_line_endings() {
+        let expected = PrivateKey::from_pkcs8_der(EC_PRIVATE_DER)
+            .unwrap()
+            .public_key();
+        let pem = std::str::from_utf8(EC_PRIVATE_PEM).unwrap();
+        for eol in ["\n", "\r\n", "\r"] {
+            let encoded = pem.replace('\n', eol);
+            let key = PrivateKey::from_pem(encoded.as_bytes()).unwrap();
+            assert_eq!(key.public_key(), expected);
+        }
+    }
+
+    #[test]
+    fn pem_rejects_blank_lines_between_mixed_line_endings() {
+        let pem = b"-----BEGIN PRIVATE KEY-----\r\r\nAAAA\n-----END PRIVATE KEY-----";
+        assert!(matches!(
+            PrivateKey::from_pem(pem),
+            Err(CryptoError::InvalidPem {
+                reason: "blank line inside PEM block"
+            })
+        ));
     }
 
     #[test]

@@ -5,8 +5,8 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::ns::SAML_PROTOCOL_NS;
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    ToXml, ToXmlDocument, XmlWriteError, XmlWriter, push_opt_attr, push_timestamp_attr,
-    push_xml_attr, write_opt,
+    ToXml, ToXmlDocument, XmlWriteError, XmlWriter, is_valid_ncname, push_opt_attr,
+    push_timestamp_attr, push_xml_attr, write_opt,
 };
 use samael_core::{impl_xml_parse, impl_xml_struct_deserialize};
 
@@ -70,6 +70,11 @@ impl_xml_parse!(Response, "a `<Response>`", ["Response"], SAML_PROTOCOL_NS);
 
 impl ToXml for Response {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if !is_valid_ncname(&self.id) {
+            return Err(XmlWriteError::UnsupportedContent(
+                "Response ID must be a valid XML NCName",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         root.push_attribute(SCHEMA);
         push_xml_attr(&mut root, "ID", &self.id);
@@ -99,7 +104,10 @@ impl ToXmlDocument for Response {}
 
 #[cfg(test)]
 mod test {
-    use samael_core::traits::{ParseError, ToXml, ToXmlDocument, assert_strict_namespaces};
+    use samael_core::ns::SAML_PROTOCOL_NS;
+    use samael_core::traits::{
+        ParseError, ToXml, ToXmlDocument, XmlWriteError, XmlWriter, assert_strict_namespaces,
+    };
 
     use super::Response;
 
@@ -233,5 +241,38 @@ mod test {
             Response::from_xml(missing_status),
             Err(ParseError::Xml(ref msg)) if msg.contains("missing field `Status`")
         ));
+    }
+
+    #[test]
+    fn test_response_id_ncname_write_guard() {
+        let non_ncname_xml = format!(
+            r#"<saml2p:Response xmlns:saml2p="{SAML_PROTOCOL_NS}" ID="123" Version="2.0" IssueInstant="2025-01-01T00:00:00Z"><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status></saml2p:Response>"#
+        );
+        let mut parsed: Response = non_ncname_xml
+            .parse()
+            .expect("non-NCName Response ID should parse tolerantly");
+        assert_eq!(parsed.id, "123");
+
+        for bad_id in ["", "123", "a:b", "a b", "-bad"] {
+            parsed.id = bad_id.to_owned();
+            let mut buf = Vec::new();
+            assert!(
+                matches!(
+                    parsed.write_xml(&mut XmlWriter::new(&mut buf)),
+                    Err(XmlWriteError::UnsupportedContent(
+                        "Response ID must be a valid XML NCName"
+                    ))
+                ),
+                "expected NCName rejection for Response ID {bad_id:?}"
+            );
+            assert!(buf.is_empty());
+        }
+
+        parsed.id = "_123".to_owned();
+        let xml = parsed
+            .to_xml()
+            .expect("valid NCName Response should serialize");
+        assert_strict_namespaces(&xml);
+        assert_eq!(Response::from_xml(&xml).unwrap(), parsed);
     }
 }

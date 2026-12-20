@@ -188,6 +188,7 @@ fn verify_authn_request_source(
 ) -> Result<(RequestData, usize), Error> {
     match source {
         RequestSource::Xml(xml) => {
+            drop(parsed);
             let (request, idx) = verify_authn_request_xml(xml, certs, policy)?;
             Ok((
                 RequestData {
@@ -755,8 +756,11 @@ impl<'a> UnverifiedAuthnRequest<'a> {
         self,
         policy: &SignaturePolicy,
     ) -> Result<SelfSignedAuthnRequest, Error> {
-        let RequestSource::Xml(xml) = self.source else {
-            return Err(if self.has_signature() {
+        let has_sig = self.has_signature();
+        let Self { request, source } = self;
+        drop(request);
+        let RequestSource::Xml(xml) = source else {
+            return Err(if has_sig {
                 Error::SelfSignedVerificationRequiresXml
             } else {
                 Error::NoSignature

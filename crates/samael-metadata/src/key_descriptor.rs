@@ -68,7 +68,7 @@ impl ToXml for KeyDescriptor {
 
 #[cfg(test)]
 mod tests {
-    use crate::{EncryptionMethod, EntityDescriptor, SpSsoDescriptor};
+    use crate::{EncryptionMethod, EntityDescriptor, sp_entity};
     use samael_core::traits::{ToXml, assert_strict_namespaces, deserialize_xml};
 
     use super::KeyDescriptor;
@@ -78,15 +78,8 @@ mod tests {
     }
 
     fn round_trip(key: KeyDescriptor) -> String {
-        let ed = EntityDescriptor {
-            entity_id: "urn:sp".to_owned(),
-            sp_sso_descriptors: vec![SpSsoDescriptor {
-                protocol_support_enumeration: Some(samael_core::ns::SAML_PROTOCOL_NS.to_owned()),
-                key_descriptors: vec![key],
-                ..SpSsoDescriptor::default()
-            }],
-            ..EntityDescriptor::default()
-        };
+        let mut ed = sp_entity("urn:sp");
+        ed.sp_sso_descriptors[0].key_descriptors.push(key);
         let xml = ed.to_xml().unwrap();
         assert_strict_namespaces(&xml);
         assert_eq!(EntityDescriptor::from_xml(&xml).unwrap(), ed);
@@ -95,7 +88,11 @@ mod tests {
 
     #[test]
     fn rsa_oaep_sha256_round_trips_as_metadata() {
-        let mut key = parse(r#"<KeyDescriptor use="encryption"><KeyInfo/></KeyDescriptor>"#);
+        let mut key = parse(
+            r#"<KeyDescriptor use="encryption">
+                <KeyInfo><X509Data><X509Certificate>Q0VSVA==</X509Certificate></X509Data></KeyInfo>
+            </KeyDescriptor>"#,
+        );
         key.encryption_methods
             .push(EncryptionMethod::rsa_oaep_sha256());
         let xml = round_trip(key);

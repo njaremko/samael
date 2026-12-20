@@ -73,15 +73,9 @@ impl SeenTargets {
                 if ids[..*len].contains(&Some(id)) {
                     return false;
                 }
-                if *len < ids.len() {
-                    ids[*len] = Some(id);
-                    *len += 1;
-                } else {
-                    let mut set = HashSet::with_capacity(ids.len() + 1);
-                    set.extend(ids.iter().copied().flatten());
-                    set.insert(id);
-                    *self = Self::Large(set);
-                }
+                assert!(*len < ids.len());
+                ids[*len] = Some(id);
+                *len += 1;
                 true
             }
             Self::Large(set) => set.insert(id),

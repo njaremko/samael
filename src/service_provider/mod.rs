@@ -272,9 +272,12 @@ impl SpConfig {
         })
     }
 
-    /// Encodes `req` for the HTTP-POST binding, automatically signing it with
-    /// [`Self::signing_credentials`] under [`Self::signature_policy`] when
-    /// [`Self::authn_requests_signed`] is `true`.
+    /// Encodes `req` for the HTTP-POST binding.
+    ///
+    /// When [`Self::authn_requests_signed`] is `true`, signs `req` with
+    /// [`Self::signing_credentials`] under [`Self::signature_policy`]. When
+    /// [`Self::authn_requests_signed`] is `false`, delegates to unsigned
+    /// [`AuthnRequestBindingExt::post`] without applying [`Self::signature_policy`].
     ///
     /// Call [`PostBinding::to_html_form`] on the returned payload to render an auto-submitting
     /// HTML `<form>`.
@@ -287,7 +290,9 @@ impl SpConfig {
     }
 
     /// Like [`Self::post_authn_request`], drawing any required signing randomness from `rng`
-    /// instead of [`SystemRng`].
+    /// instead of [`SystemRng`] when [`Self::authn_requests_signed`] is `true` (otherwise
+    /// delegates to unsigned [`AuthnRequestBindingExt::post`] without applying
+    /// [`Self::signature_policy`]).
     ///
     /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn post_authn_request_with_rng<R: EntropySource + ?Sized>(
@@ -306,9 +311,12 @@ impl SpConfig {
         }
     }
 
-    /// Encodes `req` as an HTTP-Redirect URL, automatically signing the query string with
+    /// Encodes `req` as an HTTP-Redirect URL.
+    ///
+    /// When [`Self::authn_requests_signed`] is `true`, signs the query string with
     /// [`Self::signing_credentials`] (using the key's default signature algorithm) under
-    /// [`Self::signature_policy`] when [`Self::authn_requests_signed`] is `true`.
+    /// [`Self::signature_policy`]. When [`Self::authn_requests_signed`] is `false`, delegates to
+    /// unsigned [`AuthnRequestBindingExt::redirect`] without applying [`Self::signature_policy`].
     pub fn redirect_authn_request(
         &self,
         req: &AuthnRequest,
@@ -318,7 +326,9 @@ impl SpConfig {
     }
 
     /// Like [`Self::redirect_authn_request`], drawing any required signing randomness from `rng`
-    /// instead of [`SystemRng`].
+    /// instead of [`SystemRng`] when [`Self::authn_requests_signed`] is `true` (otherwise
+    /// delegates to unsigned [`AuthnRequestBindingExt::redirect`] without applying
+    /// [`Self::signature_policy`]).
     ///
     /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn redirect_authn_request_with_rng<R: EntropySource + ?Sized>(
@@ -666,8 +676,13 @@ impl ServiceProvider {
         self.0.idp_metadata.slo_endpoint_at(binding, now)
     }
 
-    /// Looks up a cached IdP signing certificate by its stable global index (as returned by
-    /// [`VerifiedAssertion::signing_cert_index`]).
+    /// Looks up a cached IdP signing certificate by its index within this [`ServiceProvider`]'s
+    /// IdP metadata snapshot (as returned by [`VerifiedAssertion::signing_cert_index`]).
+    ///
+    /// Indices are stable only within the original IdP metadata snapshot and may shift after a
+    /// metadata refresh (for example via [`Self::with_idp`]). Prefer
+    /// [`VerifiedAssertion::signing_cert`] to identify the verifying certificate across metadata
+    /// refreshes.
     #[must_use]
     pub fn idp_signing_cert(&self, index: usize) -> Option<&Certificate> {
         self.0.idp_certs.get(index)
@@ -753,9 +768,12 @@ impl ServiceProvider {
             .make_authn_request_at_with_rng(idp_sso_url, now, rng)
     }
 
-    /// Encodes `req` for the HTTP-POST binding, automatically signing it with
-    /// [`Self::signing_credentials`] under [`Self::signature_policy`] when
-    /// [`Self::authn_requests_signed`] is `true`.
+    /// Encodes `req` for the HTTP-POST binding.
+    ///
+    /// When [`Self::authn_requests_signed`] is `true`, signs `req` with
+    /// [`Self::signing_credentials`] under [`Self::signature_policy`]. When
+    /// [`Self::authn_requests_signed`] is `false`, delegates to unsigned
+    /// [`AuthnRequestBindingExt::post`] without applying [`Self::signature_policy`].
     ///
     /// Call [`PostBinding::to_html_form`] on the returned payload to render an auto-submitting
     /// HTML `<form>`.
@@ -768,7 +786,9 @@ impl ServiceProvider {
     }
 
     /// Like [`Self::post_authn_request`], drawing any required signing randomness from `rng`
-    /// instead of [`SystemRng`].
+    /// instead of [`SystemRng`] when [`Self::authn_requests_signed`] is `true` (otherwise
+    /// delegates to unsigned [`AuthnRequestBindingExt::post`] without applying
+    /// [`Self::signature_policy`]).
     ///
     /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn post_authn_request_with_rng<R: EntropySource + ?Sized>(
@@ -782,9 +802,12 @@ impl ServiceProvider {
             .post_authn_request_with_rng(req, relay_state, rng)
     }
 
-    /// Encodes `req` as an HTTP-Redirect URL, automatically signing the query string with
+    /// Encodes `req` as an HTTP-Redirect URL.
+    ///
+    /// When [`Self::authn_requests_signed`] is `true`, signs the query string with
     /// [`Self::signing_credentials`] (using the key's default signature algorithm) under
-    /// [`Self::signature_policy`] when [`Self::authn_requests_signed`] is `true`.
+    /// [`Self::signature_policy`]. When [`Self::authn_requests_signed`] is `false`, delegates to
+    /// unsigned [`AuthnRequestBindingExt::redirect`] without applying [`Self::signature_policy`].
     pub fn redirect_authn_request(
         &self,
         req: &AuthnRequest,
@@ -794,7 +817,9 @@ impl ServiceProvider {
     }
 
     /// Like [`Self::redirect_authn_request`], drawing any required signing randomness from `rng`
-    /// instead of [`SystemRng`].
+    /// instead of [`SystemRng`] when [`Self::authn_requests_signed`] is `true` (otherwise
+    /// delegates to unsigned [`AuthnRequestBindingExt::redirect`] without applying
+    /// [`Self::signature_policy`]).
     ///
     /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
     pub fn redirect_authn_request_with_rng<R: EntropySource + ?Sized>(

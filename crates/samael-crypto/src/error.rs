@@ -45,12 +45,13 @@ pub enum CryptoError {
     #[error("XML DOCTYPE / DTD declarations are not allowed")]
     DtdNotAllowed,
 
-    /// The XML input size exceeds the configured maximum.
-    #[error("XML input size {actual} exceeds configured maximum {max}")]
+    /// Buffered or streamed XML exceeds the configured size limit.
+    #[error("XML size ({actual} bytes observed) exceeds configured maximum {max}")]
     InputTooLarge {
-        /// Actual XML input size in bytes.
+        /// Exact size in bytes for buffered inputs. Streaming writers stop at the first
+        /// chunk that exceeds the limit, so this is a lower bound (`>= max + 1`).
         actual: usize,
-        /// Configured maximum XML input size in bytes.
+        /// Configured maximum XML size in bytes.
         max: usize,
     },
 

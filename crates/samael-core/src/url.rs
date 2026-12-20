@@ -18,6 +18,19 @@ pub const fn is_rfc3986_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
+/// Returns `true` if `uri` begins with a syntactically valid RFC 3986 §3.1 URI scheme
+/// (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
+#[doc(hidden)]
+#[must_use]
+pub fn has_uri_scheme(uri: &str) -> bool {
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 /// Returns the exact byte length of [`rfc3986_percent_encode`]`(input)`, saturating on overflow.
 #[doc(hidden)]
 #[must_use]

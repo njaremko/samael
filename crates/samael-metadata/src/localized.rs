@@ -56,12 +56,20 @@ pub(crate) fn check_unique_languages<'a>(
     Ok(())
 }
 
-pub(crate) fn write_localized_names<W: Write>(
+pub(crate) fn write_unique_localized_names<W: Write>(
     writer: &mut XmlWriter<W>,
     element_name: &str,
     names: &[LocalizedName],
 ) -> Result<(), XmlWriteError> {
     check_unique_languages(names.iter().map(|name| name.lang.as_deref()))?;
+    write_localized_names(writer, element_name, names)
+}
+
+pub(crate) fn write_localized_names<W: Write>(
+    writer: &mut XmlWriter<W>,
+    element_name: &str,
+    names: &[LocalizedName],
+) -> Result<(), XmlWriteError> {
     for name in names {
         name.write_xml_as(writer, element_name)?;
     }

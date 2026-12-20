@@ -35,6 +35,11 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for KeyInfo {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.x509_data.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ds:KeyInfo requires at least one ds:X509Data",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         root.push_attribute((SCHEMA, XML_DSIG_NS));
         push_opt_attr(&mut root, "Id", self.id.as_deref());
@@ -70,6 +75,11 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for X509Data {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.certificates.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ds:X509Data requires at least one ds:X509Certificate",
+            ));
+        }
         writer.write_event(Event::Start(BytesStart::new(X509_DATA_NAME)))?;
         write_text_elements(writer, "ds:X509Certificate", &self.certificates)?;
         writer.write_event(Event::End(BytesEnd::new(X509_DATA_NAME)))
@@ -127,6 +137,18 @@ mod test {
             deserialize_xml(r#"<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#)
                 .unwrap();
         assert!(empty.x509_data.is_empty());
+        assert!(matches!(
+            empty.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(_))
+        ));
+        let empty_x509: X509Data =
+            deserialize_xml(r#"<ds:X509Data xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#)
+                .unwrap();
+        assert!(empty_x509.certificates.is_empty());
+        assert!(matches!(
+            empty_x509.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(_))
+        ));
     }
 
     #[test]

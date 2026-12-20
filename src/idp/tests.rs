@@ -2,7 +2,7 @@ use super::*;
 
 use jiff::{SignedDuration, Timestamp};
 use samael_core::ns::{
-    DEFAULT_MAX_XML_BYTES, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_PERSISTENT,
+    DEFAULT_MAX_XML_BYTES, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_ENTITY, NAMEID_FORMAT_PERSISTENT,
     NAMEID_FORMAT_TRANSIENT, SAML_PROTOCOL_NS,
 };
 use samael_core::timing::now_millis;
@@ -3985,7 +3985,8 @@ fn metadata_and_response_limit_trimmed_entity_ids_by_character() {
     let idp = test_idp_from_fixtures();
     let sp = sp_metadata_with_certs(&[]);
     let mut descriptor = sp.entity_descriptor().clone();
-    let at_limit = format!(" \t{}\r\n", "é".repeat(1024));
+    let trimmed_at_limit = "é".repeat(1024);
+    let at_limit = format!(" \t{trimmed_at_limit}\r\n");
     let over_limit = "é".repeat(1025);
     descriptor.entity_id.clone_from(&at_limit);
     let sp = SpMetadata::from_descriptor(descriptor.clone()).unwrap();
@@ -3999,12 +4000,50 @@ fn metadata_and_response_limit_trimmed_entity_ids_by_character() {
         })
     ));
 
+    let padded_format = format!(" \t{DEFAULT_NAME_ID_FORMAT}\r\n ");
+    let padded_class = format!(" \t{DEFAULT_AUTHN_CONTEXT_CLASS_REF}\r\n ");
     let build = |issuer: &str, audience: &str| {
         let params =
-            AuthnResponseParams::new(issuer, audience, "https://sp.example.com/acs", "alice");
+            AuthnResponseParams::new(issuer, audience, "https://sp.example.com/acs", "alice")
+                .name_id_format(&padded_format)
+                .authn_context_class_ref(&padded_class);
         idp.build_response_template_at(&params, Timestamp::UNIX_EPOCH)
     };
-    build(&at_limit, &at_limit).unwrap();
+    let response = build(&at_limit, &at_limit).unwrap();
+    assert_eq!(
+        response.issuer.as_ref().unwrap().value.as_deref(),
+        Some(trimmed_at_limit.as_str())
+    );
+    let assertion = response.assertion.as_ref().unwrap();
+    assert_eq!(
+        assertion.issuer.value.as_deref(),
+        Some(trimmed_at_limit.as_str())
+    );
+    assert_eq!(
+        assertion.conditions.as_ref().unwrap().audience_restrictions[0].audiences,
+        vec![trimmed_at_limit]
+    );
+    assert_eq!(
+        assertion
+            .subject
+            .as_ref()
+            .unwrap()
+            .name_id
+            .as_ref()
+            .unwrap()
+            .format
+            .as_deref(),
+        Some(DEFAULT_NAME_ID_FORMAT)
+    );
+    assert_eq!(
+        assertion.authn_statements[0]
+            .authn_context
+            .as_ref()
+            .unwrap()
+            .authn_context_class_ref
+            .as_deref(),
+        Some(DEFAULT_AUTHN_CONTEXT_CLASS_REF)
+    );
     for result in [build(&over_limit, &at_limit), build(&at_limit, &over_limit)] {
         assert!(matches!(
             result,
@@ -4025,23 +4064,110 @@ fn response_limits_only_persistent_and_transient_name_ids_by_character() {
         idp.build_response_template_at(&params, Timestamp::UNIX_EPOCH)
     };
     for format in [NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT] {
-        let format = format!("\t{format} ");
-        build(&format!(" {}\r\n", "é".repeat(256)), &format).unwrap();
+        let padded_format = format!("\t{format} ");
+        for valid_name in ["é".repeat(256), format!(" {} ", "é".repeat(254))] {
+            let response = build(&valid_name, &padded_format).unwrap();
+            let name_id = response
+                .assertion
+                .unwrap()
+                .subject
+                .unwrap()
+                .name_id
+                .unwrap();
+            assert_eq!(name_id.value, valid_name);
+            assert_eq!(name_id.format.as_deref(), Some(format));
+        }
+        for invalid_name in [
+            "é".repeat(257),
+            format!(" {}", "é".repeat(256)),
+            format!(" {}\r\n", "é".repeat(256)),
+        ] {
+            assert!(matches!(
+                build(&invalid_name, &padded_format),
+                Err(Error::InvalidConfiguration(_))
+            ));
+        }
+    }
+
+    let padded_entity_format = format!("\t{NAMEID_FORMAT_ENTITY} ");
+    for valid_entity in ["é".repeat(1024), format!(" {} ", "é".repeat(1022))] {
+        let response = build(&valid_entity, &padded_entity_format).unwrap();
+        let name_id = response
+            .assertion
+            .unwrap()
+            .subject
+            .unwrap()
+            .name_id
+            .unwrap();
+        assert_eq!(name_id.value, valid_entity);
+        assert_eq!(name_id.format.as_deref(), Some(NAMEID_FORMAT_ENTITY));
+    }
+    for over_entity in ["é".repeat(1025), format!(" {}", "é".repeat(1024))] {
         assert!(matches!(
-            build(&"é".repeat(257), &format),
-            Err(Error::InvalidConfiguration(_))
+            build(&over_entity, &padded_entity_format),
+            Err(Error::EntityIdTooLong {
+                actual: 1025,
+                max: 1024
+            })
         ));
     }
+
     for format in [
         DEFAULT_NAME_ID_FORMAT,
         "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
     ] {
         build(&"é".repeat(300), format).unwrap();
+        build(&"é".repeat(1025), format).unwrap();
     }
     assert!(matches!(
         build("alice", &format!(" {NAMEID_FORMAT_ENCRYPTED}\r\n")),
         Err(Error::InvalidConfiguration(_))
     ));
+
+    // Custom absolute URIs are retained (trimmed), while relative URI references are rejected.
+    let custom_params =
+        AuthnResponseParams::new(ISSUER, "urn:sp", "https://sp.example.com/acs", "alice")
+            .name_id_format(" \turn:example:custom-format\r\n ")
+            .authn_context_class_ref(" \turn:example:custom-class\r\n ");
+    let custom_resp = idp
+        .build_response_template_at(&custom_params, Timestamp::UNIX_EPOCH)
+        .unwrap();
+    let custom_assertion = custom_resp.assertion.unwrap();
+    assert_eq!(
+        custom_assertion
+            .subject
+            .unwrap()
+            .name_id
+            .unwrap()
+            .format
+            .as_deref(),
+        Some("urn:example:custom-format")
+    );
+    assert_eq!(
+        custom_assertion.authn_statements[0]
+            .authn_context
+            .as_ref()
+            .unwrap()
+            .authn_context_class_ref
+            .as_deref(),
+        Some("urn:example:custom-class")
+    );
+
+    for bad_format in ["persistent", "  persistent  ", "/relative/format"] {
+        assert!(matches!(
+            build("alice", bad_format),
+            Err(Error::InvalidConfiguration(_))
+        ));
+    }
+    for bad_class in ["password", "  password  ", "/relative/class"] {
+        let params =
+            AuthnResponseParams::new(ISSUER, "urn:sp", "https://sp.example.com/acs", "alice")
+                .authn_context_class_ref(bad_class);
+        assert!(matches!(
+            idp.build_response_template_at(&params, Timestamp::UNIX_EPOCH),
+            Err(Error::InvalidConfiguration(_))
+        ));
+    }
 }
 
 #[test]
@@ -4135,6 +4261,9 @@ fn response_fulfills_name_id_policy_and_exact_class_refs() {
     for policy in [
         format!(r#"<saml2p:NameIDPolicy Format=" {NAMEID_FORMAT_ENCRYPTED} "/>"#),
         r#"<saml2p:NameIDPolicy SPNameQualifier="urn:affiliation"/>"#.to_owned(),
+        r#"<saml2p:NameIDPolicy SPNameQualifier=""/>"#.to_owned(),
+        r#"<saml2p:NameIDPolicy SPNameQualifier="   "/>"#.to_owned(),
+        format!(r#"<saml2p:NameIDPolicy Format="{DEFAULT_NAME_ID_FORMAT}" SPNameQualifier=" "/>"#),
     ] {
         let validated = validate(&policy);
         let params = AuthnResponseParams::for_request(ISSUER, &validated, "alice");
@@ -4146,7 +4275,7 @@ fn response_fulfills_name_id_policy_and_exact_class_refs() {
 
     // Non-exact comparisons need the caller's own policy.
     let validated = validate(&format!(
-        r#"<saml2p:NameIDPolicy Format="{DEFAULT_NAME_ID_FORMAT}" SPNameQualifier=" "/>
+        r#"<saml2p:NameIDPolicy Format="{DEFAULT_NAME_ID_FORMAT}"/>
         <saml2p:RequestedAuthnContext Comparison="minimum">
           <saml2:AuthnContextClassRef>urn:class:a</saml2:AuthnContextClassRef>
         </saml2p:RequestedAuthnContext>"#

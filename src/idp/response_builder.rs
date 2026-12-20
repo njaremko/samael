@@ -1,12 +1,12 @@
 use jiff::{SignedDuration, Timestamp};
 use samael_core::attribute::{Attribute, AttributeValue};
 use samael_core::ns::{
-    MAX_NAME_ID_CHARS, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT,
-    SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER,
+    MAX_NAME_ID_CHARS, NAMEID_FORMAT_ENCRYPTED, NAMEID_FORMAT_ENTITY, NAMEID_FORMAT_PERSISTENT,
+    NAMEID_FORMAT_TRANSIENT, SAML_STATUS_SUCCESS, SUBJECT_CONFIRMATION_METHOD_BEARER,
 };
 use samael_core::timing::truncate_millis;
-use samael_core::traits::{is_valid_ncname, non_empty_trimmed, trim_xml_ws};
-use samael_core::url::validate_http_endpoint_url;
+use samael_core::traits::{is_valid_ncname, trim_xml_ws};
+use samael_core::url::{has_uri_scheme, validate_http_endpoint_url};
 use samael_crypto::{
     EntropySource, SigningCredentials, gen_saml_assertion_id_with_rng,
     gen_saml_response_id_with_rng,
@@ -162,12 +162,15 @@ pub struct AuthnResponseParams<'a> {
     /// SP Assertion Consumer Service URL written to `Response/@Destination` and
     /// `SubjectConfirmationData/@Recipient` (must be a valid HTTP or HTTPS endpoint URL).
     pub acs_url: &'a str,
-    /// Non-empty `NameID` value. Persistent and transient IDs allow up to 256 trimmed characters.
+    /// Non-empty `NameID` value (preserved verbatim as `xs:string`). Persistent and transient IDs
+    /// allow up to 256 characters; entity-format IDs allow up to 1,024 characters.
     pub subject_name_id: &'a str,
-    /// Subject `NameID` `Format` URI; defaults to [`DEFAULT_NAME_ID_FORMAT`] (must be non-empty).
+    /// Subject `NameID` `Format` URI; defaults to [`DEFAULT_NAME_ID_FORMAT`] (must be a non-empty
+    /// absolute URI with a scheme, trimmed of XML whitespace).
     pub name_id_format: &'a str,
     /// `AuthnContextClassRef` URI written inside `AuthnStatement`; defaults to
-    /// [`DEFAULT_AUTHN_CONTEXT_CLASS_REF`] (must be non-empty).
+    /// [`DEFAULT_AUTHN_CONTEXT_CLASS_REF`] (must be a non-empty absolute URI with a scheme,
+    /// trimmed of XML whitespace).
     pub authn_context_class_ref: &'a str,
     /// Optional request identifier written to `InResponseTo` on `Response` and
     /// `SubjectConfirmationData` (must be a valid XML NCName when `Some`; omit for
@@ -229,7 +232,7 @@ impl<'a> AuthnResponseParams<'a> {
     /// `WantAssertionsSigned` was true at validation time, otherwise the response alone.
     ///
     /// The builder enforces a requested non-`unspecified` NameID format. It cannot issue
-    /// an `EncryptedID` or honor a non-empty `SPNameQualifier`.
+    /// an `EncryptedID` or honor an `SPNameQualifier`.
     ///
     /// An exact comparison (including omitted `Comparison`) requires a matching class
     /// reference. The builder cannot satisfy exact declaration references (Core §3.3.2.2.1).
@@ -368,13 +371,12 @@ impl<'a> AuthnResponseParams<'a> {
     }
 
     fn validate_name_id(&self) -> Result<(), Error> {
-        let format = trim_xml_ws(self.name_id_format);
+        let format = self.name_id_format;
+        assert!(format == trim_xml_ws(format) && has_uri_scheme(format));
         if let Some(policy) = self.requested_name_id_policy {
             let requested = policy.format.as_deref().map(trim_xml_ws);
             // We emit only plaintext NameID and cannot authorize affiliations (Core §3.4.1.1, E15).
-            if requested == Some(NAMEID_FORMAT_ENCRYPTED)
-                || non_empty_trimmed(policy.sp_name_qualifier.as_deref()).is_some()
-            {
+            if requested == Some(NAMEID_FORMAT_ENCRYPTED) || policy.sp_name_qualifier.is_some() {
                 return Err(Error::NameIdPolicyMismatch);
             }
             if requested.is_some_and(|f| f != DEFAULT_NAME_ID_FORMAT && f != format) {
@@ -387,11 +389,14 @@ impl<'a> AuthnResponseParams<'a> {
             ));
         }
         if matches!(format, NAMEID_FORMAT_PERSISTENT | NAMEID_FORMAT_TRANSIENT)
-            && trim_xml_ws(self.subject_name_id).chars().count() > MAX_NAME_ID_CHARS
+            && self.subject_name_id.chars().count() > MAX_NAME_ID_CHARS
         {
             return Err(Error::InvalidConfiguration(format!(
                 "persistent or transient NameID exceeds {MAX_NAME_ID_CHARS} characters"
             )));
+        }
+        if format == NAMEID_FORMAT_ENTITY {
+            super::check_entity_id_length(self.subject_name_id)?;
         }
         Ok(())
     }
@@ -509,23 +514,42 @@ pub(crate) fn build_response_template(
 ) -> Result<Response, Error> {
     validate_http_endpoint_url(params.acs_url)
         .map_err(|err| Error::InvalidConfiguration(format!("invalid response ACS URL: {err}")))?;
+    let params = AuthnResponseParams {
+        issuer: trim_xml_ws(params.issuer),
+        audience: trim_xml_ws(params.audience),
+        name_id_format: trim_xml_ws(params.name_id_format),
+        authn_context_class_ref: trim_xml_ws(params.authn_context_class_ref),
+        ..*params
+    };
     for (field, value) in [
         ("issuer", Some(params.issuer)),
         ("audience", Some(params.audience)),
-        ("subject_name_id", Some(params.subject_name_id)),
+        ("subject_name_id", Some(trim_xml_ws(params.subject_name_id))),
         ("name_id_format", Some(params.name_id_format)),
         (
             "authn_context_class_ref",
             Some(params.authn_context_class_ref),
         ),
-        ("in_response_to", params.in_response_to),
-        ("session_index", params.session_index),
+        ("in_response_to", params.in_response_to.map(trim_xml_ws)),
+        ("session_index", params.session_index.map(trim_xml_ws)),
     ] {
-        if value.is_some_and(|s| trim_xml_ws(s).is_empty()) {
+        if value.is_some_and(str::is_empty) {
             return Err(Error::InvalidConfiguration(format!(
                 "response {field} must not be empty"
             )));
         }
+    }
+    if !has_uri_scheme(params.name_id_format) {
+        return Err(Error::InvalidConfiguration(format!(
+            "response name_id_format must be an absolute URI: {}",
+            params.name_id_format
+        )));
+    }
+    if !has_uri_scheme(params.authn_context_class_ref) {
+        return Err(Error::InvalidConfiguration(format!(
+            "response authn_context_class_ref must be an absolute URI: {}",
+            params.authn_context_class_ref
+        )));
     }
     if params
         .in_response_to
@@ -551,17 +575,16 @@ pub(crate) fn build_response_template(
     if params.authn_instant.is_some_and(|instant| instant > now) {
         return Err(Error::AuthnInstantInFuture);
     }
-    super::check_entity_id_length(trim_xml_ws(params.issuer))?;
-    super::check_entity_id_length(trim_xml_ws(params.audience))?;
+    super::check_entity_id_length(params.issuer)?;
+    super::check_entity_id_length(params.audience)?;
     params.validate_name_id()?;
     if let Some(refs) = params.exact_authn_context_refs {
         let AuthnContextRefs::ClassRefs(classes) = refs else {
             return Err(Error::AuthnContextMismatch);
         };
-        let class = trim_xml_ws(params.authn_context_class_ref);
         if !classes
             .iter()
-            .any(|requested| trim_xml_ws(requested) == class)
+            .any(|requested| trim_xml_ws(requested) == params.authn_context_class_ref)
         {
             return Err(Error::AuthnContextMismatch);
         }
@@ -587,7 +610,7 @@ pub(crate) fn build_response_template(
     };
 
     let response_id = gen_saml_response_id_with_rng(rng)?;
-    let mut assertion = build_assertion(params, issuer.clone(), now, not_on_or_after, rng)?;
+    let mut assertion = build_assertion(&params, issuer.clone(), now, not_on_or_after, rng)?;
     if matches!(
         params.signing,
         ResponseSigning::Assertion | ResponseSigning::ResponseAndAssertion

@@ -288,9 +288,14 @@ impl VerifiedAssertion {
         self.was_encrypted
     }
 
-    /// Returns the stable global index in the IdP metadata's signing certificate list (lookup
+    /// Returns the index in the original IdP metadata snapshot's signing certificate list (lookup
     /// via [`ServiceProvider::idp_signing_cert`]) for the outermost verifying signature
     /// (`Response` when signed, otherwise the inner `Assertion`).
+    ///
+    /// This index is stable only within the [`ServiceProvider`] metadata snapshot that verified
+    /// the assertion and may shift across metadata refreshes (for example after
+    /// [`ServiceProvider::with_idp`]). Prefer [`Self::signing_cert`] to identify the verifying
+    /// certificate across metadata refreshes.
     #[must_use]
     pub fn signing_cert_index(&self) -> usize {
         self.signing_cert_index

@@ -22,7 +22,8 @@ use samael_core::ns::{
     SAML_ASSERTION_NS, XMLENC_AES128_CBC, XMLENC_AES128_GCM, XMLENC_AES192_CBC, XMLENC_AES192_GCM,
     XMLENC_AES256_CBC, XMLENC_AES256_GCM, XMLENC_RSA_1_5, XMLENC_RSA_OAEP, XMLENC_RSA_OAEP_MGF1P,
 };
-use samael_core::traits::{ParseError, ToXml, deserialize_xml_bounded_strict_root};
+use samael_core::signature::Signature;
+use samael_core::traits::{ParseError, ToXml, XmlWriteError, deserialize_xml_bounded_strict_root};
 use samael_core::url::{UrlError, percent_decode_form_strict, split_uri_query_fragment};
 use samael_crypto::{
     Certificate, CryptoError, KeyAlgorithm, PrivateKey, SignaturePolicy, SigningCredentials,
@@ -4926,8 +4927,40 @@ fn test_idp_metadata_cert_cap_and_xml_ws_trimming() {
     };
     assert!(matches!(
         req_nbsp.to_signed_xml(&creds),
-        Err(SignXmlError::Crypto(_))
+        Err(SignXmlError::XmlWrite(XmlWriteError::UnsupportedContent(_)))
     ));
+}
+
+#[test]
+fn test_authn_request_blank_id_with_prepopulated_signature_returns_missing_id() {
+    let creds = SigningCredentials::new(ec_private_key(), ec_cert()).unwrap();
+    let sig_alg = creds.default_signature_algorithm();
+    let template = Signature::template_with_encoded_cert(
+        "req-1",
+        creds.certificate_mime_base64().to_owned(),
+        sig_alg,
+        sig_alg.digest(),
+    );
+
+    for blank_id in ["", " \t\r\n"] {
+        let req = AuthnRequest {
+            id: blank_id.to_owned(),
+            destination: Some("https://idp.example.com/sso".to_owned()),
+            signature: Some(template.clone()),
+            ..AuthnRequest::default()
+        };
+        assert!(
+            matches!(req.to_signed_xml(&creds), Err(SignXmlError::MissingId)),
+            "expected MissingId for to_signed_xml with pre-populated signature and id={blank_id:?}"
+        );
+        assert!(
+            matches!(
+                req.signed_post("", &creds),
+                Err(Error::SignXml(SignXmlError::MissingId))
+            ),
+            "expected MissingId for signed_post with pre-populated signature and id={blank_id:?}"
+        );
+    }
 }
 
 #[test]
@@ -5591,6 +5624,11 @@ fn test_post_relay_state_rejects_unpaired_cr_or_lf_and_allows_paired_crlf() {
     let sp = base_sp();
     let now = ts("2025-03-04T21:05:00Z");
     let creds = SigningCredentials::new(idp_private_key(), idp_cert()).unwrap();
+    let sp_signed = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+        .signing_credentials(creds.clone())
+        .authn_requests_signed(true)
+        .build_with_idp(idp_metadata_with_cert(IDP_ENTITY_ID, &idp_cert_b64()))
+        .unwrap();
     let key = idp_private_key();
     let verifier = UrlVerifier::from_certificate(&idp_cert()).unwrap();
 
@@ -5600,11 +5638,23 @@ fn test_post_relay_state_rejects_unpaired_cr_or_lf_and_allows_paired_crlf() {
 
     let seventy_nine_plus_lf = format!("{}\n", "a".repeat(79));
     assert_eq!(seventy_nine_plus_lf.len(), 80);
+    let seventy_eight_plus_nul = format!("{}\0", "a".repeat(78));
+    assert_eq!(seventy_eight_plus_nul.len(), 79);
 
-    // Unpaired \r or \n must be rejected on POST (unsigned and signed), but remain valid on
-    // HTTP-Redirect where bytes are percent-encoded.
+    assert_eq!(
+        Error::InvalidPostRelayState.to_string(),
+        "HTTP-POST RelayState must not contain NUL or unpaired CR or LF characters"
+    );
+
+    // NUL (\0) and unpaired \r or \n must be rejected on POST (unsigned, signed, and via
+    // post_authn_request), but remain valid on HTTP-Redirect where bytes are percent-encoded.
     let invalid_post_cases = [
         seventy_nine_plus_lf.as_str(),
+        seventy_eight_plus_nul.as_str(),
+        "\0",
+        "a\0b",
+        "\r\n\0",
+        "\0\r\n",
         "\r",
         "\n",
         "trailing\r",
@@ -5628,21 +5678,47 @@ fn test_post_relay_state_rejects_unpaired_cr_or_lf_and_allows_paired_crlf() {
             "expected InvalidPostRelayState for signed_post({bad:?})"
         );
         assert!(
+            matches!(
+                sp.post_authn_request(&req, bad),
+                Err(Error::InvalidPostRelayState)
+            ),
+            "expected InvalidPostRelayState for unsigned post_authn_request({bad:?})"
+        );
+        assert!(
+            matches!(
+                sp_signed.post_authn_request(&req, bad),
+                Err(Error::InvalidPostRelayState)
+            ),
+            "expected InvalidPostRelayState for signed post_authn_request({bad:?})"
+        );
+        assert!(
             req.redirect(bad).is_ok(),
             "HTTP-Redirect must still accept {bad:?}"
         );
         let signed_url = req
             .signed_redirect(bad, &key)
-            .expect("signed HTTP-Redirect must still accept unpaired CR/LF");
+            .expect("signed HTTP-Redirect must still accept NUL and unpaired CR/LF");
         let verified = verifier.verify_request_url(&signed_url).unwrap();
         let decoded = percent_decode_form_strict(verified.raw_relay_state().unwrap()).unwrap();
         assert_eq!(decoded, bad);
     }
 
-    // Over-80-byte value with an unpaired newline still reports RelayStateTooLong first.
+    // HTTP-Redirect encodes NUL losslessly as %00.
+    let redir_nul = req.redirect("a\0b").unwrap();
+    assert!(
+        redir_nul.contains("&RelayState=a%00b"),
+        "expected percent-encoded NUL in redirect URL: {redir_nul}"
+    );
+
+    // Over-80-byte values with an unpaired newline or NUL still report RelayStateTooLong first.
     let eighty_plus_lf = format!("{}\n", "a".repeat(80));
     assert!(matches!(
         req.post(&eighty_plus_lf),
+        Err(Error::RelayStateTooLong { actual: 81 })
+    ));
+    let eighty_plus_nul = format!("{}\0", "a".repeat(80));
+    assert!(matches!(
+        req.post(&eighty_plus_nul),
         Err(Error::RelayStateTooLong { actual: 81 })
     ));
 
@@ -5806,6 +5882,53 @@ fn test_builder_rejects_encrypted_name_id_format() {
 }
 
 #[test]
+fn test_builder_requires_uri_scheme_on_authn_name_id_format() {
+    let idp = idp_metadata_with_cert(IDP_ENTITY_ID, &idp_cert_b64());
+
+    for (raw, expected) in [
+        ("persistent", "persistent"),
+        (" \tpersistent\r\n ", "persistent"),
+        ("/relative/format", "/relative/format"),
+        (":missing-scheme", ":missing-scheme"),
+        ("1bad:scheme", "1bad:scheme"),
+    ] {
+        let cfg_err = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .authn_name_id_format(raw)
+            .build_config()
+            .unwrap_err();
+        assert!(
+            matches!(&cfg_err, ConfigError::InvalidNameIdFormat { format } if format == expected),
+            "expected InvalidNameIdFormat({expected:?}), got {cfg_err:?}"
+        );
+        assert_eq!(
+            cfg_err.to_string(),
+            format!("AuthnRequest NameIDFormat must be an absolute URI: {expected}")
+        );
+
+        let sp_err = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .authn_name_id_format(raw)
+            .build_with_idp(idp.clone())
+            .unwrap_err();
+        assert!(matches!(
+            sp_err,
+            ConfigError::InvalidNameIdFormat { format } if format == expected
+        ));
+    }
+
+    for (raw, expected) in [
+        ("urn:example:custom", "urn:example:custom"),
+        (" \turn:example:custom\r\n ", "urn:example:custom"),
+        ("https://example.com/nameid", "https://example.com/nameid"),
+    ] {
+        let cfg = ServiceProvider::builder(SP_ENTITY_ID, SP_ACS_URL)
+            .authn_name_id_format(raw)
+            .build_config()
+            .unwrap();
+        assert_eq!(cfg.authn_name_id_format(), Some(expected));
+    }
+}
+
+#[test]
 fn test_signed_redirect_enforces_max_xml_bytes_on_compressible_request() {
     let sp = base_sp();
     let now = ts("2025-03-04T21:05:00Z");
@@ -5966,9 +6089,13 @@ fn test_sp_config_post_and_redirect_authn_request() {
         assert_eq!(verified.raw_relay_state(), Some("rs"));
     }
 
-    // SpConfig::post_authn_request also enforces POST RelayState CR/LF rules.
+    // SpConfig::post_authn_request also enforces POST RelayState NUL / CR / LF rules.
     assert!(matches!(
         cfg_signed.post_authn_request(&req, "bad\nlf"),
+        Err(Error::InvalidPostRelayState)
+    ));
+    assert!(matches!(
+        cfg_signed.post_authn_request(&req, "a\0b"),
         Err(Error::InvalidPostRelayState)
     ));
 }

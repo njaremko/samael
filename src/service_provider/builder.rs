@@ -4,7 +4,7 @@ use jiff::SignedDuration;
 use samael_core::ns::{MAX_ENTITY_ID_CHARS, NAMEID_FORMAT_ENCRYPTED};
 use samael_core::timing::{DEFAULT_MAX_CLOCK_SKEW, DEFAULT_MAX_ISSUE_DELAY, TimingPolicy};
 use samael_core::traits::non_empty_trimmed;
-use samael_core::url::validate_http_endpoint_url;
+use samael_core::url::{has_uri_scheme, validate_http_endpoint_url};
 use samael_crypto::{Certificate, KeyAlgorithm, PrivateKey, SignaturePolicy, SigningCredentials};
 use samael_metadata::{ContactPerson, EntityDescriptor};
 
@@ -349,7 +349,9 @@ impl ServiceProviderBuilder {
     /// and `<md:NameIDFormat>` advertised in generated SP metadata.
     ///
     /// Accepts either a raw URI string or a [`samael_metadata::NameIdFormat`]. Empty or
-    /// whitespace-only values are rejected with [`ConfigError::EmptyNameIdFormat`], and
+    /// whitespace-only values are rejected with [`ConfigError::EmptyNameIdFormat`], relative URI
+    /// references without a scheme (SAML 2.0 Core §1.3.2) are rejected with
+    /// [`ConfigError::InvalidNameIdFormat`], and
     /// `urn:oasis:names:tc:SAML:2.0:nameid-format:encrypted` is rejected with
     /// [`ConfigError::UnsupportedNameIdFormat`] because `<saml2:EncryptedID>` decryption is
     /// unsupported.
@@ -470,9 +472,12 @@ impl ServiceProviderBuilder {
     /// Sets the XML digital signature verification policy (default: [`SignaturePolicy::default`]).
     ///
     /// This policy also bounds `max_xml_bytes` and `max_canonical_bytes` during incoming response
-    /// decoding and parsing, and is applied automatically by [`SpConfig::post_authn_request`],
-    /// [`SpConfig::redirect_authn_request`], [`ServiceProvider::post_authn_request`], and
-    /// [`ServiceProvider::redirect_authn_request`]. Direct calls to
+    /// decoding and parsing. When [`Self::authn_requests_signed`] is `true`, it is applied
+    /// automatically by [`SpConfig::post_authn_request`], [`SpConfig::redirect_authn_request`],
+    /// [`ServiceProvider::post_authn_request`], and [`ServiceProvider::redirect_authn_request`]
+    /// (and their `_with_rng` variants); when `authn_requests_signed` is `false`, those methods
+    /// delegate to unsigned [`super::AuthnRequestBindingExt::post`] /
+    /// [`super::AuthnRequestBindingExt::redirect`] without applying this policy. Direct calls to
     /// [`super::AuthnRequestBindingExt::signed_post`] or
     /// [`super::AuthnRequestBindingExt::signed_redirect`] use [`SignaturePolicy::default`]
     /// unless the `_with_policy` variants are used.
@@ -514,6 +519,11 @@ impl ServiceProviderBuilder {
             .as_deref()
             .map(|raw| {
                 let trimmed = non_empty_trimmed(Some(raw)).ok_or(ConfigError::EmptyNameIdFormat)?;
+                if !has_uri_scheme(trimmed) {
+                    return Err(ConfigError::InvalidNameIdFormat {
+                        format: trimmed.to_owned(),
+                    });
+                }
                 if trimmed == NAMEID_FORMAT_ENCRYPTED {
                     return Err(ConfigError::UnsupportedNameIdFormat {
                         format: trimmed.to_owned(),

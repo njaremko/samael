@@ -3,7 +3,9 @@ use std::io::Write;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::impl_xml_struct_deserialize;
 use samael_core::ns::XML_DSIG_NS;
-use samael_core::traits::{ToXml, XmlWriteError, XmlWriter, push_opt_attr, write_all};
+use samael_core::traits::{
+    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_xml_attr, write_all,
+};
 use serde::Deserialize;
 
 use crate::{EncryptedKey, MAX_ENCRYPTED_KEYS};
@@ -40,6 +42,11 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for EncryptedKeyInfo {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        if self.encrypted_keys.is_empty() && self.retrieval_methods.is_empty() {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ds:KeyInfo requires at least one EncryptedKey or RetrievalMethod",
+            ));
+        }
         let mut root = BytesStart::new(NAME);
         push_opt_attr(&mut root, "Id", self.id.as_deref());
         root.push_attribute(SCHEMA);
@@ -55,7 +62,11 @@ impl ToXml for EncryptedKeyInfo {
 /// XML-DSig `<ds:RetrievalMethod>` element locating key material by URI.
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RetrievalMethod {
-    /// Optional URI (typically a same-document `#id` fragment) identifying the referenced key element (`URI`).
+    /// URI (typically a same-document `#id` fragment) identifying the referenced key element
+    /// (`URI`).
+    ///
+    /// Kept optional for tolerant parsing; XMLDSig §4.5.3 requires `URI` when serializing, so
+    /// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] when `None`.
     #[serde(rename = "@URI")]
     pub uri: Option<String>,
     /// Optional URI identifying the type of retrieved key material (`Type`), such as
@@ -66,8 +77,13 @@ pub struct RetrievalMethod {
 
 impl ToXml for RetrievalMethod {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
+        let Some(uri) = self.uri.as_deref() else {
+            return Err(XmlWriteError::UnsupportedContent(
+                "ds:RetrievalMethod requires a URI attribute",
+            ));
+        };
         let mut root = BytesStart::new(RETRIEVAL_METHOD_NAME);
-        push_opt_attr(&mut root, "URI", self.uri.as_deref());
+        push_xml_attr(&mut root, "URI", uri);
         push_opt_attr(&mut root, "Type", self.retrieval_type.as_deref());
         writer.write_event(Event::Start(root))?;
         writer.write_event(Event::End(BytesEnd::new(RETRIEVAL_METHOD_NAME)))
@@ -193,17 +209,55 @@ mod test {
     }
 
     #[test]
-    fn test_encrypted_key_info_key_limit_and_optional_retrieval_uri() {
+    fn test_encrypted_key_info_key_limit_and_write_guards() {
         let no_uri: RetrievalMethod = deserialize_xml(
             r#"<ds:RetrievalMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#,
         )
         .unwrap();
         assert_eq!(no_uri.uri, None);
         assert_eq!(no_uri.retrieval_type, None);
-        assert_eq!(
-            no_uri.to_xml().unwrap(),
-            "<ds:RetrievalMethod></ds:RetrievalMethod>"
-        );
+        let mut rm_buf = Vec::new();
+        assert!(matches!(
+            no_uri.write_xml(&mut XmlWriter::new(&mut rm_buf)),
+            Err(XmlWriteError::UnsupportedContent(
+                "ds:RetrievalMethod requires a URI attribute"
+            ))
+        ));
+        assert!(rm_buf.is_empty());
+
+        let parsed_empty_ki: EncryptedKeyInfo =
+            deserialize_xml(r#"<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#)
+                .expect("empty KeyInfo should parse tolerantly");
+        assert_eq!(parsed_empty_ki, EncryptedKeyInfo::default());
+        for empty_ki in [
+            EncryptedKeyInfo::default(),
+            EncryptedKeyInfo {
+                id: Some("ki1".to_owned()),
+                ..Default::default()
+            },
+            parsed_empty_ki,
+        ] {
+            let mut ki_buf = Vec::new();
+            assert!(matches!(
+                empty_ki.write_xml(&mut XmlWriter::new(&mut ki_buf)),
+                Err(XmlWriteError::UnsupportedContent(
+                    "ds:KeyInfo requires at least one EncryptedKey or RetrievalMethod"
+                ))
+            ));
+            assert!(ki_buf.is_empty());
+        }
+
+        let ki_with_missing_uri = EncryptedKeyInfo {
+            id: None,
+            encrypted_keys: Vec::new(),
+            retrieval_methods: vec![no_uri],
+        };
+        assert!(matches!(
+            ki_with_missing_uri.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "ds:RetrievalMethod requires a URI attribute"
+            ))
+        ));
 
         let keys_ok = "<xenc:EncryptedKey/>".repeat(MAX_ENCRYPTED_KEYS);
         let ok_xml = format!(

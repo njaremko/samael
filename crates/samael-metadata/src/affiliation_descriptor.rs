@@ -5,11 +5,11 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use samael_core::impl_xml_struct_deserialize;
 use samael_core::signature::Signature;
 use samael_core::traits::{
-    ToXml, XmlWriteError, XmlWriter, non_empty_trimmed, push_opt_attr, push_opt_timestamp_attr,
-    trim_xml_ws, write_all, write_opt, write_text_elements,
+    ToXml, XmlWriteError, XmlWriter, push_opt_attr, push_opt_timestamp_attr, push_xml_attr,
+    write_all, write_opt, write_text_elements,
 };
 
-use crate::KeyDescriptor;
+use crate::{KeyDescriptor, check_entity_id};
 
 const NAME: &str = "md:AffiliationDescriptor";
 
@@ -53,27 +53,23 @@ impl_xml_struct_deserialize! {
 
 impl ToXml for AffiliationDescriptor {
     fn write_xml<W: Write>(&self, writer: &mut XmlWriter<W>) -> Result<(), XmlWriteError> {
-        if non_empty_trimmed(self.affiliation_owner_id.as_deref()).is_none() {
+        let owner =
+            self.affiliation_owner_id
+                .as_deref()
+                .ok_or(XmlWriteError::UnsupportedContent(
+                    "md:AffiliationDescriptor requires affiliationOwnerID",
+                ))?;
+        check_entity_id(owner)?;
+        if self.affiliate_members.is_empty() {
             return Err(XmlWriteError::UnsupportedContent(
-                "md:AffiliationDescriptor requires a non-empty affiliationOwnerID",
+                "md:AffiliationDescriptor requires at least one AffiliateMember",
             ));
         }
-        if self.affiliate_members.is_empty()
-            || self
-                .affiliate_members
-                .iter()
-                .any(|id| trim_xml_ws(id).is_empty())
-        {
-            return Err(XmlWriteError::UnsupportedContent(
-                "md:AffiliationDescriptor requires one or more non-empty AffiliateMember IDs",
-            ));
+        for member in &self.affiliate_members {
+            check_entity_id(member)?;
         }
         let mut root = BytesStart::new(NAME);
-        push_opt_attr(
-            &mut root,
-            "affiliationOwnerID",
-            self.affiliation_owner_id.as_deref(),
-        );
+        push_xml_attr(&mut root, "affiliationOwnerID", owner);
         push_opt_attr(&mut root, "ID", self.id.as_deref());
         push_opt_timestamp_attr(&mut root, "validUntil", self.valid_until);
         push_opt_attr(&mut root, "cacheDuration", self.cache_duration.as_deref());
