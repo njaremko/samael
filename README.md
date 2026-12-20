@@ -12,13 +12,13 @@ A 100% pure-Rust SAML 2.0 library with **zero C dependencies** and `#![forbid(un
 
 Samael works out of the box with standard `cargo build` on Linux (including static musl), macOS, Windows, and WebAssembly (WASI). It targets Rust edition `2024` with a minimum supported Rust version (MSRV) of **`1.89`**.
 
-Upgrading from `0.1.x`? See [MIGRATING.md](https://github.com/njaremko/samael/blob/master/MIGRATING.md).
+Upgrading from `0.0.x`? See [MIGRATING.md](https://github.com/njaremko/samael/blob/master/MIGRATING.md).
 
 Pull requests are welcome.
 
 ## Workspace architecture
 
-The workspace is split into five lockstep-versioned (`0.2.0`) crates so metadata, schema, and cryptographic layers compile in parallel:
+The workspace is split into five lockstep-versioned (`0.1.0`) crates so metadata, schema, and cryptographic layers compile in parallel:
 
 | Crate | Purpose |
 | --- | --- |
@@ -57,7 +57,7 @@ No native C libraries are required to build or use `samael`. (`xmlsec1`, `openss
 - **XMLDSig & HTTP-Redirect signatures:**
   - *Allowed by default (`SignaturePolicy::default()`):* `rsa-sha256`, `rsa-sha384`, `rsa-sha512`, `ecdsa-sha256` (P-256), `ecdsa-sha384` (P-384), `ecdsa-sha512` (P-521), with a minimum RSA key size of **2048 bits** (configurable via `SignaturePolicy::with_min_rsa_bits`).
   - *Opt-in legacy:* `rsa-sha224`, and `rsa-sha1` (requires the `sha1` feature).
-  - *Dropped in `0.2.0`:* `ecdsa-sha224`, `dsa-sha256`, and `sha256-rsa-MGF1` (unrecognized algorithm URIs still round-trip losslessly in the XML AST via `AlgorithmUri::Unknown`).
+  - *Dropped in `0.1.0`:* `ecdsa-sha224`, `dsa-sha256`, and `sha256-rsa-MGF1` (unrecognized algorithm URIs still round-trip losslessly in the XML AST via `AlgorithmUri::Unknown`).
 - **XMLDSig digests:**
   - *Allowed by default:* `sha256`, `sha384`, `sha512`.
   - *Opt-in legacy:* `sha224`, and `sha1` (requires the `sha1` feature).
@@ -78,7 +78,7 @@ Add `samael` to `Cargo.toml` (no `openssl` or system package required):
 
 ```toml
 [dependencies]
-samael = "0.2.0"
+samael = "0.1.0"
 
 # Recommended for fast RSA key generation in debug builds (this repository already sets it;
 # alternatively scope optimization to `rsa`, `crypto-bigint`, and `crypto-primes`):

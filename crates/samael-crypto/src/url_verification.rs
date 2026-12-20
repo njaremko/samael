@@ -296,10 +296,10 @@ impl PayloadParam {
 /// percent-encoded reserved SAML parameter names, and ASCII case variants of reserved SAML
 /// parameter names are rejected.
 ///
-/// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6, matching `samael`
-/// 0.1.0), accepting both low-S and high-S values. Some SAML ecosystems (for example
-/// OpenSAML/Shibboleth, Keycloak, and SimpleSAMLphp) use ASN.1 DER encoding in the
-/// HTTP-Redirect `Signature` parameter instead.
+/// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6), accepting both
+/// low-S and high-S values. Some SAML ecosystems (for example OpenSAML/Shibboleth, Keycloak,
+/// and SimpleSAMLphp) use ASN.1 DER encoding in the HTTP-Redirect `Signature` parameter
+/// instead.
 #[derive(Clone, Debug)]
 pub struct UrlVerifier {
     public_keys: Vec<(usize, PublicKey)>,
@@ -670,9 +670,9 @@ pub fn verify_redirect_request_parts(
 /// [`SignaturePolicy::default`] (which enforces [`crate::DEFAULT_MIN_RSA_BITS`]). Use
 /// [`sign_url_with`] to select a different signature algorithm or policy.
 ///
-/// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6, matching `samael`
-/// 0.1.0). Some SAML ecosystems (for example OpenSAML/Shibboleth, Keycloak, and SimpleSAMLphp)
-/// use ASN.1 DER encoding in the HTTP-Redirect `Signature` parameter instead.
+/// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6). Some SAML
+/// ecosystems (for example OpenSAML/Shibboleth, Keycloak, and SimpleSAMLphp) use ASN.1 DER
+/// encoding in the HTTP-Redirect `Signature` parameter instead.
 pub fn sign_url(unsigned_url: &str, private_key: &PrivateKey) -> Result<String, UrlVerifierError> {
     sign_url_with(
         unsigned_url,

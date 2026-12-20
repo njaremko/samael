@@ -5,7 +5,7 @@ exclude = ["fuzz"]
 default-members = [".", "crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Nathan Jaremko <nathan@jaremko.ca>"]
@@ -15,11 +15,11 @@ keywords = ["saml", "saml2", "xml", "sso"]
 categories = ["authentication"]
 
 [workspace.dependencies]
-# Internal workspace crates (lockstep 0.2.0)
-samael-core = { version = "=0.2.0", path = "crates/samael-core" }
-samael-metadata = { version = "=0.2.0", path = "crates/samael-metadata" }
-samael-schema = { version = "=0.2.0", path = "crates/samael-schema" }
-samael-crypto = { version = "=0.2.0", path = "crates/samael-crypto", default-features = false }
+# Internal workspace crates (lockstep 0.1.0)
+samael-core = { version = "=0.1.0", path = "crates/samael-core" }
+samael-metadata = { version = "=0.1.0", path = "crates/samael-metadata" }
+samael-schema = { version = "=0.1.0", path = "crates/samael-schema" }
+samael-crypto = { version = "=0.1.0", path = "crates/samael-crypto", default-features = false }
 
 # Core / XML / serialization
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }

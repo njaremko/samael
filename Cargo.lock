@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "samael"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "samael-core"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "hegeltest",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "samael-crypto"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "samael-metadata"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "hegeltest",
  "jiff",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "samael-schema"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "hegeltest",
  "jiff",
