@@ -2,7 +2,23 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 //! Pure-Rust cryptography, X.509 handling, C14N 1.0, XMLDSig, HTTP-Redirect signing,
-//! and optional XML-Enc support for `samael`.
+//! and optional XML-Enc support for `samael`. Most SAML consumers should depend on
+//! `samael` rather than this crate directly.
+//!
+//! # Features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `default` | Enables `xmlenc` and `sha1`. |
+//! | `xmlenc` | Enables XML-Enc decryption of assertion keys and values. |
+//! | `sha1` | Compiles in SHA-1 for signatures, digests, and XML-Enc RSA-OAEP. |
+//! | `cert-builder` | Enables self-signed X.509 certificate generation. |
+//! | `rsa-1-5` | Implies `xmlenc` and adds legacy RSA PKCS#1 v1.5 key transport. |
+//!
+//! Enabling `sha1` never adds SHA-1 to [`SignaturePolicy::default`]. With `xmlenc`,
+//! it enables SHA-1 directly for RSA-OAEP digests and MGF1, independent of signature policy.
+//!
+//! `rsa-1-5` also requires runtime opt-in via `KeyTransportParams::with_allow_rsa_1_5(true)`.
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -20,6 +36,7 @@ mod xmldsig;
 #[cfg(feature = "xmlenc")]
 mod xmlenc;
 
+#[doc(no_inline)]
 pub use samael_core::Timestamp;
 pub use samael_core::algorithms::*;
 pub use samael_core::cert_encoding::{
@@ -52,7 +69,7 @@ pub use crate::url_verification::{
     sign_redirect_request_params_with_alg_policy_and_rng, verify_redirect_request_parts,
 };
 pub use crate::url_verification::{
-    UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with, sign_url_with_alg_policy_and_rng,
+    UrlVerifier, VerifiedRedirectQuery, sign_url, sign_url_with, sign_url_with_rng,
 };
 pub use crate::x509::Certificate;
 #[cfg(feature = "cert-builder")]
@@ -61,8 +78,8 @@ pub use crate::x509::CertificateParams;
 #[doc(hidden)]
 pub use crate::xmldsig::{VerifyResponseOutcome, verify_and_extract_signed_or_unsigned_encrypted};
 pub use crate::xmldsig::{
-    extract_root_signature_certs, sign_xml, sign_xml_with_rng, verify_and_extract_self_signed,
-    verify_and_extract_signed, verify_and_extract_signed_with_keys,
+    sign_xml, sign_xml_with_rng, verify_and_extract_self_signed, verify_and_extract_signed,
+    verify_and_extract_signed_with_keys,
 };
 #[cfg(feature = "xmlenc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "xmlenc")))]
@@ -87,12 +104,16 @@ pub struct SignaturePolicy {
     /// Allowed canonicalization algorithms, including implicit Inclusive C14N 1.0
     /// when a reference specifies only the enveloped-signature transform.
     pub canonicalization_algorithms: Vec<C14nAlgorithm>,
-    /// Maximum accepted XML document length in bytes before parsing.
+    /// Byte limit for XMLDSig documents and HTTP-Redirect payloads.
     ///
+    /// XMLDSig accepts at most `min(max_xml_bytes, i32::MAX)` bytes before parsing.
     /// The parser caps normalized text at this limit, nodes at `max_xml_nodes`, and
     /// attributes (including namespace declarations) at `min(max_xml_nodes * 8, 65_536)`.
     /// At the default 4 MiB and 131,072 nodes on 64-bit targets, the DOM retains up to
     /// about 11.6 MiB, with a peak near 4.7 times the byte limit during reallocation.
+    ///
+    /// HTTP-Redirect uses `max_xml_bytes` without the `i32::MAX` cap for the combined
+    /// encoded lengths of the SAML payload and `RelayState`.
     pub max_xml_bytes: usize,
     /// Maximum number of XML nodes parsed from a single document.
     ///
@@ -186,7 +207,10 @@ impl SignaturePolicy {
         self
     }
 
-    /// Sets the maximum accepted XML document length in bytes.
+    /// Sets the XMLDSig and HTTP-Redirect byte limit.
+    ///
+    /// XMLDSig parses at most `min(max_xml_bytes, i32::MAX)` bytes. HTTP-Redirect uses
+    /// the full `max_xml_bytes` for the encoded SAML payload and `RelayState` combined.
     #[must_use]
     pub fn with_max_xml_bytes(mut self, max_xml_bytes: usize) -> Self {
         self.max_xml_bytes = max_xml_bytes;
@@ -429,6 +453,10 @@ impl<'a> KeyTransportParams<'a> {
     }
 
     /// Controls whether deprecated `xmlenc#rsa-1_5` key transport is permitted.
+    ///
+    /// Enabling this method also requires the `rsa-1-5` Cargo feature. Without it,
+    /// [`decrypt_assertion_key_info`] and [`decrypt_assertion_key_info_with_rng`] return
+    /// [`CryptoError::EncryptedAssertionKeyMethodUnsupported`] for this method.
     #[must_use]
     pub const fn with_allow_rsa_1_5(mut self, allow_rsa_1_5: bool) -> Self {
         self.allow_rsa_1_5 = allow_rsa_1_5;

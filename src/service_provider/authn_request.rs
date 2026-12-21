@@ -322,14 +322,15 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
     fn redirect(&self, relay_state: &str) -> Result<String, Error>;
 
     /// Like [`Self::redirect`], additionally signing the redirect query string per SAML
-    /// Bindings 2.0 §3.4.4.1 using `key`'s default signature algorithm and
+    /// Bindings 2.0 §3.4.4.1 using `private_key`'s default signature algorithm and
     /// [`SignaturePolicy::default`] (including the 2048-bit minimum RSA key size).
     ///
     /// ECDSA signatures use IEEE P1363 raw `r || s` encoding (RFC 9231 §2.3.6). Use
     /// [`Self::signed_redirect_with_policy`] to select a different signature algorithm or policy.
     /// Returns [`Error::MissingDestination`] if `self.destination` is `None`, or
     /// [`Error::RelayStateTooLong`] if `relay_state.len() > 80`.
-    fn signed_redirect(&self, relay_state: &str, key: &PrivateKey) -> Result<String, Error>;
+    fn signed_redirect(&self, relay_state: &str, private_key: &PrivateKey)
+    -> Result<String, Error>;
 
     /// Like [`Self::signed_redirect`], signing with `alg` and enforcing `policy` (including
     /// `policy.max_xml_bytes` on the uncompressed serialized XML, returning
@@ -352,7 +353,7 @@ pub trait AuthnRequestBindingExt: sealed::Sealed {
     /// As with [`Self::signed_redirect_with_policy`], the streaming encoder stops at the first
     /// overflowing chunk so `CryptoError::InputTooLarge.actual` is a lower bound (`>= max + 1`).
     /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
-    fn signed_redirect_with_alg_policy_and_rng<R: EntropySource + ?Sized>(
+    fn signed_redirect_with_policy_and_rng<R: EntropySource + ?Sized>(
         &self,
         relay_state: &str,
         private_key: &PrivateKey,
@@ -427,11 +428,15 @@ impl AuthnRequestBindingExt for AuthnRequest {
         }))
     }
 
-    fn signed_redirect(&self, relay_state: &str, key: &PrivateKey) -> Result<String, Error> {
+    fn signed_redirect(
+        &self,
+        relay_state: &str,
+        private_key: &PrivateKey,
+    ) -> Result<String, Error> {
         self.signed_redirect_with_policy(
             relay_state,
-            key,
-            key.default_signature_algorithm(),
+            private_key,
+            private_key.default_signature_algorithm(),
             default_policy(),
         )
     }
@@ -443,7 +448,7 @@ impl AuthnRequestBindingExt for AuthnRequest {
         alg: SignatureAlgorithm,
         policy: &SignaturePolicy,
     ) -> Result<String, Error> {
-        self.signed_redirect_with_alg_policy_and_rng(
+        self.signed_redirect_with_policy_and_rng(
             relay_state,
             private_key,
             alg,
@@ -452,7 +457,7 @@ impl AuthnRequestBindingExt for AuthnRequest {
         )
     }
 
-    fn signed_redirect_with_alg_policy_and_rng<R: EntropySource + ?Sized>(
+    fn signed_redirect_with_policy_and_rng<R: EntropySource + ?Sized>(
         &self,
         relay_state: &str,
         private_key: &PrivateKey,

@@ -20,7 +20,7 @@ use samael_crypto::{
 use samael_schema::{Assertion, EncryptedAssertion, Issuer, Response, SubjectConfirmationData};
 
 use crate::cert_cache::ActiveCerts;
-use crate::ext::{decrypt_prepared_assertion_xml, prepare_encrypted_assertion};
+use crate::xmlenc_ext::{decrypt_prepared_assertion_xml, prepare_encrypted_assertion};
 
 use super::{Error, ServiceProvider};
 
@@ -212,8 +212,7 @@ impl VerifiedAssertion {
         self.not_on_or_after
     }
 
-    /// Returns the earliest timestamp after which this assertion's `ID` can be safely evicted
-    /// from a replay cache.
+    /// Returns a conservative deadline for retaining this assertion's `ID` in a replay cache.
     ///
     /// Computed as `max(SubjectConfirmationData/@NotOnOrAfter)` across all structurally valid
     /// bearer confirmations with no `NotBefore` and `Recipient == acs_url`, clamped to
@@ -337,7 +336,7 @@ impl ServiceProvider {
     /// verifies it at `now`.
     ///
     /// Rejects oversized payloads prior to full allocation using
-    /// [`samael_crypto::SignaturePolicy::max_xml_bytes`]. See [`Self::parse_xml_response_at`]
+    /// [`crate::SignaturePolicy::max_xml_bytes`]. See [`Self::parse_xml_response_at`]
     /// for the unsigned-wrapper validation boundary.
     pub fn parse_post_response_at(
         &self,
@@ -383,6 +382,12 @@ impl ServiceProvider {
 
     /// Verifies, decrypts (if encrypted), and validates a SAML 2.0 `Response` XML document
     /// against the current system timestamp.
+    ///
+    /// # Replay protection
+    ///
+    /// This method is stateless; see [`Self::parse_post_response`]'s `# Replay protection`
+    /// requirements to persist accepted assertion IDs until [`VerifiedAssertion::replay_until`]
+    /// and consume expected `InResponseTo` request IDs after a single use.
     pub fn parse_xml_response(
         &self,
         response_xml: &str,
@@ -393,6 +398,14 @@ impl ServiceProvider {
 
     /// Verifies, decrypts (if encrypted), and validates a SAML 2.0 `Response` XML document
     /// at `now`.
+    ///
+    /// # Replay protection
+    ///
+    /// This method is stateless and does not persist previously accepted assertions or consume
+    /// request IDs. Callers must record each accepted
+    /// ([`VerifiedAssertion::assertion_id`], [`VerifiedAssertion::replay_until`]) pair
+    /// until `replay_until` and treat each expected `InResponseTo` request ID as single-use
+    /// (see also [`Self::parse_post_response`]).
     ///
     /// # Unsigned-wrapper boundary
     ///

@@ -2,9 +2,33 @@
 
 //! SAML 2.0 core and protocol XML schema AST types for `samael`.
 //!
-//! This crate intentionally has no cryptographic dependencies; signing,
-//! verification, and decryption live in extension traits and functions in
-//! `samael-crypto` and the root `samael` crate.
+//! This crate intentionally has no cryptographic dependencies. Low-level
+//! cryptographic, XMLDSig, and XML-Enc primitives live in `samael-crypto`
+//! (which does not depend on `samael-schema`), while schema extension traits
+//! for signing, verification, and decryption live in the root `samael` crate.
+//!
+//! # Top-level message and assertion types
+//!
+//! Each top-level AST type implements XML parsing (`from_xml`,
+//! `from_xml_with_max_bytes`, [`std::str::FromStr`]) and document serialization
+//! ([`ToXml`], [`ToXmlDocument`]):
+//!
+//! - [`AuthnRequest`] — `<saml2p:AuthnRequest>`
+//! - [`Response`] — `<saml2p:Response>`
+//! - [`Assertion`] — `<saml2:Assertion>`
+//! - [`LogoutRequest`] — `<saml2p:LogoutRequest>`
+//! - [`LogoutResponse`] — `<saml2p:LogoutResponse>`
+//!
+//! # Parsing and trust boundaries
+//!
+//! [`std::str::FromStr`] (`.parse()`) imposes no input byte-length limit. When
+//! parsing untrusted XML, use `from_xml` (which enforces
+//! [`DEFAULT_MAX_XML_BYTES`], 4 MiB) or `from_xml_with_max_bytes` instead.
+//!
+//! Parsing populates the AST and enforces XML well-formedness, namespace, and
+//! structural bounds only; it does **not** verify XML signatures or decrypt
+//! assertions. Authenticate untrusted SAML messages through the root `samael`
+//! crate before trusting their contents.
 
 mod authn_request;
 mod conditions;
@@ -20,13 +44,11 @@ pub use authn_request::AuthnRequest;
 pub use conditions::{
     AudienceRestriction, Conditions, OneTimeUse, ProxyRestriction, UnknownCondition,
 };
+#[doc(hidden)]
+pub use encrypted_assertion::inspect_single_assertion_root_with_limits;
 pub use encrypted_assertion::{
     CipherData, CipherValue, EncryptedAssertion, EncryptedData, EncryptedKey, EncryptionMethod,
     MAX_ENCRYPTED_KEYS, Mgf, ReferenceList,
-};
-#[doc(hidden)]
-pub use encrypted_assertion::{
-    inspect_single_assertion_root, inspect_single_assertion_root_with_limits,
 };
 pub use encrypted_key_info::{EncryptedKeyInfo, RetrievalMethod};
 pub use issuer::Issuer;
@@ -35,8 +57,13 @@ pub use requested_authn_context::{
     AuthnContextComparison, AuthnContextRefs, RequestedAuthnContext,
 };
 pub use response::Response;
+#[doc(no_inline)]
 pub use samael_core::Timestamp;
+pub use samael_core::algorithms::{AlgorithmUri, DigestAlgorithm, MgfAlgorithm};
+pub use samael_core::attribute::{Attribute, AttributeValue};
+pub use samael_core::key_info::{KeyInfo, X509Data};
 pub use samael_core::ns::DEFAULT_MAX_XML_BYTES;
+pub use samael_core::signature::{DigestMethod, Signature};
 pub use samael_core::traits::{ParseError, ToXml, ToXmlDocument, XmlWriteError, XmlWriter};
 pub use subject::{
     MAX_SUBJECT_CONFIRMATIONS, Subject, SubjectConfirmation, SubjectConfirmationData,
@@ -47,12 +74,10 @@ use std::fmt;
 use std::io::Write;
 
 use quick_xml::events::{BytesEnd, BytesStart, Event};
-use samael_core::attribute::Attribute;
 use samael_core::ns::{
     MAX_ENTITY_ID_CHARS, MAX_NAME_ID_CHARS, NAMEID_FORMAT_ENTITY, NAMEID_FORMAT_PERSISTENT,
     NAMEID_FORMAT_TRANSIENT, SAML_ASSERTION_NS, SAML_PROTOCOL_NS, SAML_STATUS_SUCCESS, XML_XS_NS,
 };
-use samael_core::signature::Signature;
 use samael_core::timing::set_unique_saml_timestamp;
 use samael_core::traits::{
     IgnoredElement, enter_depth, is_valid_ncname, push_opt_attr, push_opt_timestamp_attr,
@@ -106,6 +131,19 @@ impl MixedText {
 const NAME_ID_NAME: &str = "saml2:NameID";
 
 /// SAML 2.0 `<saml2:NameID>` identifier element.
+///
+/// # Serialization guards
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] when format-specific SAML 2.0
+/// constraints are violated (matching [`Self::format`] after trimming XML 1.0 whitespace):
+///
+/// - Persistent (`urn:oasis:names:tc:SAML:2.0:nameid-format:persistent`) and transient
+///   (`urn:oasis:names:tc:SAML:2.0:nameid-format:transient`) identifiers whose [`Self::value`]
+///   exceeds 256 Unicode scalar values.
+/// - Entity (`urn:oasis:names:tc:SAML:2.0:nameid-format:entity`) identifiers that set
+///   [`Self::name_qualifier`], [`Self::sp_name_qualifier`], or [`Self::sp_provided_id`], or
+///   whose [`Self::value`] is blank (after trimming XML 1.0 whitespace) or exceeds 1024
+///   Unicode scalar values.
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct NameId {
     /// Security or administrative domain that qualifies the identifier (`NameQualifier`).
@@ -218,7 +256,10 @@ pub struct LogoutRequest {
     /// `<saml2p:SessionIndex>` values identifying specific sessions to terminate.
     pub session_indexes: Vec<String>,
     /// Principal identifier whose session is being terminated (`<saml2:NameID>`).
-    pub name_id: Option<NameId>,
+    ///
+    /// Only `<saml2:NameID>` is supported; `<saml2:BaseID>` and `<saml2:EncryptedID>`
+    /// are rejected during deserialization.
+    pub name_id: NameId,
 }
 
 impl Default for LogoutRequest {
@@ -234,7 +275,7 @@ impl Default for LogoutRequest {
             issuer: None,
             signature: None,
             session_indexes: Vec::new(),
-            name_id: None,
+            name_id: NameId::default(),
         }
     }
 }
@@ -379,7 +420,7 @@ impl<'de> Deserialize<'de> for LogoutRequest {
                 let issue_instant =
                     issue_instant.ok_or_else(|| de::Error::missing_field("@IssueInstant"))?;
                 let name_id = match principal_id {
-                    Some(PrincipalId::Name(name_id)) => Some(name_id),
+                    Some(PrincipalId::Name(name_id)) => name_id,
                     Some(PrincipalId::Base) => {
                         return Err(de::Error::custom(
                             "LogoutRequest BaseID principal identifier is not supported; expected NameID",
@@ -431,11 +472,6 @@ impl ToXml for LogoutRequest {
                 "LogoutRequest ID must be a valid XML NCName",
             ));
         }
-        let Some(name_id) = &self.name_id else {
-            return Err(XmlWriteError::UnsupportedContent(
-                "LogoutRequest requires a NameID principal identifier",
-            ));
-        };
         let mut root = BytesStart::new(LOGOUT_REQUEST_NAME);
         root.push_attribute(PROTOCOL_SCHEMA);
         push_xml_attr(&mut root, "ID", &self.id);
@@ -450,7 +486,7 @@ impl ToXml for LogoutRequest {
 
         write_opt(writer, self.issuer.as_ref())?;
         write_opt(writer, self.signature.as_ref())?;
-        name_id.write_xml(writer)?;
+        self.name_id.write_xml(writer)?;
         write_text_elements(writer, SESSION_INDEX_NAME, &self.session_indexes)?;
 
         writer.write_event(Event::End(BytesEnd::new(LOGOUT_REQUEST_NAME)))
@@ -480,6 +516,9 @@ pub struct Assertion {
     /// Optional enveloped XML signature authenticating the assertion (`<ds:Signature>`).
     pub signature: Option<Signature>,
     /// Subject to which all statements in this assertion apply (`<saml2:Subject>`).
+    ///
+    /// Kept optional to permit incomplete AST construction and tolerant parsing; [`ToXml`]
+    /// requires a subject and returns [`XmlWriteError::UnsupportedContent`] when `None`.
     pub subject: Option<Subject>,
     /// Validity constraints governing use of this assertion (`<saml2:Conditions>`).
     pub conditions: Option<Conditions>,
@@ -488,6 +527,22 @@ pub struct Assertion {
     pub authn_statements: Vec<AuthnStatement>,
     /// `<saml2:AttributeStatement>` elements asserting attributes about the subject.
     pub attribute_statements: Vec<AttributeStatement>,
+}
+
+impl Default for Assertion {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            issue_instant: Timestamp::UNIX_EPOCH,
+            version: "2.0".to_owned(),
+            issuer: Issuer::default(),
+            signature: None,
+            subject: None,
+            conditions: None,
+            authn_statements: Vec::new(),
+            attribute_statements: Vec::new(),
+        }
+    }
 }
 
 impl_xml_struct_deserialize! {
@@ -631,6 +686,9 @@ impl ToXml for AttributeStatement {
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnStatement {
     /// UTC timestamp at which the authentication took place (`AuthnInstant`).
+    ///
+    /// Kept optional for tolerant parsing; SAML 2.0 Core §2.7.2 requires `AuthnInstant` when
+    /// serializing, so [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] when `None`.
     #[serde(
         rename = "@AuthnInstant",
         default,
@@ -651,6 +709,9 @@ pub struct AuthnStatement {
     #[serde(rename = "SubjectLocality")]
     pub subject_locality: Option<SubjectLocality>,
     /// Authentication context used to verify the subject (`<saml2:AuthnContext>`).
+    ///
+    /// Kept optional for tolerant parsing; SAML 2.0 Core §2.7.2 requires `<saml2:AuthnContext>`
+    /// when serializing, so [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] when `None`.
     #[serde(rename = "AuthnContext")]
     pub authn_context: Option<AuthnContext>,
 }
@@ -886,6 +947,19 @@ pub struct Status {
     pub status_detail: Option<StatusDetail>,
 }
 
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            status_code: StatusCode {
+                value: SAML_STATUS_SUCCESS.to_owned(),
+                nested: None,
+            },
+            status_message: None,
+            status_detail: None,
+        }
+    }
+}
+
 const STATUS_NAME: &str = "saml2p:Status";
 const TOP_LEVEL_STATUS_CODES: &[&str] = &[
     SAML_STATUS_SUCCESS,
@@ -917,6 +991,9 @@ thread_local! {
 }
 
 /// SAML 2.0 `<saml2p:StatusCode>` element encoding a status URI and optional nested sub-code.
+///
+/// Deserialization accepts at most 32 nested `<saml2p:StatusCode>` levels and fails with
+/// [`ParseError::MaxDepthExceeded`] beyond that limit.
 ///
 /// # Note
 ///
@@ -1141,11 +1218,7 @@ impl Default for LogoutResponse {
             consent: None,
             issuer: None,
             signature: None,
-            status: Status {
-                status_code: StatusCode::default(),
-                status_message: None,
-                status_detail: None,
-            },
+            status: Status::default(),
         }
     }
 }
@@ -1221,7 +1294,6 @@ impl ToXmlDocument for LogoutResponse {}
 
 #[cfg(test)]
 mod test {
-    use samael_core::attribute::AttributeValue;
     use samael_core::ns::XMLENC_ELEMENT_TYPE;
     use samael_core::traits::{assert_strict_namespaces, deserialize_xml};
 
@@ -1240,16 +1312,10 @@ mod test {
         assert_eq!(expected_request.version, "2.0");
         assert_eq!(expected_request.session_indexes, vec!["session-index-1"]);
         assert_eq!(
-            expected_request
-                .name_id
-                .as_ref()
-                .and_then(|n| n.format.as_deref()),
+            expected_request.name_id.format.as_deref(),
             Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
         );
-        assert_eq!(
-            expected_request.name_id.as_ref().map(|n| n.value.as_str()),
-            Some("test@example.com")
-        );
+        assert_eq!(expected_request.name_id.value, "test@example.com");
 
         let mut bad_buf = Vec::new();
         assert!(matches!(
@@ -1317,10 +1383,7 @@ mod test {
             .parse()
             .unwrap();
         assert!(minimal.session_indexes.is_empty());
-        assert_eq!(
-            minimal.name_id.as_ref().map(|n| n.value.as_str()),
-            Some("user")
-        );
+        assert_eq!(minimal.name_id.value, "user");
 
         assert!(matches!(
             LogoutRequest::default().to_xml(),
@@ -1328,16 +1391,16 @@ mod test {
                 "LogoutRequest ID must be a valid XML NCName"
             ))
         ));
-        assert!(matches!(
-            LogoutRequest {
-                id: "_lr".to_owned(),
-                ..Default::default()
-            }
-            .to_xml(),
-            Err(XmlWriteError::UnsupportedContent(
-                "LogoutRequest requires a NameID principal identifier"
-            ))
-        ));
+        let default_req = LogoutRequest {
+            id: "_lr".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(default_req.name_id, NameId::default());
+        let default_xml = default_req
+            .to_xml()
+            .expect("LogoutRequest with default NameId should serialize");
+        assert_strict_namespaces(&default_xml);
+        assert_eq!(LogoutRequest::from_xml(&default_xml).unwrap(), default_req);
 
         for (bad, expected) in [
             (
@@ -1433,10 +1496,7 @@ mod test {
             .parse()
             .unwrap();
         assert_eq!(interleaved.session_indexes, vec!["s1", "s2"]);
-        assert_eq!(
-            interleaved.name_id.as_ref().map(|n| n.value.as_str()),
-            Some("bob")
-        );
+        assert_eq!(interleaved.name_id.value, "bob");
 
         let stmt: AttributeStatement = deserialize_xml(
             r#"<saml2:AttributeStatement xmlns:saml2="urn:oasis:names:tc:SAML:2.0:assertion"><saml2:Attribute Name="a"/><saml2:EncryptedAttribute/><saml2:Attribute Name="b"/></saml2:AttributeStatement>"#,
@@ -1488,6 +1548,20 @@ mod test {
                 "LogoutResponse ID must be a valid XML NCName"
             ))
         ));
+        let default_lresp = LogoutResponse {
+            id: "_lresp".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(default_lresp.status, Status::default());
+        assert_eq!(default_lresp.status.status_code.value, SAML_STATUS_SUCCESS);
+        let default_lresp_xml = default_lresp
+            .to_xml()
+            .expect("LogoutResponse with default Status should serialize");
+        assert_strict_namespaces(&default_lresp_xml);
+        assert_eq!(
+            LogoutResponse::from_xml(&default_lresp_xml).unwrap(),
+            default_lresp
+        );
 
         expected_response.id = "_123".to_owned();
         let serialized_response = expected_response
@@ -2180,7 +2254,7 @@ mod test {
 
     #[test]
     fn test_xml_size_hints_and_strict_timestamps() {
-        use samael_core::algorithms::{DigestAlgorithm, SignatureAlgorithm};
+        use samael_core::algorithms::SignatureAlgorithm;
 
         let sig = Signature::template(
             "_1",
@@ -2189,17 +2263,11 @@ mod test {
             DigestAlgorithm::Sha256,
         );
 
-        let mut assertion = Assertion {
-            id: "_1".to_owned(),
-            issue_instant: Timestamp::UNIX_EPOCH,
-            version: "2.0".to_owned(),
-            issuer: Issuer::default(),
-            signature: None,
-            subject: None,
-            conditions: None,
-            authn_statements: Vec::new(),
-            attribute_statements: Vec::new(),
-        };
+        let mut assertion = Assertion::default();
+        assert_eq!(assertion.version, "2.0");
+        assert_eq!(assertion.issue_instant, Timestamp::UNIX_EPOCH);
+        assert_eq!(assertion.issuer, Issuer::default());
+        assertion.id = "_1".to_owned();
         assert_eq!(assertion.xml_size_hint(), 1536);
         assertion.signature = Some(sig.clone());
         assert_eq!(assertion.xml_size_hint(), 4096);
@@ -2393,7 +2461,7 @@ mod test {
             destination: Some("dest\t\n\r".to_owned()),
             consent: Some("consent\t\n\r".to_owned()),
             session_indexes: vec!["sess\t\n\r".to_owned()],
-            name_id: Some(name_id),
+            name_id,
             ..LogoutRequest::default()
         };
         let logout_req_xml = logout_req.to_xml().unwrap();
@@ -3057,7 +3125,7 @@ mod test {
                 issuer: draw_opt(tc, draw_issuer),
                 signature: None,
                 session_indexes: draw_vec(tc, 0, 3, |tc| draw_xml_text_string(tc, 20)),
-                name_id: Some(draw_name_id(tc)),
+                name_id: draw_name_id(tc),
             }
         }
 

@@ -342,7 +342,7 @@ impl SpConfig {
                 "validated SpConfig with authn_requests_signed always has signing_credentials",
             );
             let key = creds.private_key();
-            req.signed_redirect_with_alg_policy_and_rng(
+            req.signed_redirect_with_policy_and_rng(
                 relay_state,
                 key,
                 key.default_signature_algorithm(),
@@ -402,7 +402,8 @@ impl SpConfig {
         self.0.force_authn
     }
 
-    /// Returns the `AuthnRequestsSigned` flag advertised in SP metadata.
+    /// Returns whether [`Self::post_authn_request`] and [`Self::redirect_authn_request`] sign
+    /// outgoing `AuthnRequest`s (also advertised as `AuthnRequestsSigned` in SP metadata).
     #[must_use]
     pub fn authn_requests_signed(&self) -> bool {
         self.0.authn_requests_signed
@@ -610,7 +611,7 @@ impl ServiceProvider {
     /// Returns the first unexpired IdP `SingleSignOnService` location for `binding` at the
     /// current system timestamp.
     ///
-    /// Accepts a [`samael_metadata::Binding`] or any binding URI string.
+    /// Accepts a [`crate::Binding`] or any binding URI string.
     #[must_use]
     pub fn idp_sso_url(&self, binding: impl AsRef<str>) -> Option<&str> {
         self.idp_sso_url_at(binding, Timestamp::now())
@@ -618,7 +619,7 @@ impl ServiceProvider {
 
     /// Returns the first unexpired IdP `SingleSignOnService` location for `binding` at `now`.
     ///
-    /// Accepts a [`samael_metadata::Binding`] or any binding URI string. Returns `None` if the
+    /// Accepts a [`crate::Binding`] or any binding URI string. Returns `None` if the
     /// IdP's `EntityDescriptor` is expired at `now`, and skips expired `IDPSSODescriptor`s.
     /// Returns the raw, unvalidated `Location` attribute string from metadata; callers should
     /// validate it (for example via [`Self::make_authn_request_at`]) before treating it as a safe
@@ -631,7 +632,7 @@ impl ServiceProvider {
     /// Returns the first unexpired IdP `SingleLogoutService` location for `binding` at the
     /// current system timestamp.
     ///
-    /// Accepts a [`samael_metadata::Binding`] or any binding URI string.
+    /// Accepts a [`crate::Binding`] or any binding URI string.
     #[must_use]
     pub fn idp_slo_url(&self, binding: impl AsRef<str>) -> Option<&str> {
         self.idp_slo_url_at(binding, Timestamp::now())
@@ -639,7 +640,7 @@ impl ServiceProvider {
 
     /// Returns the first unexpired IdP `SingleLogoutService` location for `binding` at `now`.
     ///
-    /// Accepts a [`samael_metadata::Binding`] or any binding URI string. Returns `None` if the
+    /// Accepts a [`crate::Binding`] or any binding URI string. Returns `None` if the
     /// IdP's `EntityDescriptor` is expired at `now`, and skips expired `IDPSSODescriptor`s.
     /// Returns the raw, unvalidated `Location` attribute string from metadata; callers should
     /// validate it (for example with [`crate::url::validate_http_url`]) before treating it as a
@@ -653,7 +654,7 @@ impl ServiceProvider {
     /// Returns the first unexpired IdP `SingleLogoutService` endpoint (including any
     /// `ResponseLocation`) for `binding` at the current system timestamp.
     ///
-    /// Accepts a [`samael_metadata::Binding`] or any binding URI string.
+    /// Accepts a [`crate::Binding`] or any binding URI string.
     #[must_use]
     pub fn idp_slo_endpoint(&self, binding: impl AsRef<str>) -> Option<&Endpoint> {
         self.idp_slo_endpoint_at(binding, Timestamp::now())
@@ -662,7 +663,7 @@ impl ServiceProvider {
     /// Returns the first unexpired IdP `SingleLogoutService` endpoint (including any
     /// `ResponseLocation`) for `binding` at `now`.
     ///
-    /// Accepts a [`samael_metadata::Binding`] or any binding URI string. Returns `None` if the
+    /// Accepts a [`crate::Binding`] or any binding URI string. Returns `None` if the
     /// IdP's `EntityDescriptor` is expired at `now`, and skips expired `IDPSSODescriptor`s.
     /// Returned URLs are raw, unvalidated strings from metadata; callers should validate them
     /// (for example with [`crate::url::validate_http_url`]) before treating them as safe

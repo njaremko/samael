@@ -15,7 +15,11 @@ use crate::localized::write_localized_names;
 const NAME: &str = "md:AttributeConsumingService";
 
 /// SAML 2.0 `<md:AttributeConsumingService>` element describing a service and its requested attributes.
-#[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
+///
+/// [`ToXml`] requires at least one service name and one requested attribute. Each service
+/// name and description must have a nonblank `xml:lang`. Basic-format requested attributes
+/// must have a valid XML `Name`.
+#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AttributeConsumingService {
     /// Unique non-negative index identifying this service (`index`).
     pub index: u16,
@@ -72,7 +76,7 @@ impl ToXml for AttributeConsumingService {
 const REQUESTED_ATTRIBUTE_NAME: &str = "md:RequestedAttribute";
 
 /// SAML 2.0 `<md:RequestedAttribute>` element identifying an attribute requested by a service.
-#[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RequestedAttribute {
     /// Optional human-readable attribute name (`FriendlyName`).
     pub friendly_name: Option<String>,

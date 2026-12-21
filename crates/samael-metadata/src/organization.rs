@@ -10,6 +10,9 @@ use crate::{LocalizedName, LocalizedUri};
 const NAME: &str = "md:Organization";
 
 /// SAML 2.0 `<md:Organization>` element identifying the organization responsible for an entity or role.
+///
+/// [`ToXml`] requires at least one name, one display name, and one URL. Each entry
+/// must have a nonblank `xml:lang`.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Organization {
     /// Formal localized organization names (`<md:OrganizationName>`).

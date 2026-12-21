@@ -16,8 +16,7 @@ use samael::crypto::{
     KeySpec, KeyTransportParams, PrivateKey, SignatureAlgorithm, SignaturePolicy,
     SigningCredentials, UrlVerifierError, XMLENC_RSA_OAEP_MGF1P,
     decrypt_assertion_key_info_with_rng, decrypt_assertion_value_bytes_with_rng,
-    gen_saml_request_id_with_rng, sign_url_with_alg_policy_and_rng, sign_xml_with_rng,
-    verify_and_extract_signed,
+    gen_saml_request_id_with_rng, sign_url_with_rng, sign_xml_with_rng, verify_and_extract_signed,
 };
 use samael::idp::{
     AuthnResponseParams, DEFAULT_AUTHN_CONTEXT_CLASS_REF, Error as IdpError, IdentityProvider,
@@ -923,12 +922,12 @@ fn sso_dst_entropy_fault_sweep() {
         |e| matches!(e, CryptoError::RandomGenerationFailed(_)),
     );
 
-    // 5. sign_url_with_alg_policy_and_rng (RSA)
+    // 5. sign_url_with_rng (RSA)
     sweep_entropy(
-        "sign_url_with_alg_policy_and_rng(RSA)",
+        "sign_url_with_rng(RSA)",
         false,
         |rng| {
-            sign_url_with_alg_policy_and_rng(
+            sign_url_with_rng(
                 "https://idp.example/sso?SAMLRequest=abc&RelayState=st",
                 &rsa.private_key,
                 SignatureAlgorithm::RsaSha256,
@@ -2403,7 +2402,7 @@ fn sso_dst_wave2_strictness_invariants() {
         Err(SpError::RelayStateTooLong { actual: 81 })
     ));
     assert!(matches!(
-        req_default.signed_redirect_with_alg_policy_and_rng(
+        req_default.signed_redirect_with_policy_and_rng(
             &long_relay,
             &ec.private_key,
             SignatureAlgorithm::EcdsaSha256,
@@ -2455,7 +2454,7 @@ fn sso_dst_wave2_strictness_invariants() {
         Err(IdpError::NoSignature)
     ));
     let signed_redir = req_default
-        .signed_redirect_with_alg_policy_and_rng(
+        .signed_redirect_with_policy_and_rng(
             "ok",
             &ec.private_key,
             SignatureAlgorithm::EcdsaSha256,

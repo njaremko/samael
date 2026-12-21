@@ -215,9 +215,15 @@ pub(crate) enum PrivateKeyInner {
 
 /// An asymmetric private key (RSA or NIST ECDSA P-256/P-384/P-521).
 ///
-/// Cloning is `O(1)` via an internal `Arc`, and key material is zeroized when the
-/// final clone is dropped. [`fmt::Debug`] is redacted, and equality is intentionally
-/// omitted (compare [`Self::public_key`] instead).
+/// Cloning is `O(1)` via an internal `Arc`. Dropping the final clone releases the
+/// underlying key; zeroization is subject to the upstream caveats below.
+/// [`fmt::Debug`] is redacted, and equality is intentionally omitted (compare
+/// [`Self::public_key`] instead).
+///
+/// PEM and DER inputs are limited to 64 KiB each. RSA keys must have a modulus of
+/// `1024..=8192` bits and a public exponent `e >= 65537`. These parse-time limits are
+/// fixed. The configurable [`crate::SignaturePolicy::min_rsa_bits`] applies at signing
+/// and verification time.
 ///
 /// # Upstream zeroization caveats
 /// - In `rsa` 0.10.0, `PrecomputedValues::zeroize` omits `qinv` (and the secret prime `p`
@@ -615,6 +621,11 @@ pub(crate) enum PublicKeyInner {
 ///
 /// Cloning is `O(1)` via an internal `Arc`. Equality compares `(n, e)` for RSA keys and
 /// affine curve points for EC keys.
+///
+/// PEM and DER inputs are limited to 64 KiB each. RSA keys must have a modulus of
+/// `1024..=8192` bits and a public exponent `e >= 65537`. These parse-time limits are
+/// fixed. The configurable [`crate::SignaturePolicy::min_rsa_bits`] applies at signing
+/// and verification time.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey(Arc<PublicKeyInner>);
 

@@ -4,10 +4,9 @@ use std::io::Write;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 pub use samael_core::encryption::{EncryptionMethod, Mgf};
 use samael_core::key_info::KeyInfo;
-use samael_core::ns::{
-    DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES, SAML_ASSERTION_NS, XML_ENC_NS,
-    XMLENC_ELEMENT_TYPE,
-};
+#[cfg(test)]
+use samael_core::ns::{DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES};
+use samael_core::ns::{SAML_ASSERTION_NS, XML_ENC_NS, XMLENC_ELEMENT_TYPE};
 use samael_core::traits::{
     IgnoredElement, ParseError, ToXml, XmlWriteError, XmlWriter,
     deserialize_xml_strict_root_with_limits, push_opt_attr, push_xml_attr, set_unique_field,
@@ -22,7 +21,11 @@ const NAME: &str = "saml2:EncryptedAssertion";
 const SCHEMA: (&str, &str) = ("xmlns:saml2", SAML_ASSERTION_NS);
 const XMLENC_SCHEMA: (&str, &str) = ("xmlns:xenc", XML_ENC_NS);
 
-/// Maximum number of `<xenc:EncryptedKey>` candidates accepted per `<saml2:EncryptedAssertion>`.
+/// Maximum number of `<xenc:EncryptedKey>` entries accepted per list during deserialization.
+///
+/// During XML deserialization, this limit bounds [`EncryptedKeyInfo::encrypted_keys`] and
+/// [`EncryptedAssertion::encrypted_keys`] independently (up to 8 entries in each list).
+/// Decryption enforces this limit across both lists combined (at most 8 keys total).
 pub const MAX_ENCRYPTED_KEYS: usize = 8;
 
 fn cipher_method_pair<'a>(
@@ -88,21 +91,20 @@ impl<'de> Deserialize<'de> for AssertionRootProbe {
     }
 }
 
+#[cfg(test)]
+fn inspect_single_assertion_root(xml: &str) -> Result<bool, ParseError> {
+    inspect_single_assertion_root_with_limits(xml, DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES)
+}
+
 /// Validates that `xml` contains exactly one SAML 2.0 `<Assertion>` root element
 /// with a valid XML 1.0 UTF-8 prolog (after stripping at most one leading UTF-8 BOM),
 /// strict XML Namespaces 1.0 bindings, no DTD, no duplicate or misplaced XML declaration,
 /// and no trailing elements, comments, processing instructions, or non-whitespace content
-/// after the root element.
+/// after the root element, enforcing caller-supplied maximum element nesting depth
+/// (`max_depth`) and total element count (`max_nodes`).
 ///
 /// Returns `Ok(true)` if and only if the root `<Assertion>` contains a direct-child
 /// `<Signature>` element in the XML Digital Signature namespace.
-#[doc(hidden)]
-pub fn inspect_single_assertion_root(xml: &str) -> Result<bool, ParseError> {
-    inspect_single_assertion_root_with_limits(xml, DEFAULT_MAX_XML_DEPTH, DEFAULT_MAX_XML_NODES)
-}
-
-/// Like [`inspect_single_assertion_root`], enforcing caller-supplied maximum
-/// element nesting depth (`max_depth`) and total element count (`max_nodes`).
 #[doc(hidden)]
 pub fn inspect_single_assertion_root_with_limits(
     xml: &str,
@@ -149,7 +151,7 @@ impl EncryptedAssertion {
     pub fn encrypted_key_info(&self) -> Option<(&CipherValue, &str)> {
         self.data
             .as_ref()
-            .and_then(|ed| ed.key_info())
+            .and_then(|ed| ed.inline_key_cipher_and_algorithm())
             .or_else(|| self.encrypted_keys.iter().find_map(encrypted_key_pair))
     }
 
@@ -231,7 +233,7 @@ pub struct EncryptedData {
 impl EncryptedData {
     /// Returns the [`CipherValue`] and algorithm URI of the first inline `<xenc:EncryptedKey>` that has both, if present.
     #[must_use]
-    pub fn key_info(&self) -> Option<(&CipherValue, &str)> {
+    pub fn inline_key_cipher_and_algorithm(&self) -> Option<(&CipherValue, &str)> {
         self.key_info
             .as_ref()
             .and_then(|k| k.encrypted_keys.iter().find_map(encrypted_key_pair))
@@ -293,7 +295,7 @@ impl ToXml for CipherData {
 const CV_NAME: &str = "xenc:CipherValue";
 
 /// XML-Enc `<xenc:CipherValue>` element holding base64-encoded ciphertext.
-#[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct CipherValue {
     /// Base64-encoded ciphertext string from the element's text content.
     #[serde(rename = "$value", default)]
@@ -706,6 +708,7 @@ mod test {
             r#"<xenc:CipherValue xmlns:xenc="http://www.w3.org/2001/04/xmlenc#"/>"#,
         )
         .expect("failed to parse empty CipherValue");
+        assert_eq!(cv, CipherValue::default());
         assert_eq!(cv.value, "");
     }
 

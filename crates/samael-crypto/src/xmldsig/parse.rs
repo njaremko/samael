@@ -15,7 +15,7 @@ use crate::error::CryptoError;
 use crate::signing::DigestBytes;
 use crate::x509::Certificate;
 
-use super::dom::{Node, NodeId, XmlDoc, parse_xml_or_missing_signature};
+use super::dom::{Node, NodeId, XmlDoc};
 
 const MAX_XML_BYTES_CAP: usize = i32::MAX as usize;
 /// Hard ceiling on cumulative attributes (including `xmlns` declarations) across a document.
@@ -280,21 +280,22 @@ pub(crate) fn decode_node_base64_bounded(
     Ok(decoded)
 }
 
-/// Extracts all `{XML_DSIG_NS}X509Certificate` entries inside `{XML_DSIG_NS}KeyInfo` of the
-/// root element's direct-child `{XML_DSIG_NS}Signature` (namespace-aware, rejecting DTDs).
+/// Extracts unverified, untrusted certificates from the root's direct-child `ds:Signature`.
+/// Follows only direct children along `ds:KeyInfo` → `ds:X509Data` → `ds:X509Certificate`
+/// in the XMLDSig namespace. Returns an empty vector if the signature has no such path.
 ///
-/// Returns `Err(CryptoError::MissingSignature)` if the root element has no direct-child
-/// `<ds:Signature>`, `Err(CryptoError::InvalidSignature)` if there is more than one root
-/// `<ds:Signature>` or more than one `<ds:KeyInfo>`, `Err(CryptoError::TooManyCertificates)`
-/// if the embedded certificate count exceeds `max_certs`, or `Ok(Vec::new())` if `<ds:KeyInfo>`
-/// is absent or carries no `<ds:X509Certificate>` elements.
-pub fn extract_root_signature_certs(
+/// Rejects DTDs. A missing root signature yields [`CryptoError::MissingSignature`]. Multiple
+/// root signatures or multiple direct `ds:KeyInfo` children yield [`CryptoError::InvalidSignature`].
+/// Exceeding `max_certs` yields [`CryptoError::TooManyCertificates`] before decoding. Invalid
+/// base64 or certificate data yields [`CryptoError::InvalidCertificate`].
+#[cfg(test)]
+pub(crate) fn extract_root_signature_certs(
     xml: &str,
     max_xml_bytes: usize,
     max_xml_nodes: u32,
     max_certs: usize,
 ) -> Result<Vec<Certificate>, CryptoError> {
-    let doc = parse_xml_or_missing_signature(
+    let doc = super::dom::parse_xml_or_missing_signature(
         xml,
         max_xml_bytes,
         max_xml_nodes,

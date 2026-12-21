@@ -3113,8 +3113,8 @@ fn node_saml_metadata_logout_encrypted_and_subject_confirmations() {
             .expect("good logout request parses");
     assert_eq!(good_slo_req.id, "pfxd4d369e8-9ea1-780c-aff8-a1d11a9862a1");
     assert_eq!(
-        good_slo_req.name_id.as_ref().map(|n| n.value.as_str()),
-        Some("ONELOGIN_f92cc1834efc0f73e9c09f482fce80037a6251e7")
+        good_slo_req.name_id.value,
+        "ONELOGIN_f92cc1834efc0f73e9c09f482fce80037a6251e7"
     );
 
     let bad_slo = read_text("node-saml/static/logout_request_with_bad_signature.xml");

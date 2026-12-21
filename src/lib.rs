@@ -20,10 +20,24 @@
 //!
 //! # Default Features
 //!
-//! By default, `samael` enables `sp`, `idp`, `xmlenc`, `cert-builder`, and `sha1`.
-//! Disable default features to depend only on the layers you need (for example
-//! `features = ["sp", "xmlenc"]` or `features = ["idp"]`). Legacy `rsa-1-5` key transport is
-//! off by default and requires explicit opt-in at both compile time and runtime.
+//! `default = ["sp", "idp", "sha1"]` (`sp` implies `metadata`, `schema`, `crypto`, and `xmlenc`;
+//! `idp` implies `metadata`, `schema`, `crypto`, and `cert-builder`). Disable default features to
+//! depend only on the layers you need (for example `features = ["sp"]`, `features = ["idp"]`, or
+//! `features = ["metadata", "schema"]`). Even with `--no-default-features`, the core modules
+//! (`algorithms`, `attribute`, `encryption`, `key_info`, `ns`, `signature`, `timing`, `traits`,
+//! and `url`) and their root re-exports remain unconditionally available.
+//!
+//! | Feature | Enables |
+//! | --- | --- |
+//! | `metadata` | `samael-metadata` |
+//! | `schema` | `samael-schema` |
+//! | `crypto` | `samael-crypto` (keys, certificates, C14N 1.0, XMLDSig, HTTP-Redirect) |
+//! | `xmlenc` | `crypto` + XML-Enc assertion decryption (`samael-crypto/xmlenc`) |
+//! | `cert-builder` | `crypto` + self-signed X.509 certificate builder (`samael-crypto/cert-builder`) |
+//! | `sp` | Service Provider (`metadata`, `schema`, `crypto`, `xmlenc`, HTTP-Redirect DEFLATE) |
+//! | `idp` | Identity Provider (`metadata`, `schema`, `crypto`, `cert-builder`, HTTP-Redirect DEFLATE) |
+//! | `sha1` | Legacy SHA-1 support (no-op without `crypto`; never added to `SignaturePolicy::default()`) |
+//! | `rsa-1-5` | *(Off by default.)* `xmlenc` + legacy `xmlenc#rsa-1_5` key transport (also requires runtime opt-in) |
 
 #[cfg(all(doctest, feature = "sp", feature = "idp"))]
 #[doc = include_str!("../README.md")]
@@ -48,6 +62,7 @@ pub use samael_core::ns::DEFAULT_MAX_XML_BYTES;
 pub use samael_core::timing::{NegativeDurationError, TimingPolicy};
 pub use samael_core::traits::{ParseError, ToXml, ToXmlDocument, XmlWriteError, XmlWriter};
 pub use samael_core::url::UrlError;
+#[doc(no_inline)]
 pub use samael_core::{SignedDuration, Timestamp};
 
 #[cfg(feature = "metadata")]
@@ -76,7 +91,7 @@ pub use samael_crypto::{
     Certificate, CryptoError, EntropyError, EntropySource, KeyAlgorithm, KeySpec, PrivateKey,
     PublicKey, SecretBytes, SecretString, SignaturePolicy, SigningCredentials, SystemRng,
     UrlVerifier, UrlVerifierError, VerifiedRedirectQuery, VerifiedXml, sign_url, sign_url_with,
-    sign_url_with_alg_policy_and_rng, sign_xml, sign_xml_with_rng, verify_and_extract_self_signed,
+    sign_url_with_rng, sign_xml, sign_xml_with_rng, verify_and_extract_self_signed,
     verify_and_extract_signed,
 };
 
@@ -96,8 +111,11 @@ mod ext;
 pub use crate::ext::{AuthnRequestSignExt, SignXmlError};
 
 #[cfg(all(feature = "schema", feature = "xmlenc"))]
+mod xmlenc_ext;
+
+#[cfg(all(feature = "schema", feature = "xmlenc"))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "schema", feature = "xmlenc"))))]
-pub use crate::ext::EncryptedAssertionExt;
+pub use crate::xmlenc_ext::EncryptedAssertionExt;
 
 #[cfg(any(feature = "sp", feature = "idp"))]
 mod cert_cache;
@@ -130,22 +148,25 @@ pub use crate::idp::{
 
 /// Curated re-exports of the most commonly used `samael` types and extension traits.
 ///
-/// Low-level XMLDSig/URL free functions (`sign_xml`, `sign_url`, `verify_and_extract_signed`,
-/// etc.) and custom-RNG traits (`EntropySource`, `SystemRng`) remain available at the crate root
-/// and under `samael::crypto`.
+/// With `crypto` enabled, low-level XMLDSig/URL free functions (`sign_xml`, `sign_url`,
+/// `verify_and_extract_signed`, etc.) and custom-RNG types (`EntropySource`, `EntropyError`,
+/// `SystemRng`) remain available at the crate root and under `samael::crypto`.
 pub mod prelude {
+    #[doc(no_inline)]
     pub use crate::{
-        C14nAlgorithm, DigestAlgorithm, MgfAlgorithm, NegativeDurationError, ParseError,
-        SignatureAlgorithm, SignedDuration, Timestamp, TimingPolicy, ToXml, ToXmlDocument,
-        UrlError, XmlWriteError, XmlWriter,
+        C14nAlgorithm, DigestAlgorithm, NegativeDurationError, ParseError, SignatureAlgorithm,
+        SignedDuration, Timestamp, TimingPolicy, ToXml, ToXmlDocument, UrlError, XmlWriteError,
+        XmlWriter,
     };
 
     #[cfg(feature = "metadata")]
     #[cfg_attr(docsrs, doc(cfg(feature = "metadata")))]
+    #[doc(no_inline)]
     pub use crate::{Binding, EntitiesDescriptor, EntityDescriptor, NameIdFormat};
 
     #[cfg(feature = "schema")]
     #[cfg_attr(docsrs, doc(cfg(feature = "schema")))]
+    #[doc(no_inline)]
     pub use crate::{
         Assertion, AuthnContextComparison, AuthnContextRefs, AuthnRequest, EncryptedAssertion,
         LogoutRequest, LogoutResponse, NameId, RequestedAuthnContext, Response,
@@ -153,6 +174,7 @@ pub mod prelude {
 
     #[cfg(feature = "crypto")]
     #[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]
+    #[doc(no_inline)]
     pub use crate::{
         Certificate, CryptoError, KeyAlgorithm, KeySpec, PrivateKey, PublicKey, SecretBytes,
         SecretString, SignaturePolicy, SigningCredentials, UrlVerifier, UrlVerifierError,
@@ -161,18 +183,22 @@ pub mod prelude {
 
     #[cfg(feature = "cert-builder")]
     #[cfg_attr(docsrs, doc(cfg(feature = "cert-builder")))]
+    #[doc(no_inline)]
     pub use crate::CertificateParams;
 
     #[cfg(all(feature = "schema", feature = "crypto"))]
     #[cfg_attr(docsrs, doc(cfg(all(feature = "schema", feature = "crypto"))))]
+    #[doc(no_inline)]
     pub use crate::{AuthnRequestSignExt, SignXmlError};
 
     #[cfg(all(feature = "schema", feature = "xmlenc"))]
     #[cfg_attr(docsrs, doc(cfg(all(feature = "schema", feature = "xmlenc"))))]
+    #[doc(no_inline)]
     pub use crate::EncryptedAssertionExt;
 
     #[cfg(feature = "sp")]
     #[cfg_attr(docsrs, doc(cfg(feature = "sp")))]
+    #[doc(no_inline)]
     pub use crate::{
         AuthnRequestBindingExt, ConfigError, DecryptionConfig, ExpectedRequest, PostBinding,
         ServiceProvider, ServiceProviderBuilder, SpConfig, SpError, VerifiedAssertion,
@@ -180,6 +206,7 @@ pub mod prelude {
 
     #[cfg(feature = "idp")]
     #[cfg_attr(docsrs, doc(cfg(feature = "idp")))]
+    #[doc(no_inline)]
     pub use crate::{
         AuthnResponseParams, IdentityProvider, IdpError, RequiredAttribute, ResponseAttribute,
         ResponseSigning, SelfSignedAuthnRequest, SpMetadata, UnverifiedAuthnRequest,

@@ -7,7 +7,7 @@ use samael_core::traits::{
 use serde::Deserialize;
 
 /// SAML 2.0 metadata `EndpointType` describing a protocol endpoint.
-#[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Endpoint {
     /// SAML binding URI supported by this endpoint (`Binding`).
     #[serde(rename = "@Binding")]

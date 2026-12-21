@@ -83,8 +83,8 @@ impl EncryptionMethod {
         }
     }
 
-    /// Creates an XML-Enc 1.1 RSA-OAEP key transport entry with explicit SHA-256 digest
-    /// and MGF1-SHA256 parameters (recommended by SAML2Int and compatible without `sha1`).
+    /// Creates an XML-Enc 1.1 RSA-OAEP key transport entry with a SHA-256 digest
+    /// and MGF1-SHA256. This combination works without the `sha1` feature.
     #[must_use]
     pub fn rsa_oaep_sha256() -> Self {
         Self {

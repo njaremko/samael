@@ -201,7 +201,7 @@ pub struct AuthnResponseParams<'a> {
 impl<'a> AuthnResponseParams<'a> {
     /// Creates parameters initialized with [`DEFAULT_NAME_ID_FORMAT`],
     /// [`DEFAULT_AUTHN_CONTEXT_CLASS_REF`], [`DEFAULT_RESPONSE_VALIDITY`], no attributes,
-    /// and `in_response_to: None`.
+    /// `in_response_to: None`, and `signing: ResponseSigning::Response`.
     #[must_use]
     pub const fn new(
         issuer: &'a str,
@@ -233,6 +233,9 @@ impl<'a> AuthnResponseParams<'a> {
     /// `audience` to `validated.sp_entity_id()`, `acs_url` to `validated.acs_url()`, and
     /// `in_response_to` to `validated.request_id()`. Signing defaults to both elements if
     /// `WantAssertionsSigned` was true at validation time, otherwise the response alone.
+    ///
+    /// Directly mutating `audience`, `acs_url`, or `in_response_to` (or calling
+    /// [`Self::in_response_to`]) overrides the values bound from `validated`.
     ///
     /// The builder enforces a requested non-`unspecified` NameID format. It cannot issue
     /// an `EncryptedID` or honor an `SPNameQualifier`.

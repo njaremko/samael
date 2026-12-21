@@ -10,6 +10,12 @@ use serde::Deserialize;
 const NAME: &str = "saml2p:NameIDPolicy";
 
 /// SAML 2.0 `<saml2p:NameIDPolicy>` element constraining the subject identifier returned to a requester.
+///
+/// # Serialization guards
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] if [`Self::allow_create`] is `Some`
+/// while [`Self::format`] (after trimming XML 1.0 whitespace) is the transient format
+/// (`urn:oasis:names:tc:SAML:2.0:nameid-format:transient`).
 #[derive(Clone, Debug, Deserialize, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct NameIdPolicy {
     /// Requested `NameID` format URI (`Format`).

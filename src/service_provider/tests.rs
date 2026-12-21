@@ -2549,33 +2549,37 @@ fn test_rsa_1_5_policy_on_signed_and_unsigned_responses() {
     );
     let signed_resp = sign_after_first_issuer(&unsigned_resp, "resp-rsa15");
 
+    #[cfg(feature = "rsa-1-5")]
     let sp_default = sp_with_decryption(DecryptionConfig::new(key.clone()).unwrap());
+    #[cfg(not(feature = "rsa-1-5"))]
+    let sp_default = sp_with_decryption(DecryptionConfig::new(key).unwrap());
     assert!(matches!(
         sp_default.parse_xml_response_at(&signed_resp, ExpectedRequest::One("req-15"), now),
         Err(Error::EncryptedAssertionKeyMethodUnsupported { .. })
     ));
 
-    let sp_allow = sp_with_decryption(DecryptionConfig::new(key).unwrap().allow_rsa_1_5(true));
     #[cfg(feature = "rsa-1-5")]
     {
+        let sp_allow = sp_with_decryption(DecryptionConfig::new(key).unwrap().allow_rsa_1_5(true));
         let parsed = sp_allow
             .parse_xml_response_at(&signed_resp, ExpectedRequest::One("req-15"), now)
             .expect("rsa-1_5 should succeed on signed Response when feature and flag are enabled");
         assert_eq!(parsed.assertion_id(), "assert-rsa15");
+
+        // Unsigned outer Response MUST refuse rsa-1_5 opaquely even when allow_rsa_1_5(true).
+        assert!(matches!(
+            sp_allow.parse_xml_response_at(&unsigned_resp, ExpectedRequest::One("req-15"), now),
+            Err(Error::DecryptionFailed)
+        ));
     }
     #[cfg(not(feature = "rsa-1-5"))]
     {
+        // Unsigned outer Response MUST refuse rsa-1_5 opaquely when `rsa-1-5` is disabled.
         assert!(matches!(
-            sp_allow.parse_xml_response_at(&signed_resp, ExpectedRequest::One("req-15"), now),
-            Err(Error::EncryptedAssertionKeyMethodUnsupported { .. })
+            sp_default.parse_xml_response_at(&unsigned_resp, ExpectedRequest::One("req-15"), now),
+            Err(Error::DecryptionFailed)
         ));
     }
-
-    // Unsigned outer Response MUST refuse rsa-1_5 opaquely even when allow_rsa_1_5(true).
-    assert!(matches!(
-        sp_allow.parse_xml_response_at(&unsigned_resp, ExpectedRequest::One("req-15"), now),
-        Err(Error::DecryptionFailed)
-    ));
 }
 
 #[cfg(feature = "sha1")]
@@ -3370,10 +3374,13 @@ fn test_decryption_config_allows_rsa_1_5_respects_feature_gate() {
     let default_dec = DecryptionConfig::new(sp_private_key()).unwrap();
     assert!(!default_dec.allows_rsa_1_5());
 
-    let enabled_dec = default_dec.allow_rsa_1_5(true);
-    assert_eq!(enabled_dec.allows_rsa_1_5(), cfg!(feature = "rsa-1-5"));
-    #[cfg(not(feature = "rsa-1-5"))]
-    assert!(!enabled_dec.allows_rsa_1_5());
+    #[cfg(feature = "rsa-1-5")]
+    {
+        let enabled_dec = default_dec.allow_rsa_1_5(true);
+        assert!(enabled_dec.allows_rsa_1_5());
+        let disabled_dec = enabled_dec.allow_rsa_1_5(false);
+        assert!(!disabled_dec.allows_rsa_1_5());
+    }
 }
 
 #[test]

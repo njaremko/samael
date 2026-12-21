@@ -14,6 +14,9 @@ const NAME: &str = "ds:KeyInfo";
 const SCHEMA: &str = "xmlns:ds";
 
 /// XMLDSig `<ds:KeyInfo>` element carrying keying material such as X.509 certificates.
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] if `x509_data` is empty
+/// or any [`X509Data`] entry has an empty certificate list.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct KeyInfo {
     /// Optional XML `Id` attribute identifying this `<ds:KeyInfo>` element.
@@ -59,6 +62,8 @@ impl ToXml for KeyInfo {
 const X509_DATA_NAME: &str = "ds:X509Data";
 
 /// XMLDSig `<ds:X509Data>` element containing base64-encoded X.509 certificates.
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] if `certificates` is empty.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct X509Data {
     /// Child `<ds:X509Certificate>` text contents (base64-encoded DER certificates).

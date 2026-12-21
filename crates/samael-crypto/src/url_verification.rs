@@ -652,7 +652,7 @@ pub fn sign_url_with(
 /// Like [`sign_url_with`], supplying `rng` for RSA signature blinding.
 ///
 /// Production callers must pass a CSPRNG such as [`SystemRng`]; see [`EntropySource`].
-pub fn sign_url_with_alg_policy_and_rng<R: EntropySource + ?Sized>(
+pub fn sign_url_with_rng<R: EntropySource + ?Sized>(
     unsigned_url: &str,
     private_key: &PrivateKey,
     alg: SignatureAlgorithm,

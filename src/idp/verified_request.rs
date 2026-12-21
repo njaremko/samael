@@ -395,7 +395,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     /// trailing `#fragment`), bounding both the query payload and raw-DEFLATE decompression by
     /// [`DEFAULT_MAX_XML_BYTES`].
     ///
-    /// Applies the same strict query validation as [`samael_crypto::UrlVerifier`] (rejecting
+    /// Applies the same strict query validation as [`crate::UrlVerifier`] (rejecting
     /// control/whitespace characters, `;`, duplicate or conflicting `SAMLRequest`/`SAMLResponse`
     /// parameters, and percent-encoded or non-canonical-case reserved SAML parameter names),
     /// accepts only DEFLATE for `SAMLEncoding` when present, rejects raw `+` or whitespace
@@ -561,7 +561,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     /// The returned slice is raw and percent-encoded without validating its escapes (for example,
     /// `RelayState=%ZZ` yields `Some("%ZZ")`). An empty `RelayState=` parameter yields `Some("")`,
     /// distinct from `None` when absent, matching
-    /// [`samael_crypto::VerifiedRedirectQuery::raw_relay_state`]. Callers needing a decoded string
+    /// [`crate::VerifiedRedirectQuery::raw_relay_state`]. Callers needing a decoded string
     /// should use [`percent_decode_form_strict`] (also re-exported as
     /// `samael::crypto::percent_decode_form_strict`).
     ///
@@ -719,7 +719,7 @@ impl<'a> UnverifiedAuthnRequest<'a> {
     /// For XML / HTTP-POST inputs, requires a root-enveloped signature over a SAML 2.0
     /// `AuthnRequest` and deserializes the returned request strictly from the verified pre-digest
     /// XML. For HTTP-Redirect inputs, verifies the detached query signature via
-    /// [`samael_crypto::UrlVerifier`] semantics and enforces `policy.max_xml_bytes`,
+    /// [`crate::UrlVerifier`] semantics and enforces `policy.max_xml_bytes`,
     /// `policy.max_xml_nodes`, and `policy.max_xml_depth` (and validates `ID` as an XML
     /// `NCName`). Inflated XML exceeding `policy.max_xml_bytes` returns
     /// [`Error::Crypto`]`(`[`CryptoError::InputTooLarge`]` { .. })` (matching XML/POST), while
@@ -899,7 +899,7 @@ impl VerifiedAuthnRequest {
     /// The returned slice is raw and percent-encoded without validating its escapes (for example,
     /// `RelayState=%ZZ` yields `Some("%ZZ")`). An empty `RelayState=` parameter yields `Some("")`,
     /// distinct from `None` when absent, matching
-    /// [`samael_crypto::VerifiedRedirectQuery::raw_relay_state`]. Callers needing a decoded string
+    /// [`crate::VerifiedRedirectQuery::raw_relay_state`]. Callers needing a decoded string
     /// should use [`percent_decode_form_strict`] (also re-exported as
     /// `samael::crypto::percent_decode_form_strict`).
     #[must_use]

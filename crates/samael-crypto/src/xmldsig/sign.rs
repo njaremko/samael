@@ -139,15 +139,17 @@ impl<'a> SlotReplacement<'a> {
     }
 }
 
-/// Signs the deepest empty enveloped `<ds:Signature>` template (first in document order
-/// on ties) in a single parse. Preserves surrounding formatting and existing signatures
-/// (stripping at most one leading UTF-8 BOM, `\u{FEFF}`, if present).
+/// Signs only the deepest empty enveloped `<ds:Signature>` template (first in document order
+/// on ties) in a single parse. Preserves surrounding formatting, stripping at most one leading
+/// UTF-8 BOM (`\u{FEFF}`).
 ///
-/// Every `<ds:Signature>` in `xml` is validated against `policy` (including allowed algorithms,
-/// transforms, unique target elements, and resource limits), and the
-/// signing key is checked against `min_rsa_bits`. Both `<ds:DigestValue>` and
-/// `<ds:SignatureValue>` of an empty template must be whitespace-only with no child elements,
-/// comments, or PIs. Half-filled signatures and signing inside an already signed target are rejected.
+/// Every `<ds:Signature>` in `xml` is structurally checked against `policy` (allowed algorithms,
+/// transforms, unique target elements, and resource limits). Existing signatures are preserved
+/// without cryptographic verification. The signing key is checked against `min_rsa_bits`.
+///
+/// In an empty template, `<ds:DigestValue>` and `<ds:SignatureValue>` must contain only
+/// whitespace, with no child elements, comments, or PIs. Half-filled signatures and signing
+/// inside an already signed target are rejected.
 pub fn sign_xml(
     xml: &str,
     private_key: &PrivateKey,

@@ -46,6 +46,24 @@ pub struct Response {
     pub assertion: Option<Assertion>,
 }
 
+impl Default for Response {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            in_response_to: None,
+            version: "2.0".to_owned(),
+            issue_instant: Timestamp::UNIX_EPOCH,
+            destination: None,
+            consent: None,
+            issuer: None,
+            signature: None,
+            status: Status::default(),
+            encrypted_assertion: None,
+            assertion: None,
+        }
+    }
+}
+
 impl_xml_struct_deserialize! {
     for Response ("a Response attribute or child element", "a SAML2 Response element") {
         req {
@@ -283,5 +301,26 @@ mod test {
             .expect("valid NCName Response should serialize");
         assert_strict_namespaces(&xml);
         assert_eq!(Response::from_xml(&xml).unwrap(), parsed);
+    }
+
+    #[test]
+    fn test_default_response() {
+        let mut resp = Response::default();
+        assert_eq!(resp.version, "2.0");
+        assert_eq!(resp.issue_instant, jiff::Timestamp::UNIX_EPOCH);
+        assert_eq!(resp.status, crate::Status::default());
+        assert!(matches!(
+            resp.to_xml(),
+            Err(XmlWriteError::UnsupportedContent(
+                "Response ID must be a valid XML NCName"
+            ))
+        ));
+
+        resp.id = "_default".to_owned();
+        let xml = resp
+            .to_xml()
+            .expect("default Response with ID should serialize");
+        assert_strict_namespaces(&xml);
+        assert_eq!(Response::from_xml(&xml).unwrap(), resp);
     }
 }

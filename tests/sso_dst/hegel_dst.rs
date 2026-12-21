@@ -596,7 +596,7 @@ impl SsoStateMachine {
         let policy = policy_for(false, false);
         let (payload, raw_xml) = if is_redirect {
             let url_res = if signed {
-                req.signed_redirect_with_alg_policy_and_rng(
+                req.signed_redirect_with_policy_and_rng(
                     relay,
                     &sp_key.private_key,
                     sp_key.creds.default_signature_algorithm(),

@@ -35,6 +35,8 @@ impl ToXml for Keywords {
 }
 
 /// OASIS SAML V2.0 Metadata Extensions for Login and Discovery UI (`mdui:Logo`).
+///
+/// [`ToXml`] requires positive `width` and `height`.
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Logo {
     /// Rendered logo height in pixels (`height`).
@@ -67,6 +69,10 @@ impl ToXml for Logo {
 }
 
 /// OASIS SAML V2.0 Metadata Extensions for Login and Discovery UI (`mdui:UIInfo`).
+///
+/// [`ToXml`] requires at least one child. Except for logos, each child must have a nonblank
+/// `xml:lang`, unique within its element type after trimming XML whitespace and ignoring
+/// ASCII case.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct UiInfo {
     /// Localized display names for the entity (`<mdui:DisplayName>`).

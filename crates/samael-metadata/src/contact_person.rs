@@ -17,11 +17,17 @@ fn is_standard_contact_type(value: &str) -> bool {
 }
 
 /// SAML 2.0 `<md:ContactPerson>` element describing a contact for an entity or role.
+///
+/// [`ToXml`] requires at least one of `contact_type` or `remd_contact_type` to contain
+/// a character other than XML whitespace. It treats blank values as absent.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ContactPerson {
-    /// Contact type (`contactType`: `technical`, `support`, `administrative`, `billing`, or `other`).
+    /// Without a `remd_contact_type`, [`ToXml`] writes `technical`, `support`, `administrative`,
+    /// `billing`, or `other` as `contactType`. It writes any other nonblank value as
+    /// `remd:contactType` with `contactType="other"`.
     pub contact_type: Option<String>,
-    /// Optional REFEDS metadata extension attribute (`remd:contactType`).
+    /// REFEDS extension (`remd:contactType`). A nonblank value takes precedence over
+    /// `contact_type` and forces `contactType="other"` during serialization.
     pub remd_contact_type: Option<String>,
     /// Optional company or organization name (`<md:Company>`).
     pub company: Option<String>,

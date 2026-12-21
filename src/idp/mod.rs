@@ -28,7 +28,8 @@ pub use self::sp_metadata::{RequiredAttribute, SpMetadata};
 pub use self::verified_request::{
     SelfSignedAuthnRequest, UnverifiedAuthnRequest, ValidatedAuthnRequest, VerifiedAuthnRequest,
 };
-pub use samael_crypto::CertificateParams;
+#[doc(no_inline)]
+pub use crate::CertificateParams;
 
 fn check_entity_id_length(entity_id: &str) -> Result<(), Error> {
     let actual = entity_id.chars().count();
@@ -173,6 +174,9 @@ impl IdentityProvider {
     }
 
     /// Like [`Self::sign_authn_response`], using `now` as the issue instant.
+    ///
+    /// Unlike [`Self::sign_authn_response`], this method preserves `now` verbatim (no millisecond
+    /// truncation) and rejects `params.authn_instant > now`.
     pub fn sign_authn_response_at(
         &self,
         params: &AuthnResponseParams<'_>,

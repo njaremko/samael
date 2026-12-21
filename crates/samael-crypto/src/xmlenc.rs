@@ -332,8 +332,8 @@ where
 
 /// Decrypts raw decoded `<xenc:EncryptedData>` ciphertext bytes (IV-prefixed, and tag-suffixed
 /// for AES-GCM) using `alg` and `key`.
-/// Always draws a fresh dummy key and substitutes it when the supplied key has the
-/// wrong length, so a length mismatch does not skip AES decryption.
+/// After validating the ciphertext size, draws a fresh dummy key and substitutes it when
+/// the supplied key has the wrong length, so a length mismatch does not skip AES decryption.
 ///
 /// # Residual `rsa-1_5` length exposure and AES-CBC interaction
 /// `rsa` 0.10.0's `pkcs1v15_decrypt_with_rng` allocates a `Vec<u8>` sized to the selected

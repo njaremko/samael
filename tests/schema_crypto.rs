@@ -8,6 +8,7 @@ use base64::{Engine as _, engine::general_purpose};
 use flate2::bufread::DeflateDecoder;
 use getrandom::SysRng;
 
+use samael::MgfAlgorithm;
 use samael::crypto::{
     ContentEncryptionAlgorithm, DEFAULT_MAX_XML_BYTES, XMLENC_ELEMENT_TYPE, XMLENC_RSA_OAEP_MGF1P,
     percent_decode_form_strict, sign_url_with, sign_xml, verify_and_extract_signed,

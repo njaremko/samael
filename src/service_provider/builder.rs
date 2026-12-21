@@ -50,17 +50,19 @@ fn verify_certificate_matches(
 /// explicit encryption certificate.
 ///
 /// RSA key size is bounded solely by [`PrivateKey`]'s `1024..=8192`-bit parse-time check; unlike
-/// [`SignaturePolicy::min_rsa_bits`] (which defaults to [`samael_crypto::DEFAULT_MIN_RSA_BITS`],
+/// [`SignaturePolicy::min_rsa_bits`] (which defaults to [`crate::crypto::DEFAULT_MIN_RSA_BITS`],
 /// 2048 bits), decryption accepts any loaded RSA key of at least 1024 bits.
 ///
 /// When exposing IdP-initiated endpoints with multiple large RSA decryption keys configured,
-/// rate-limit incoming requests: on unsigned outer `Response`s (Case 3), verification evaluates
-/// up to `MAX_DECRYPTION_KEYS * 8` `(key, EncryptedKey)` candidates without early exit.
+/// rate-limit incoming requests: on unsigned outer `Response`s (Case 3 of
+/// [`ServiceProvider::parse_xml_response_at`]), verification evaluates up to
+/// [`MAX_DECRYPTION_KEYS`] `* 8` `(key, EncryptedKey)` candidates without early exit.
 #[derive(Clone, Debug)]
 pub struct DecryptionConfig {
     /// Always non-empty; index `0` is the primary key from [`Self::new`] or
     /// [`Self::from_credentials`].
     pub(super) keys: Vec<DecryptionKey>,
+    #[cfg(feature = "rsa-1-5")]
     allow_rsa_1_5: bool,
     pub(super) allow_unsigned_cbc: bool,
 }
@@ -69,6 +71,7 @@ impl DecryptionConfig {
     fn empty() -> Self {
         Self {
             keys: Vec::with_capacity(1),
+            #[cfg(feature = "rsa-1-5")]
             allow_rsa_1_5: false,
             allow_unsigned_cbc: false,
         }
@@ -204,9 +207,10 @@ impl DecryptionConfig {
     /// Defaults to `false`.
     ///
     /// This option applies **only** to encrypted assertions inside a cryptographically signed
-    /// outer `Response` (and additionally requires the `rsa-1-5` Cargo feature). `rsa-1_5` is
-    /// always refused on unsigned outer `Response`s with an opaque
+    /// outer `Response`. `rsa-1_5` is always refused on unsigned outer `Response`s with an opaque
     /// [`super::Error::DecryptionFailed`].
+    #[cfg(feature = "rsa-1-5")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rsa-1-5")))]
     #[must_use]
     pub fn allow_rsa_1_5(mut self, allow: bool) -> Self {
         self.allow_rsa_1_5 = allow;
@@ -264,11 +268,19 @@ impl DecryptionConfig {
         self.keys[1..].iter().map(|entry| &entry.private_key)
     }
 
-    /// Returns `true` if `xmlenc#rsa-1_5` is permitted on signed outer `Response`s and the
-    /// `rsa-1-5` Cargo feature is enabled.
+    /// Returns `true` if `xmlenc#rsa-1_5` is permitted on signed outer `Response`s.
+    ///
+    /// Always returns `false` when the `rsa-1-5` Cargo feature is disabled.
     #[must_use]
     pub fn allows_rsa_1_5(&self) -> bool {
-        cfg!(feature = "rsa-1-5") && self.allow_rsa_1_5
+        #[cfg(feature = "rsa-1-5")]
+        {
+            self.allow_rsa_1_5
+        }
+        #[cfg(not(feature = "rsa-1-5"))]
+        {
+            false
+        }
     }
 
     /// Returns `true` if AES-CBC is permitted on encrypted assertions inside unsigned `Response`s.
@@ -348,7 +360,7 @@ impl ServiceProviderBuilder {
     /// Sets the requested `<saml2p:NameIDPolicy Format="..."/>` URI for outgoing `AuthnRequest`s
     /// and `<md:NameIDFormat>` advertised in generated SP metadata.
     ///
-    /// Accepts either a raw URI string or a [`samael_metadata::NameIdFormat`]. Empty or
+    /// Accepts either a raw URI string or a [`crate::NameIdFormat`]. Empty or
     /// whitespace-only values are rejected with [`ConfigError::EmptyNameIdFormat`], invalid or
     /// relative URIs (SAML 2.0 Core §1.3.2) are rejected with
     /// [`ConfigError::InvalidNameIdFormat`], and

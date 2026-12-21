@@ -17,6 +17,15 @@ const NAME: &str = "saml2p:AuthnRequest";
 const SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 
 /// SAML 2.0 `<saml2p:AuthnRequest>` protocol message requesting principal authentication.
+///
+/// # Serialization guards
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] if:
+///
+/// - [`Self::id`] is not a valid XML `NCName`.
+/// - [`Self::assertion_consumer_service_index`] is set together with
+///   [`Self::assertion_consumer_service_url`] or [`Self::protocol_binding`]
+///   (these attributes are mutually exclusive).
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnRequest {
     /// Unique XML identifier for this request (`ID`).
@@ -126,8 +135,11 @@ impl AuthnRequest {
         self.issuer.as_ref().and_then(|iss| iss.value.as_deref())
     }
 
-    /// Appends a DER-encoded X.509 certificate to this request's existing
-    /// `<ds:Signature>` `<ds:KeyInfo>`, if a signature is present.
+    /// Appends a DER-encoded X.509 certificate to this request's `<ds:Signature>`
+    /// `<ds:KeyInfo>`, creating `<ds:KeyInfo>` if absent.
+    ///
+    /// Does nothing if [`Self::signature`] is `None`; a `<ds:Signature>` must already
+    /// exist on the request.
     pub fn add_key_info(&mut self, cert_der: &[u8]) -> &mut Self {
         if let Some(signature) = &mut self.signature {
             signature.add_key_info(cert_der);

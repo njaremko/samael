@@ -1,6 +1,23 @@
 #![forbid(unsafe_code)]
 
-//! SAML 2.0 metadata and MDUI types for `samael`.
+//! Read and write SAML 2.0 metadata. Most SAML applications should depend on the root
+//! `samael` crate with its `metadata` feature and use `samael::metadata`.
+//!
+//! Use [`EntityDescriptor::from_xml`] for a single entity, [`EntitiesDescriptor::from_xml`]
+//! for an aggregate, or [`EntityDescriptorType::from_xml`] to accept either root. All three
+//! types implement [`ToXmlDocument`] for writing standalone XML documents.
+//!
+//! [`Binding`] and [`NameIdFormat`] identify supported transport bindings and `NameID` formats.
+//! [`RoleExtensions`] holds login and discovery UI metadata (MDUI) in [`UiInfo`], including
+//! localized display names, [`Keywords`], and [`Logo`] images.
+//!
+//! # Security: metadata trust
+//!
+//! Parsing does **not** authenticate metadata or verify embedded `<ds:Signature>` elements.
+//! Callers must establish trust independently before relying on metadata keys or endpoints.
+//!
+//! For untrusted input, use `from_xml` (limited to 4 MiB by [`DEFAULT_MAX_XML_BYTES`]) or
+//! `from_xml_with_max_bytes` with an explicit byte limit. [`FromStr`] imposes no input byte limit.
 
 mod affiliation_descriptor;
 mod attribute_consuming_service;
@@ -25,6 +42,7 @@ pub use key_descriptor::KeyDescriptor;
 pub use localized::*;
 pub use mdui::{Keywords, Logo, RoleExtensions, UiInfo};
 pub use organization::Organization;
+#[doc(no_inline)]
 pub use samael_core::Timestamp;
 pub use samael_core::encryption::{EncryptionMethod, Mgf};
 pub use samael_core::ns::DEFAULT_MAX_XML_BYTES;
@@ -511,10 +529,13 @@ impl IdpSsoDescriptor {
     ///
     /// # Warning
     ///
-    /// Unlike [`Self::sso_binding_location_at`], this method ignores `self.valid_until`, any
-    /// enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`] `valid_until`, and
-    /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
-    /// from the metadata XML (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
+    /// Skips the SAML 2.0 protocol check and all expiry checks (role, entity, and aggregate).
+    /// [`EntityDescriptor::sso_binding_location_at`] checks entity and role expiry only.
+    /// For aggregates, check the effective `valid_until` from [`EntitiesDescriptor::iter`]
+    /// or use [`EntityDescriptor::with_effective_valid_until`] before the entity lookup.
+    ///
+    /// `Location` is a raw, unvalidated URL from metadata. Validate it before redirecting
+    /// (see [`samael_core::url::validate_http_url`]).
     #[must_use]
     pub fn sso_binding_location_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&str> {
         let binding = binding.as_ref();
@@ -528,18 +549,31 @@ impl IdpSsoDescriptor {
     ///
     /// # Warning
     ///
-    /// Unlike [`Self::slo_binding_location_at`], this method ignores `self.valid_until`, any
-    /// enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`] `valid_until`, and
-    /// `self.protocol_support_enumeration`. It returns the raw, unvalidated `Location` string
-    /// from the metadata XML (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
+    /// Skips the SAML 2.0 protocol check and all expiry checks (role, entity, and aggregate).
+    /// [`EntityDescriptor::slo_binding_location_at`] checks entity and role expiry only.
+    /// For aggregates, check the effective `valid_until` from [`EntitiesDescriptor::iter`]
+    /// or use [`EntityDescriptor::with_effective_valid_until`] before the entity lookup.
+    ///
+    /// `Location` is a raw, unvalidated URL from metadata. Validate it before redirecting
+    /// (see [`samael_core::url::validate_http_url`]).
     #[must_use]
     pub fn slo_binding_location_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&str> {
         self.slo_endpoint_ignoring_expiry(binding)
             .map(|service| service.location.as_str())
     }
 
-    /// Returns the first matching logout endpoint, including its optional `ResponseLocation`.
-    /// Like [`Self::slo_binding_location_ignoring_expiry`], this skips expiry and protocol checks.
+    /// Returns the first logout endpoint matching `binding`.
+    ///
+    /// # Warning
+    ///
+    /// Skips the SAML 2.0 protocol check and all expiry checks (role, entity, and aggregate).
+    /// [`EntityDescriptor::slo_endpoint_at`] checks entity and role expiry only.
+    /// For aggregates, check the effective `valid_until` from [`EntitiesDescriptor::iter`]
+    /// or use [`EntityDescriptor::with_effective_valid_until`] before the entity lookup.
+    ///
+    /// [`Endpoint::location`] and [`Endpoint::response_location`] are raw, unvalidated URLs
+    /// from metadata. Validate the destination before redirecting
+    /// (see [`samael_core::url::validate_http_url`]).
     #[must_use]
     pub fn slo_endpoint_ignoring_expiry(&self, binding: impl AsRef<str>) -> Option<&Endpoint> {
         let binding = binding.as_ref();
@@ -548,13 +582,16 @@ impl IdpSsoDescriptor {
             .find(|service| service.binding == binding)
     }
 
-    /// Returns the first `SingleSignOnService` location matching `binding` when this descriptor
-    /// has not expired at `now` (`valid_until > now` when set) and supports SAML 2.0
-    /// (`protocol_support_enumeration` includes the SAML 2.0 protocol namespace).
+    /// Returns the first `SingleSignOnService` location matching `binding`
+    /// if this role supports SAML 2.0 and has not expired (`valid_until > now` when set).
     ///
-    /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
-    /// `valid_until` (or use [`EntityDescriptor::sso_binding_location_at`]). The returned
-    /// `Location` string is raw and unvalidated (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
+    /// This method does not check the enclosing entity or aggregates for expiry.
+    /// [`EntityDescriptor::sso_binding_location_at`] checks entity and role expiry only.
+    /// For aggregates, check the effective `valid_until` from [`EntitiesDescriptor::iter`]
+    /// or use [`EntityDescriptor::with_effective_valid_until`] before the entity lookup.
+    ///
+    /// `Location` is a raw, unvalidated URL from metadata. Validate it before redirecting
+    /// (see [`samael_core::url::validate_http_url`]).
     #[must_use]
     pub fn sso_binding_location_at(
         &self,
@@ -568,13 +605,16 @@ impl IdpSsoDescriptor {
         }
     }
 
-    /// Returns the first `SingleLogoutService` location matching `binding` when this descriptor
-    /// has not expired at `now` (`valid_until > now` when set) and supports SAML 2.0
-    /// (`protocol_support_enumeration` includes the SAML 2.0 protocol namespace).
+    /// Returns the first `SingleLogoutService` location matching `binding`
+    /// if this role supports SAML 2.0 and has not expired (`valid_until > now` when set).
     ///
-    /// Callers must still check any enclosing [`EntityDescriptor`] or [`EntitiesDescriptor`]
-    /// `valid_until` (or use [`EntityDescriptor::slo_binding_location_at`]). The returned
-    /// `Location` string is raw and unvalidated (like `ServiceProvider::idp_sso_url_at` / `idp_slo_url_at`; validate via `ServiceProvider::make_authn_request_at` or `samael_core::url::validate_http_url` before redirecting).
+    /// This method does not check the enclosing entity or aggregates for expiry.
+    /// [`EntityDescriptor::slo_binding_location_at`] checks entity and role expiry only.
+    /// For aggregates, check the effective `valid_until` from [`EntitiesDescriptor::iter`]
+    /// or use [`EntityDescriptor::with_effective_valid_until`] before the entity lookup.
+    ///
+    /// `Location` is a raw, unvalidated URL from metadata. Validate it before redirecting
+    /// (see [`samael_core::url::validate_http_url`]).
     #[must_use]
     pub fn slo_binding_location_at(
         &self,
@@ -585,8 +625,17 @@ impl IdpSsoDescriptor {
             .map(|service| service.location.as_str())
     }
 
-    /// Returns the first matching logout endpoint if this role is unexpired and supports SAML 2.0.
-    /// Use [`EntityDescriptor::slo_endpoint_at`] to check the enclosing entity's expiry too.
+    /// Returns the first logout endpoint matching `binding`
+    /// if this role supports SAML 2.0 and has not expired (`valid_until > now` when set).
+    ///
+    /// This method does not check the enclosing entity or aggregates for expiry.
+    /// [`EntityDescriptor::slo_endpoint_at`] checks entity and role expiry only.
+    /// For aggregates, check the effective `valid_until` from [`EntitiesDescriptor::iter`]
+    /// or use [`EntityDescriptor::with_effective_valid_until`] before the entity lookup.
+    ///
+    /// [`Endpoint::location`] and [`Endpoint::response_location`] are raw, unvalidated URLs
+    /// from metadata. Validate the destination before redirecting
+    /// (see [`samael_core::url::validate_http_url`]).
     #[must_use]
     pub fn slo_endpoint_at(&self, binding: impl AsRef<str>, now: Timestamp) -> Option<&Endpoint> {
         if self.is_active_saml2_at(now) {

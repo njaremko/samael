@@ -1796,10 +1796,10 @@ fn oasis_saml2_xsd_validation() {
             value: Some("https://sp.example.com/metadata".to_owned()),
             ..Issuer::default()
         }),
-        name_id: Some(NameId::with_format(
+        name_id: NameId::with_format(
             "alice@example.com",
             "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
-        )),
+        ),
         session_indexes: vec!["_sess-1".to_owned()],
         signature: None,
     };

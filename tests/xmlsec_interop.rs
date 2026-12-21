@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use samael::MgfAlgorithm;
 #[cfg(feature = "rsa-1-5")]
 use samael::crypto::XMLENC_RSA_1_5;
 #[cfg(feature = "sha1")]

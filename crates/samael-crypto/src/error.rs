@@ -7,7 +7,9 @@ use thiserror::Error;
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum CryptoError {
-    /// The XML digital signature or reference digest failed verification.
+    /// An XML signature or reference digest failed cryptographic verification, or the
+    /// signature structure or placement is invalid. Examples include duplicate root
+    /// signatures, nested signatures, and multiple signatures targeting the same element.
     #[error("Encountered an invalid signature")]
     InvalidSignature,
 

@@ -1090,7 +1090,7 @@ impl SimWorld {
         let (payload, captured_redirect, captured_post_xml) = if use_redirect {
             let url_res = if signed {
                 let alg = sp_key.creds.default_signature_algorithm();
-                req.signed_redirect_with_alg_policy_and_rng(
+                req.signed_redirect_with_policy_and_rng(
                     &relay,
                     &sp_key.private_key,
                     alg,
@@ -2686,7 +2686,7 @@ impl SimWorld {
                     )
                 };
                 if let Ok(req) = req_res
-                    && let Ok(url) = req.signed_redirect_with_alg_policy_and_rng(
+                    && let Ok(url) = req.signed_redirect_with_policy_and_rng(
                         "qhash",
                         &sp_key.private_key,
                         sp_key.creds.default_signature_algorithm(),
@@ -4064,7 +4064,7 @@ impl SimWorld {
                     .map_err(|e| format!("healed make_authn_request failed: {e:?}"))?;
                     let payload = if redirect {
                         let url = if signed {
-                            req.signed_redirect_with_alg_policy_and_rng(
+                            req.signed_redirect_with_policy_and_rng(
                                 "healed",
                                 &sp_key.private_key,
                                 sp_key.creds.default_signature_algorithm(),
@@ -4179,8 +4179,13 @@ fn build_sp_config(
 ) -> SpConfig {
     let mut dec = DecryptionConfig::from_credentials(&keys.get(decryption_key_ids[0]).creds)
         .expect("primary decryption key")
-        .allow_rsa_1_5(allow_rsa_1_5)
         .allow_unsigned_cbc(allow_unsigned_cbc);
+    #[cfg(feature = "rsa-1-5")]
+    {
+        dec = dec.allow_rsa_1_5(allow_rsa_1_5);
+    }
+    #[cfg(not(feature = "rsa-1-5"))]
+    let _ = allow_rsa_1_5;
     for &kid in &decryption_key_ids[1..] {
         dec = dec
             .with_fallback_credentials(&keys.get(kid).creds)

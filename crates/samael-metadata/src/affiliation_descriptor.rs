@@ -14,6 +14,11 @@ use crate::{KeyDescriptor, check_descriptor_id_and_signature, check_entity_id};
 const NAME: &str = "md:AffiliationDescriptor";
 
 /// SAML 2.0 `<md:AffiliationDescriptor>` element describing a group of affiliated entities.
+///
+/// [`ToXml`] requires an `affiliation_owner_id` and at least one affiliate member. All owner
+/// and member IDs must be nonblank and at most 1024 characters long. An `ID`, if present,
+/// must be an XML NCName. A signature requires an `ID` and exactly one `<ds:Reference>`
+/// targeting `#<ID>`. Any `validUntil` must be at or after `0001-01-01T00:00:00Z`.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AffiliationDescriptor {
     /// Entity ID of the affiliation owner (`affiliationOwnerID`).

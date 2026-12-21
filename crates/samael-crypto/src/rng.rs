@@ -161,7 +161,7 @@ mod tests {
         gen_saml_assertion_id_with_rng, gen_saml_request_id_with_rng, gen_saml_response_id_with_rng,
     };
     use crate::keys::{KeySpec, PrivateKey};
-    use crate::url_verification::sign_url_with_alg_policy_and_rng;
+    use crate::url_verification::sign_url_with_rng;
     use crate::xmldsig::sign_xml_with_rng;
 
     const RSA_KEY_DER: &[u8] = include_bytes!("../../../test_vectors/idp_private_key.der");
@@ -391,7 +391,7 @@ mod tests {
         ));
 
         assert!(matches!(
-            sign_url_with_alg_policy_and_rng(
+            sign_url_with_rng(
                 "https://idp.example.com/sso?SAMLRequest=abc",
                 &rsa_key,
                 SignatureAlgorithm::RsaSha256,

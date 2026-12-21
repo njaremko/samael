@@ -1,4 +1,8 @@
-//! XML serialization/deserialization traits, stack-buffered timestamps, and shared helpers.
+//! XML serialization, error types, and whitespace handling.
+//!
+//! [`ToXml`] writes elements to an [`XmlWriter`]. [`ToXmlDocument`] adds an XML declaration
+//! for standalone documents. [`XmlWriteError`] and [`ParseError`] describe serialization and
+//! parsing failures, respectively. [`trim_xml_ws`] trims leading and trailing XML whitespace.
 
 use std::borrow::Cow;
 use std::cell::Cell;
