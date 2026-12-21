@@ -200,7 +200,7 @@ pub(crate) fn decode_node_digest(
         }
     }
 
-    // `base64::Engine::decode_slice` requires `decoded_len_estimate(encoded_len)` bytes (up to 66).
+    // `decoded_len_estimate(encoded_len)` is at most 66 bytes for SHA-512 (88 base64 chars).
     let mut decoded = [0u8; 66];
     let written = general_purpose::STANDARD
         .decode_slice(&encoded[..encoded_len], &mut decoded)

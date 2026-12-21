@@ -19,9 +19,9 @@ use samael_core::ns::{
     MAX_XML_ATTRS_PER_ELEMENT, MAX_XML_NS_IN_SCOPE, MAX_XML_NS_PER_ELEMENT, XML_NAMESPACE,
 };
 use samael_core::traits::{
-    AttrScratch, IdentityHasher, ParseError, borrow_input_bytes, borrow_input_str, find_subslice,
-    input_offset, is_doctype_read_error, is_invalid_xml_comment, is_xml_whitespace, is_xml_ws_byte,
-    normalize_xml_attr, prepare_xml_str, reserve_capped, reserve_str_capped,
+    AttrScratch, IdentityHasher, ParseError, borrow_input_str, format_quick_xml_error,
+    input_offset, is_doctype_read_error, is_invalid_xml_comment, is_xml_whitespace,
+    is_xml_ws_byte, normalize_xml_attr, prepare_xml_str, reserve_capped, reserve_str_capped,
     resolve_xml_general_ref, validate_xml_pi, visit_valid_start_tag_attrs,
 };
 use samael_core::url::has_uri_scheme;
@@ -951,20 +951,15 @@ impl<'a> DomBuilder<'a> {
         Ok(true)
     }
 
-    fn append_text_slice<const BUILD_DOM: bool>(
-        &mut self,
-        raw_bytes: &[u8],
-    ) -> Result<(), CryptoError> {
-        if raw_bytes.is_empty() {
+    fn append_text_slice<const BUILD_DOM: bool>(&mut self, raw: &str) -> Result<(), CryptoError> {
+        if raw.is_empty() {
             return Ok(());
         }
         if !BUILD_DOM {
             self.ensure_pending_text::<false>()?;
             return Ok(());
         }
-        let raw = borrow_input_bytes(self.input, raw_bytes)
-            .ok_or_else(|| CryptoError::InvalidXml("invalid UTF-8 in XML text".to_owned()))?;
-        let first_cr = raw_bytes.iter().position(|&b| b == b'\r');
+        let first_cr = raw.as_bytes().iter().position(|&b| b == b'\r');
         if matches!(self.pending_text, PendingText::None) && first_cr.is_none() {
             self.bump_node_count()?;
             self.pending_text = PendingText::Borrowed {
@@ -990,14 +985,14 @@ impl<'a> DomBuilder<'a> {
 
     fn push_misc<const BUILD_DOM: bool>(
         &mut self,
-        raw: &[u8],
+        raw: &str,
         start: usize,
         end: usize,
         kind: impl FnOnce(Span) -> NodeKind,
     ) -> Result<(), CryptoError> {
         self.bump_node_count()?;
         if BUILD_DOM {
-            debug_assert_eq!(raw, &self.input.as_bytes()[start..end]);
+            debug_assert_eq!(raw, &self.input[start..end]);
             self.push_child(kind(Span {
                 start: start as u32,
                 end: end as u32,
@@ -1382,7 +1377,7 @@ fn parse_xml_inner<const BUILD_DOM: bool>(
             if is_doctype_read_error(input, prev_pos, &err) {
                 CryptoError::DtdNotAllowed
             } else {
-                CryptoError::InvalidXml(err.to_string())
+                CryptoError::InvalidXml(format_quick_xml_error(&err))
             }
         })?;
         let end_pos = reader.buffer_position() as usize;
@@ -1423,16 +1418,16 @@ fn parse_xml_inner<const BUILD_DOM: bool>(
                 }
             }
             Event::Text(text) => {
-                let raw: &[u8] = &text;
+                let raw: &str = &text;
                 if builder.open_stack.is_empty() {
-                    if !is_xml_whitespace(raw) {
+                    if !is_xml_whitespace(raw.as_bytes()) {
                         return Err(CryptoError::InvalidXml(
                             "unexpected text outside XML root element".to_owned(),
                         ));
                     }
                     continue;
                 }
-                if find_subslice(raw, b"]]>").is_some() {
+                if raw.contains("]]>") {
                     return Err(CryptoError::InvalidXml(
                         "']]>' is not allowed in XML character data".to_owned(),
                     ));
@@ -1453,12 +1448,12 @@ fn parse_xml_inner<const BUILD_DOM: bool>(
                         "unexpected entity/character reference outside XML root element".to_owned(),
                     ));
                 }
-                let ch = resolve_xml_general_ref(&entity).map_err(map_parse_error)?;
+                let ch = resolve_xml_general_ref(entity.as_bytes()).map_err(map_parse_error)?;
                 builder.append_text_char::<BUILD_DOM>(ch)?;
             }
             Event::Comment(comment) => {
-                let raw: &[u8] = &comment;
-                if is_invalid_xml_comment(raw) {
+                let raw: &str = &comment;
+                if is_invalid_xml_comment(raw.as_bytes()) {
                     return Err(CryptoError::InvalidXml(
                         "invalid '--' or trailing '-' in XML comment".to_owned(),
                     ));
@@ -1471,8 +1466,8 @@ fn parse_xml_inner<const BUILD_DOM: bool>(
                 )?;
             }
             Event::PI(pi) => {
-                let raw: &[u8] = &pi;
-                validate_xml_pi(raw).map_err(map_parse_error)?;
+                let raw: &str = &pi;
+                validate_xml_pi(raw.as_bytes()).map_err(map_parse_error)?;
                 builder.push_misc::<BUILD_DOM>(raw, prev_pos + 2, end_pos - 2, NodeKind::Pi)?;
             }
             Event::Decl(_) => {

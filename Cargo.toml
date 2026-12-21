@@ -22,10 +22,10 @@ samael-schema = { version = "=0.1.0", path = "crates/samael-schema" }
 samael-crypto = { version = "=0.1.0", path = "crates/samael-crypto", default-features = false }
 
 # Core / XML / serialization
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 flate2 = { version = "1.1.0", default-features = false, features = ["miniz_oxide"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
-quick-xml = { version = "0.41.0", default-features = false }
+quick-xml = { version = "0.43.0", default-features = false }
 serde = { version = "1.0.219", features = ["derive"] }
 thiserror = "2.0.12"
 
@@ -52,7 +52,7 @@ x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 # Dev-dependencies only (`hegeltest` is a pure-Rust in-process engine, offline-friendly)
-hegeltest = { version = "0.52.6", default-features = false, features = ["static-engine"] }
+hegeltest = { version = "0.54.8", default-features = false, features = ["static-engine"] }
 serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

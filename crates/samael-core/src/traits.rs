@@ -16,11 +16,11 @@ use std::thread::LocalKey;
 use jiff::Timestamp;
 #[cfg(any(test, feature = "__test-utils"))]
 use quick_xml::Reader;
-use quick_xml::escape::resolve_xml_entity;
+use quick_xml::Writer;
+use quick_xml::escape::{normalize_attribute_value, resolve_xml_entity};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::name::QName;
-use quick_xml::{Writer, XmlVersion};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
@@ -111,22 +111,20 @@ impl<W> XmlWriter<W> {
         self.0.into_inner()
     }
 
-    /// Writes a validated `quick_xml` event, rejecting invalid UTF-8 and characters disallowed by XML 1.0 §2.2.
+    /// Writes a validated `quick_xml` event, rejecting characters disallowed by XML 1.0 §2.2.
     #[doc(hidden)]
     pub fn write_event(&mut self, event: Event<'_>) -> Result<(), XmlWriteError>
     where
         W: Write,
     {
-        validate_xml_write_bytes(&event)?;
+        validate_xml_write_str(&event)?;
         self.0.write_event(event)?;
         Ok(())
     }
 }
 
 #[inline]
-fn validate_xml_write_bytes(bytes: &[u8]) -> Result<(), XmlWriteError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+fn validate_xml_write_str(text: &str) -> Result<(), XmlWriteError> {
     if let Some(ch) = find_disallowed_xml_char(text) {
         return Err(XmlWriteError::InvalidChar(ch));
     }
@@ -225,8 +223,8 @@ pub fn push_xml_attr(elem: &mut BytesStart<'_>, name: &str, value: &str) {
         .any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\t' | b'\n' | b'\r'))
     {
         elem.push_attribute(Attribute {
-            key: QName(name.as_bytes()),
-            value: Cow::Borrowed(value.as_bytes()),
+            key: QName(name),
+            value: Cow::Borrowed(value),
         });
         return;
     }
@@ -244,8 +242,8 @@ pub fn push_xml_attr(elem: &mut BytesStart<'_>, name: &str, value: &str) {
         }
     }
     elem.push_attribute(Attribute {
-        key: QName(name.as_bytes()),
-        value: Cow::Borrowed(escaped.as_bytes()),
+        key: QName(name),
+        value: Cow::Borrowed(escaped.as_str()),
     });
 }
 
@@ -752,8 +750,7 @@ fn skip_xml_ws(bytes: &[u8], idx: &mut usize) {
 }
 
 /// Returns the byte offset of the first occurrence of `needle` within `haystack`.
-#[doc(hidden)]
-pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let Some((&first, _)) = needle.split_first() else {
         return Some(0);
     };
@@ -903,25 +900,65 @@ pub fn borrow_input_str<'a>(input: &'a str, sub: &str) -> &'a str {
     borrowed
 }
 
-/// Re-borrows `sub` as a `&'a str` slice of `input` in O(1) when `sub` lies within `input` on
-/// UTF-8 character boundaries, returning `Some("")` when `sub` is empty.
+/// Formats a `quick-xml` error together with its full `Error::source()` chain.
+///
+/// Starting with `quick-xml` 0.43, `quick_xml::Error::Display` only emits generic category
+/// messages (such as `"ill-formed XML"` or `"syntax error"`) and places the underlying cause
+/// in `Error::source()`.
 #[doc(hidden)]
-#[must_use]
-#[inline]
-pub fn borrow_input_bytes<'a>(input: &'a str, sub: &[u8]) -> Option<&'a str> {
-    if sub.is_empty() {
-        return Some("");
+pub fn format_quick_xml_error(err: &(dyn std::error::Error + 'static)) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let _ = write!(out, ": {cause}");
+        source = cause.source();
     }
-    let start = (sub.as_ptr() as usize).checked_sub(input.as_ptr() as usize)?;
-    input.get(start..start.checked_add(sub.len())?)
+    out
+}
+
+fn normalize_xml10_eol_step(normalized: &mut String, text: &str, index: usize, ch: char) -> usize {
+    let bytes = text.as_bytes();
+    match bytes.get(index) {
+        Some(b'\r') => {
+            normalized.push(ch);
+            if bytes.get(index + 1) == Some(&b'\n') {
+                index + 2
+            } else {
+                index + 1
+            }
+        }
+        Some(b'\n') => {
+            normalized.push(ch);
+            index + 1
+        }
+        _ => index.saturating_add(1),
+    }
 }
 
 /// Normalizes an XML 1.0 attribute value, resolving built-in and character references.
+///
+/// Uses `attr.value.len()` as the entity-expansion bound rather than `quick-xml`'s hardcoded
+/// 10 MB default because `resolve_xml_entity` only resolves single-character built-in entities
+/// (strictly shrinking the value), so valid attributes above 10 MB still round-trip under
+/// unbounded `FromStr` or enlarged input limits.
 #[doc(hidden)]
 #[inline]
 pub fn normalize_xml_attr<'a>(attr: &Attribute<'a>) -> Result<Cow<'a, str>, ParseError> {
-    attr.normalized_value_with(XmlVersion::Implicit1_0, 1, resolve_xml_entity)
-        .map_err(|err| ParseError::InvalidValue(err.to_string()))
+    match normalize_attribute_value(
+        &attr.value,
+        1,
+        attr.value.len(),
+        |b| matches!(*b, b'\t' | b'\r' | b'\n' | b'&'),
+        normalize_xml10_eol_step,
+        resolve_xml_entity,
+    )
+    .map_err(|err| ParseError::InvalidValue(format_quick_xml_error(&err)))?
+    {
+        Cow::Borrowed(_) => Ok(attr.value.clone()),
+        Cow::Owned(s) => Ok(Cow::Owned(s)),
+    }
 }
 
 const fn capped_reserve_additional(
@@ -968,9 +1005,7 @@ pub fn reserve_str_capped(buf: &mut String, additional: usize, min_cap: usize, m
 
 /// Validates an XML Namespaces 1.0 `QName` (`NCName` or `NCName:NCName`), returning
 /// `(prefix, local_name)`.
-fn is_valid_qname(bytes: &[u8]) -> Result<(Option<&str>, &str), ParseError> {
-    let s = std::str::from_utf8(bytes)
-        .map_err(|_| ParseError::InvalidValue("XML name is not valid UTF-8".to_owned()))?;
+fn is_valid_qname(s: &str) -> Result<(Option<&str>, &str), ParseError> {
     match s.split_once(':') {
         Some((prefix, local)) if is_valid_ncname(prefix) && is_valid_ncname(local) => {
             Ok((Some(prefix), local))
@@ -1135,7 +1170,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
         ));
     }
 
-    let raw: &[u8] = tag.as_ref();
+    let raw = tag.as_bytes();
     let base = raw.as_ptr() as usize;
     let mut attrs = tag.attributes();
     for attr in attrs.with_checks(false) {
@@ -1154,10 +1189,9 @@ pub fn visit_valid_start_tag_attrs<'t>(
                 "XML element attribute count exceeds maximum allowed ({MAX_XML_ATTRS_PER_ELEMENT})"
             )));
         }
-        if !scratch.insert(key) {
+        if !scratch.insert(key.as_bytes()) {
             return Err(ParseError::InvalidValue(format!(
-                "duplicate XML attribute '{}'",
-                String::from_utf8_lossy(key)
+                "duplicate XML attribute '{key}'"
             )));
         }
         let (prefix, local) = is_valid_qname(key)?;
@@ -1166,7 +1200,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
                 "the 'xmlns' prefix cannot be declared".to_owned(),
             ));
         }
-        if attr.value.contains(&b'<') {
+        if attr.value.contains('<') {
             return Err(ParseError::InvalidValue(
                 "'<' is not allowed in XML attribute value".to_owned(),
             ));
@@ -1195,7 +1229,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
                     attr.value.len()
                 )));
             }
-            validate_xml_attr_value_refs(&attr.value)?;
+            validate_xml_attr_value_refs(attr.value.as_bytes())?;
             let uri = normalize_xml_attr(&attr)?;
             match (xmlns_prefix, uri.as_ref()) {
                 (Some(_), "") => {
@@ -1218,7 +1252,7 @@ pub fn visit_valid_start_tag_attrs<'t>(
             }
             on_xmlns(xmlns_prefix, uri)?;
         } else {
-            validate_xml_attr_value_refs(&attr.value)?;
+            validate_xml_attr_value_refs(attr.value.as_bytes())?;
             on_attr(prefix, local, attr)?;
         }
     }
@@ -1773,7 +1807,7 @@ pub fn assert_strict_namespaces(xml: &str) {
                     assert!(
                         is_bound(&prefixes, prefix),
                         "unbound namespace prefix `{prefix}` on `{}` in `{xml}`",
-                        String::from_utf8_lossy(e.name().as_ref())
+                        e.name().as_ref()
                     );
                 }
                 if is_empty {
@@ -1836,7 +1870,7 @@ mod tests {
             let mut start = BytesStart::new("Event");
             push_timestamp_attr(&mut start, "Ts", ts).unwrap();
             let attr = start.try_get_attribute("Ts").unwrap().unwrap();
-            assert_eq!(attr.value.as_ref(), ts.to_string().as_bytes());
+            assert_eq!(attr.value.as_ref(), ts.to_string());
         }
 
         let mut start = BytesStart::new("Event");
@@ -3916,6 +3950,43 @@ mod tests {
             assert!(scratch.bytes.capacity() > 64 * 1024);
             scratch.clear();
             assert_eq!(scratch.bytes.capacity(), 0);
+        }
+
+        #[test]
+        fn large_attribute_with_predefined_entity_normalizes_above_10mb() {
+            let mut raw = String::with_capacity(10_000_004);
+            raw.push_str("&lt;");
+            raw.extend(std::iter::repeat_n('x', 10_000_000));
+            let attr = Attribute {
+                key: QName("Name"),
+                value: Cow::Borrowed(raw.as_str()),
+            };
+            let normalized = normalize_xml_attr(&attr).expect("large attribute should normalize");
+            assert_eq!(normalized.len(), 10_000_001);
+            assert!(normalized.starts_with("<xxx"));
+            assert!(normalized.ends_with("xxx"));
+
+            // Verify XML 1.0 EOL + whitespace + built-in entity normalization still matches.
+            let mixed = Attribute {
+                key: QName("v"),
+                value: Cow::Borrowed("a\r\nb\rc\nd\te&amp;&lt;&gt;&quot;&apos;&#x41;"),
+            };
+            assert_eq!(
+                normalize_xml_attr(&mixed).unwrap().as_ref(),
+                "a b c d e&<>\"'A"
+            );
+        }
+
+        #[test]
+        fn quick_xml_error_formatting_preserves_underlying_cause() {
+            let err = deserialize_xml::<String>("<a></b>").unwrap_err();
+            let ParseError::Xml(msg) = err else {
+                panic!("expected ParseError::Xml, got {err:?}");
+            };
+            assert!(
+                msg.contains("</b>") || msg.contains("mismatched"),
+                "expected underlying quick-xml cause in diagnostic, got: {msg}"
+            );
         }
     }
 }

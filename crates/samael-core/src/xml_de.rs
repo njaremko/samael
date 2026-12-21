@@ -22,7 +22,7 @@ use crate::ns::{
     XML_EXC_C14N_NS, XML_NAMESPACE, XML_XS_NS, XML_XSI_NS, XMLNS_NAMESPACE,
 };
 use crate::traits::{
-    AttrScratch, ParseError, borrow_input_str, find_subslice, is_doctype_read_error,
+    AttrScratch, ParseError, borrow_input_str, format_quick_xml_error, is_doctype_read_error,
     is_invalid_xml_comment, is_valid_ncname, is_xml_whitespace, normalize_xml_attr,
     resolve_xml_general_ref, trim_xml_ws, validate_xml_pi, visit_valid_start_tag_attrs,
 };
@@ -539,8 +539,8 @@ fn check_xml_comment(body: &[u8]) -> Result<(), ParseError> {
     }
 }
 
-fn check_no_cdata_end(bytes: &[u8]) -> Result<(), ParseError> {
-    if find_subslice(bytes, b"]]>").is_some() {
+fn check_no_cdata_end(text: &str) -> Result<(), ParseError> {
+    if text.contains("]]>") {
         Err(ParseError::InvalidValue(
             "literal ']]>' is not allowed in XML text".to_owned(),
         ))
@@ -728,7 +728,7 @@ impl<'de> XmlDeserializer<'de> {
         if is_doctype_read_error(self.input, prev_pos, &err) {
             ParseError::DtdNotAllowed
         } else {
-            ParseError::Xml(err.to_string())
+            ParseError::Xml(format_quick_xml_error(&err))
         }
     }
 
@@ -922,9 +922,7 @@ impl<'de> XmlDeserializer<'de> {
                 RawEvent::Start(tag) => break (tag, false),
                 RawEvent::Empty(tag) => break (tag, true),
                 RawEvent::Text(text) => {
-                    let content = text
-                        .xml_content(XmlVersion::Implicit1_0)
-                        .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
+                    let content = text.xml_content(XmlVersion::Implicit1_0);
                     if !is_xml_whitespace(content.as_bytes()) {
                         return Err(ParseError::InvalidXmlDeclaration(
                             "unexpected content in XML prolog".to_owned(),
@@ -986,13 +984,13 @@ impl<'de> XmlDeserializer<'de> {
                 }
                 Event::Decl(_) => {}
                 Event::PI(pi) => {
-                    validate_xml_pi(pi.as_ref())?;
+                    validate_xml_pi(pi.as_bytes())?;
                     if self.in_epilogue_reject_misc {
                         return Err(ParseError::TrailingContent);
                     }
                 }
                 Event::Comment(comment) => {
-                    check_xml_comment(comment.as_ref())?;
+                    check_xml_comment(comment.as_bytes())?;
                     if self.in_epilogue_reject_misc {
                         return Err(ParseError::TrailingContent);
                     }
@@ -1007,7 +1005,7 @@ impl<'de> XmlDeserializer<'de> {
                 }
                 Event::End(_) => return Ok(RawEvent::End),
                 Event::Text(text) => {
-                    check_no_cdata_end(text.as_ref())?;
+                    check_no_cdata_end(&text)?;
                     return Ok(RawEvent::Text(text));
                 }
                 Event::CData(cdata) => return Ok(RawEvent::CData(cdata)),
@@ -1066,21 +1064,17 @@ impl<'de> XmlDeserializer<'de> {
             }
             let raw = match event {
                 RawEvent::Text(text) => {
-                    let content = text
-                        .xml_content(XmlVersion::Implicit1_0)
-                        .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
+                    let content = text.xml_content(XmlVersion::Implicit1_0);
                     self.append_text_chunk(&mut in_text, &mut using_buf, content);
                     continue;
                 }
                 RawEvent::CData(cdata) => {
-                    let content = cdata
-                        .xml_content(XmlVersion::Implicit1_0)
-                        .map_err(|err| ParseError::InvalidValue(err.to_string()))?;
+                    let content = cdata.xml_content(XmlVersion::Implicit1_0);
                     self.append_text_chunk(&mut in_text, &mut using_buf, content);
                     continue;
                 }
                 RawEvent::GeneralRef(entity) => {
-                    let ch = resolve_xml_general_ref(entity.as_ref())?;
+                    let ch = resolve_xml_general_ref(entity.as_bytes())?;
                     self.prepare_text_buf(&mut in_text, &mut using_buf);
                     self.text_buf.push(ch);
                     continue;
@@ -1154,7 +1148,7 @@ impl<'de> XmlDeserializer<'de> {
                         RawEvent::Text(text) => (None, false, !text.is_empty(), false),
                         RawEvent::CData(cdata) => (None, false, !cdata.is_empty(), false),
                         RawEvent::GeneralRef(entity) => {
-                            let _ = resolve_xml_general_ref(entity.as_ref())?;
+                            let _ = resolve_xml_general_ref(entity.as_bytes())?;
                             (None, false, true, false)
                         }
                         RawEvent::Eof => (None, false, false, true),
@@ -1255,7 +1249,7 @@ impl<'de> XmlDeserializer<'de> {
                     saw_trailing = true;
                 }
                 Ok(RawEvent::Text(text)) => {
-                    if !is_xml_whitespace(text.as_ref()) {
+                    if !is_xml_whitespace(text.as_bytes()) {
                         saw_trailing = true;
                     }
                 }
