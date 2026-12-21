@@ -2347,7 +2347,9 @@ fn wycheproof_crypto_glue() {
     assert!(ecdsa_keys >= 600, "ecdsa_keys={ecdsa_keys}");
     assert!(ecdsa_sigs >= 1900, "ecdsa_sigs={ecdsa_sigs}");
 
-    // Confirm `UrlVerifier` accepts fresh P1363 ECDSA signatures and rejects their ASN.1 DER form.
+    // Confirm `UrlVerifier` accepts fresh P1363 ECDSA signatures and strict ASN.1 DER
+    // signatures (SAML Bindings §3.4.4.1 / Erratum E63 interop), while rejecting non-canonical
+    // DER encodings.
     for spec in [KeySpec::EcP256, KeySpec::EcP384, KeySpec::EcP521] {
         let key = PrivateKey::generate(spec).expect("generate EC key");
         let signed =
@@ -2364,10 +2366,18 @@ fn wycheproof_crypto_glue() {
         let sig_der = p1363_to_der(&sig_p1363);
         let der_query = format!(
             "{prefix}&Signature={}",
-            rfc3986_percent_encode(&general_purpose::STANDARD.encode(sig_der))
+            rfc3986_percent_encode(&general_purpose::STANDARD.encode(&sig_der))
+        );
+        assert!(verifier.verify_request_query(&der_query).is_ok());
+
+        let mut trailing_der = sig_der;
+        trailing_der.push(0x00);
+        let bad_der_query = format!(
+            "{prefix}&Signature={}",
+            rfc3986_percent_encode(&general_purpose::STANDARD.encode(trailing_der))
         );
         assert!(matches!(
-            verifier.verify_request_query(&der_query),
+            verifier.verify_request_query(&bad_der_query),
             Err(UrlVerifierError::InvalidSignature)
         ));
     }
