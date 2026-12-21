@@ -20,8 +20,8 @@ use samael_core::ns::{
 };
 use samael_core::traits::{
     AttrScratch, IdentityHasher, ParseError, borrow_input_str, format_quick_xml_error,
-    input_offset, is_doctype_read_error, is_invalid_xml_comment, is_xml_whitespace,
-    is_xml_ws_byte, normalize_xml_attr, prepare_xml_str, reserve_capped, reserve_str_capped,
+    input_offset, is_doctype_read_error, is_invalid_xml_comment, is_xml_whitespace, is_xml_ws_byte,
+    normalize_xml_attr, prepare_xml_str, reserve_capped, reserve_str_capped,
     resolve_xml_general_ref, validate_xml_pi, visit_valid_start_tag_attrs,
 };
 use samael_core::url::has_uri_scheme;
