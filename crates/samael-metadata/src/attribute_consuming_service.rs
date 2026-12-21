@@ -76,6 +76,10 @@ impl ToXml for AttributeConsumingService {
 const REQUESTED_ATTRIBUTE_NAME: &str = "md:RequestedAttribute";
 
 /// SAML 2.0 `<md:RequestedAttribute>` element identifying an attribute requested by a service.
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] when `name_format` is the SAML 2.0
+/// basic format (`urn:oasis:names:tc:SAML:2.0:attrname-format:basic`) and `name` is not a valid
+/// XML `Name`.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RequestedAttribute {
     /// Optional human-readable attribute name (`FriendlyName`).

@@ -178,6 +178,9 @@ const AUDIENCE_RESTRICTION_NAME: &str = "saml2:AudienceRestriction";
 const AUDIENCE_NAME: &str = "saml2:Audience";
 
 /// SAML 2.0 `<saml2:AudienceRestriction>` element restricting an assertion to named audiences.
+///
+/// [`ToXml`] requires at least one entry in `audiences` and returns
+/// [`XmlWriteError::UnsupportedContent`] when empty.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AudienceRestriction {
     /// One or more `<saml2:Audience>` URIs identifying intended recipients.

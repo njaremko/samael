@@ -233,6 +233,9 @@ impl ToXml for NameId {
 }
 
 /// SAML 2.0 `<saml2p:LogoutRequest>` protocol message requesting termination of a principal's session.
+///
+/// [`ToXml`] requires `id` to be a valid XML NCName and returns
+/// [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct LogoutRequest {
     /// Unique XML identifier for this request (`ID`).
@@ -503,6 +506,9 @@ impl ToXmlDocument for LogoutRequest {}
 pub const MAX_AUTHN_STATEMENTS: usize = 64;
 
 /// SAML 2.0 `<saml2:Assertion>` element packaging statements asserted by an issuer.
+///
+/// [`ToXml`] requires `id` to be a valid XML NCName and `subject` to be `Some`, returning
+/// [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Assertion {
     /// Unique XML identifier for this assertion (`ID`).
@@ -646,7 +652,9 @@ impl ToXmlDocument for Assertion {}
 
 /// SAML 2.0 `<saml2:AttributeStatement>` element.
 ///
-/// `<EncryptedAttribute>` is unsupported and ignored during deserialization.
+/// `<EncryptedAttribute>` is unsupported and ignored during deserialization. [`ToXml`] requires
+/// at least one entry in `attributes` and returns [`XmlWriteError::UnsupportedContent`] when
+/// empty.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AttributeStatement {
     /// `<saml2:Attribute>` entries asserted about the subject.
@@ -774,7 +782,9 @@ impl ToXml for SubjectLocality {
 /// Inline `<saml2:AuthnContextDecl>` elements are skipped during deserialization while recording
 /// their presence in [`Self::has_inline_decl`]. [`ToXml`] returns
 /// [`XmlWriteError::UnsupportedContent`] when [`Self::has_inline_decl`] is `true` so inline
-/// declarations are not silently dropped on serialization.
+/// declarations are not silently dropped on serialization. [`ToXml`] also requires at least one
+/// of `authn_context_class_ref` or `authn_context_decl_ref`, and requires any present reference to
+/// be an absolute URI, returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnContext {
     /// Referenced authentication context class URI (`<saml2:AuthnContextClassRef>`).
@@ -934,6 +944,10 @@ impl ToXml for AuthnContext {
 }
 
 /// SAML 2.0 `<saml2p:Status>` element reporting the outcome of processing a protocol request.
+///
+/// [`ToXml`] requires the top-level `status_code.value` to be one of the four SAML 2.0 top-level
+/// status URIs (`Success`, `Requester`, `Responder`, or `VersionMismatch`) and all status code
+/// values to be absolute URIs, returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Status {
     /// Primary status code URI and optional nested sub-status (`<saml2p:StatusCode>`).
@@ -993,7 +1007,9 @@ thread_local! {
 /// SAML 2.0 `<saml2p:StatusCode>` element encoding a status URI and optional nested sub-code.
 ///
 /// Deserialization accepts at most 32 nested `<saml2p:StatusCode>` levels and fails with
-/// [`ParseError::MaxDepthExceeded`] beyond that limit.
+/// [`ParseError::MaxDepthExceeded`] beyond that limit. [`ToXml`] requires `value` (and every
+/// nested `value`) to be an absolute URI, returning [`XmlWriteError::UnsupportedContent`]
+/// otherwise.
 ///
 /// # Note
 ///
@@ -1185,6 +1201,9 @@ impl ToXml for StatusDetail {
 }
 
 /// SAML 2.0 `<saml2p:LogoutResponse>` protocol message reporting the result of a logout request.
+///
+/// [`ToXml`] requires `id` (and `in_response_to`, when `Some`) to be valid XML NCNames, returning
+/// [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct LogoutResponse {
     /// Unique XML identifier for this response (`ID`).

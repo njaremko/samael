@@ -19,7 +19,8 @@ const SCHEMA: (&str, &str) = ("xmlns:saml2p", SAML_PROTOCOL_NS);
 ///
 /// This AST represents at most one plaintext `<saml2:Assertion>` ([`Self::assertion`]) and at most
 /// one `<saml2:EncryptedAssertion>` ([`Self::encrypted_assertion`]); `ServiceProvider` rejects
-/// responses containing both.
+/// responses containing both. [`ToXml`] requires `id` (and `in_response_to`, when `Some`) to be
+/// valid XML NCNames, returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Response {
     /// Unique XML identifier for this response (`ID`).

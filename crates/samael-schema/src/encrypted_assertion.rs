@@ -123,6 +123,10 @@ pub fn inspect_single_assertion_root_with_limits(
 }
 
 /// SAML 2.0 `<saml2:EncryptedAssertion>` element wrapping an encrypted assertion and transport keys.
+///
+/// `data` is optional to permit incomplete AST construction, but [`ToXml`] requires `data` to be
+/// `Some` and `data.ty`, when `Some`, to equal `http://www.w3.org/2001/04/xmlenc#Element`,
+/// returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct EncryptedAssertion {
     /// Encrypted assertion payload (`<xenc:EncryptedData>`).
@@ -211,6 +215,9 @@ impl ToXml for EncryptedAssertion {
 const ED_NAME: &str = "xenc:EncryptedData";
 
 /// XML-Enc `<xenc:EncryptedData>` element containing encrypted assertion data.
+///
+/// `cipher_data` is optional to permit incomplete AST construction, but [`ToXml`] requires it to
+/// be `Some`, returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct EncryptedData {
     /// Optional XML identifier for this `<xenc:EncryptedData>` element (`Id`).
@@ -269,6 +276,9 @@ impl ToXml for EncryptedData {
 const CD_NAME: &str = "xenc:CipherData";
 
 /// XML-Enc `<xenc:CipherData>` element encapsulating inline encrypted octets.
+///
+/// `cipher_value` is optional to permit incomplete AST construction, but [`ToXml`] requires it to
+/// be `Some`, returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct CipherData {
     /// Base64-encoded ciphertext element (`<xenc:CipherValue>`).
@@ -313,6 +323,9 @@ const DATA_REFERENCE_NAME: &str = "xenc:DataReference";
 
 /// XML-Enc `<xenc:ReferenceList>` element identifying encrypted data associated with an
 /// [`EncryptedKey`].
+///
+/// [`ToXml`] requires `has_unsupported_references` to be `false` and `data_references` to be
+/// non-empty, returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ReferenceList {
     /// Target URIs from `<xenc:DataReference URI="..."/>` entries.
@@ -471,6 +484,9 @@ impl ToXml for ReferenceList {
 const EK_NAME: &str = "xenc:EncryptedKey";
 
 /// XML-Enc `<xenc:EncryptedKey>` element transporting a wrapped encryption key.
+///
+/// `cipher_data` is optional to permit incomplete AST construction, but [`ToXml`] requires it to
+/// be `Some`, returning [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct EncryptedKey {
     /// Optional XML identifier for referencing this wrapped key (`Id`).

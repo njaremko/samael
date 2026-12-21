@@ -22,7 +22,9 @@ pub const MAX_SUBJECT_CONFIRMATIONS: usize = 32;
 
 /// SAML 2.0 `<saml2:Subject>` element.
 ///
-/// `<EncryptedID>` is unsupported and ignored during deserialization.
+/// `<EncryptedID>` is unsupported and ignored during deserialization. [`ToXml`] requires either
+/// `name_id` or at least one `subject_confirmations` entry, returning
+/// [`XmlWriteError::UnsupportedContent`] when both are empty.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Subject {
     /// Principal identifier represented by `<saml2:NameID>`.
@@ -90,6 +92,9 @@ impl ToXml for SubjectConfirmation {
 const SUBJECT_CONFIRMATION_DATA_NAME: &str = "saml2:SubjectConfirmationData";
 
 /// SAML 2.0 `<saml2:SubjectConfirmationData>` element constraining subject confirmation.
+///
+/// [`ToXml`] requires `in_response_to`, when `Some`, to be a valid XML NCName, returning
+/// [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct SubjectConfirmationData {
     /// Earliest UTC instant at which the subject can be confirmed (`NotBefore`).

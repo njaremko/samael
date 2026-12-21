@@ -332,7 +332,7 @@ where
 
 /// Decrypts raw decoded `<xenc:EncryptedData>` ciphertext bytes (IV-prefixed, and tag-suffixed
 /// for AES-GCM) using `alg` and `key`.
-/// After validating the ciphertext size, draws a fresh dummy key and substitutes it when
+/// After enforcing the maximum ciphertext size, draws a fresh dummy key and substitutes it when
 /// the supplied key has the wrong length, so a length mismatch does not skip AES decryption.
 ///
 /// # Residual `rsa-1_5` length exposure and AES-CBC interaction

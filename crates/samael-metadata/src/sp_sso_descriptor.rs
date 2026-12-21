@@ -9,6 +9,15 @@ use crate::{
 };
 
 /// SAML 2.0 `<md:SPSSODescriptor>` element describing a service provider SSO role.
+///
+/// [`crate::ToXml`] requires a nonblank `protocol_support_enumeration`, at least one
+/// `assertion_consumer_services` entry, unique `index` values within each indexed collection
+/// (`artifact_resolution_services`, `assertion_consumer_services`, and
+/// `attribute_consuming_services`), and `response_location: None` on every
+/// `artifact_resolution_services` entry. An `id`, if present, must be an XML NCName; a `signature`
+/// requires an `id` and a single `<ds:Reference>` targeting `#<ID>`; and `valid_until`, if
+/// present, must be at or after `0001-01-01T00:00:00Z`. Violations return
+/// [`crate::XmlWriteError::UnsupportedContent`].
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct SpSsoDescriptor {
     /// Optional document-unique XML identifier (`ID`).

@@ -10,6 +10,9 @@ use crate::EncryptionMethod;
 const NAME: &str = "md:KeyDescriptor";
 
 /// SAML 2.0 `<md:KeyDescriptor>` element describing a cryptographic key used by a role or affiliation.
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] if `key_use` is `Some` with a value
+/// other than `"signing"` or `"encryption"`.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct KeyDescriptor {
     /// Optional key usage attribute (`use`: `signing` or `encryption`; valid for both when omitted).

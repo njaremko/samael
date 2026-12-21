@@ -260,8 +260,9 @@ pub enum UrlVerifierError {
     MissingParameter(&'static str),
 
     /// A reserved HTTP-Redirect query parameter appears more than once (also returned by
-    /// [`sign_url_with`](crate::sign_url_with) when `SigAlg` or `Signature` is already present
-    /// once).
+    /// [`sign_url`](crate::sign_url), [`sign_url_with`](crate::sign_url_with), and
+    /// [`sign_url_with_rng`](crate::sign_url_with_rng) when `SigAlg` or `Signature` is already
+    /// present once).
     #[error("Duplicate query parameter: {0}")]
     DuplicateParameter(&'static str),
 

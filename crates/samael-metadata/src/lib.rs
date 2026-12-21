@@ -474,6 +474,14 @@ impl ToXml for RoleDescriptor {
 }
 
 /// SAML 2.0 `<md:IDPSSODescriptor>` element describing an identity provider SSO role.
+///
+/// [`ToXml`] requires a nonblank `protocol_support_enumeration`, at least one
+/// `single_sign_on_services` entry, and unique `index` values within
+/// `artifact_resolution_services`. `response_location` must be `None` on every
+/// `artifact_resolution_services`, `single_sign_on_services`, and `name_id_mapping_services`
+/// entry. An `id`, if present, must be an XML NCName; a `signature` requires an `id` and a single
+/// `<ds:Reference>` targeting `#<ID>`; and `valid_until`, if present, must be at or after
+/// `0001-01-01T00:00:00Z`. Violations return [`XmlWriteError::UnsupportedContent`].
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct IdpSsoDescriptor {
     /// Optional document-unique XML identifier (`ID`).
@@ -701,6 +709,11 @@ write_role_descriptor_xml!(
 );
 
 /// SAML 2.0 `<md:AuthnAuthorityDescriptor>` element describing an authentication authority role.
+///
+/// [`ToXml`] requires a nonblank `protocol_support_enumeration` and at least one
+/// `authn_query_services` entry, plus the shared descriptor rules (valid NCName `id`, `signature`
+/// targeting `#<ID>`, and `valid_until` at or after `0001-01-01T00:00:00Z`), returning
+/// [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthnAuthorityDescriptor {
     /// Optional document-unique XML identifier (`ID`).
@@ -759,6 +772,11 @@ write_role_descriptor_xml!(
 );
 
 /// SAML 2.0 `<md:AttributeAuthorityDescriptor>` element describing an attribute authority role.
+///
+/// [`ToXml`] requires a nonblank `protocol_support_enumeration` and at least one
+/// `attribute_services` entry, plus the shared descriptor rules (valid NCName `id`, `signature`
+/// targeting `#<ID>`, and `valid_until` at or after `0001-01-01T00:00:00Z`), returning
+/// [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AttributeAuthorityDescriptor {
     /// Optional document-unique XML identifier (`ID`).
@@ -829,6 +847,11 @@ write_role_descriptor_xml!(
 );
 
 /// SAML 2.0 `<md:PDPDescriptor>` element describing a policy decision point role.
+///
+/// [`ToXml`] requires a nonblank `protocol_support_enumeration` and at least one `authz_services`
+/// entry, plus the shared descriptor rules (valid NCName `id`, `signature` targeting `#<ID>`, and
+/// `valid_until` at or after `0001-01-01T00:00:00Z`), returning
+/// [`XmlWriteError::UnsupportedContent`] otherwise.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PdpDescriptor {
     /// Optional document-unique XML identifier (`ID`).

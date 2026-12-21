@@ -15,6 +15,9 @@ const SCHEMA: (&str, &str) = ("xmlns:ds", XML_DSIG_NS);
 const RETRIEVAL_METHOD_NAME: &str = "ds:RetrievalMethod";
 
 /// XML-DSig `<ds:KeyInfo>` element carrying key transport data for `<xenc:EncryptedData>`.
+///
+/// [`ToXml`] requires at least one entry in `encrypted_keys` or `retrieval_methods`, returning
+/// [`XmlWriteError::UnsupportedContent`] when both are empty.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct EncryptedKeyInfo {
     /// Optional XML identifier for referencing this `<ds:KeyInfo>` element (`Id`).

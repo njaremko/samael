@@ -33,6 +33,13 @@ const ATTRIBUTE_VALUE_SCHEMA: &[(&str, &str)] = &[
 /// explicit XML `xsi:nil="true"` null value (and serializes with `xsi:nil="true"`), while
 /// `value: Some(String::new())` represents an empty text value. Non-empty text or child
 /// elements inside an `xsi:nil="true"` element fail deserialization.
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] if `attribute_type` (or `value` when
+/// `attribute_type` is `xs:QName`/`xsd:QName`) is not a valid XML QName or uses a prefix other
+/// than `xs`, `xsd`, `xsi`, `saml2`, or `xml`; represent custom-namespace QNames in Clark notation
+/// (`{namespace-uri}LocalName`). Because deserialization preserves unbound custom prefixes on
+/// `xsi:type` verbatim, such parsed values cannot be re-serialized unless converted to Clark
+/// notation.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AttributeValue {
     /// Optional XML Schema type annotation (`xsi:type`, e.g. `xs:string`).
@@ -240,6 +247,10 @@ impl ToXml for AttributeValue {
 }
 
 /// SAML 2.0 `<saml2:Attribute>` element carrying a named set of values.
+///
+/// [`ToXml`] returns [`XmlWriteError::UnsupportedContent`] when `name_format` is the SAML 2.0
+/// basic format (`urn:oasis:names:tc:SAML:2.0:attrname-format:basic`) and `name` is not a valid
+/// XML `Name`.
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Attribute {
     /// Optional human-readable `FriendlyName` attribute.
